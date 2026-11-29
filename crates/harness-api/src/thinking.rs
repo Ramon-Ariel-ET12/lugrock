@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 /// Requested reasoning effort for future turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingLevel {
     /// No reasoning requested.

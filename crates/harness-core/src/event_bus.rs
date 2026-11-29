@@ -131,7 +131,9 @@ impl EventBus {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BusInner> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

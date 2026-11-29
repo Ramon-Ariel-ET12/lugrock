@@ -7,7 +7,7 @@ use std::time::Duration;
 use harness_api::FrontendApi;
 use harness_api::{AgentEvent, AgentStatus, HarnessEvent, Usage};
 
-use support::{start, start_default, wait_until, TurnScript};
+use support::{TurnScript, start, start_default, wait_until};
 
 #[tokio::test]
 async fn streaming_message_tracks_partials_and_clears_at_the_end() {
@@ -140,7 +140,11 @@ async fn pending_tool_calls_are_visible_while_tools_run() {
             TurnScript::text(&["done"]),
         ],
         |config| {
-            config.tools = vec![support::sleeper("slow", Duration::from_millis(80), "slow done")];
+            config.tools = vec![support::sleeper(
+                "slow",
+                Duration::from_millis(80),
+                "slow done",
+            )];
         },
     )
     .await;

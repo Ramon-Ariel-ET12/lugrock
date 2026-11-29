@@ -14,10 +14,8 @@ use harness_api::{
 };
 use tokio_util::sync::CancellationToken;
 
-use support::{
-    ToolBehavior, TurnScript, call, simple_call, start, TestTool,
-};
 use serde_json::json;
+use support::{TestTool, ToolBehavior, TurnScript, call, simple_call, start};
 
 fn tool_events(events: &[HarnessEvent], prefix: &str) -> Vec<String> {
     support::event_names(events)
@@ -47,10 +45,7 @@ fn tool_result_texts(messages: &[Message]) -> Vec<(String, bool)> {
 async fn sequential_mode_runs_one_call_at_a_time() {
     let ready = start(
         vec![
-            TurnScript::tools(vec![
-                simple_call("a", "first"),
-                simple_call("b", "second"),
-            ]),
+            TurnScript::tools(vec![simple_call("a", "first"), simple_call("b", "second")]),
             TurnScript::text(&["done"]),
         ],
         |config| {
@@ -88,10 +83,7 @@ async fn sequential_mode_runs_one_call_at_a_time() {
 async fn parallel_mode_completes_concurrently_but_orders_results() {
     let ready = start(
         vec![
-            TurnScript::tools(vec![
-                simple_call("a", "slow"),
-                simple_call("b", "fast"),
-            ]),
+            TurnScript::tools(vec![simple_call("a", "slow"), simple_call("b", "fast")]),
             TurnScript::text(&["done"]),
         ],
         |config| {
@@ -148,10 +140,7 @@ async fn parallel_mode_completes_concurrently_but_orders_results() {
 async fn a_sequential_tool_forces_the_whole_batch_sequential() {
     let ready = start(
         vec![
-            TurnScript::tools(vec![
-                simple_call("a", "fast"),
-                simple_call("b", "picky"),
-            ]),
+            TurnScript::tools(vec![simple_call("a", "fast"), simple_call("b", "picky")]),
             TurnScript::text(&["done"]),
         ],
         |config| {
@@ -224,10 +213,7 @@ async fn argument_parse_errors_are_surfaced() {
     let mut broken = call("a", "echo", json!({}));
     broken.arguments_error = Some("unexpected end of JSON".into());
     let ready = start(
-        vec![
-            TurnScript::tools(vec![broken]),
-            TurnScript::text(&["ok"]),
-        ],
+        vec![TurnScript::tools(vec![broken]), TurnScript::text(&["ok"])],
         |config| config.tools = vec![TestTool::text("echo", "nope")],
     )
     .await;
@@ -355,10 +341,7 @@ async fn a_fully_terminating_batch_ends_the_run() {
 async fn a_mixed_batch_keeps_going() {
     let ready = start(
         vec![
-            TurnScript::tools(vec![
-                simple_call("a", "stop"),
-                simple_call("b", "keep"),
-            ]),
+            TurnScript::tools(vec![simple_call("a", "stop"), simple_call("b", "keep")]),
             TurnScript::text(&["continued"]),
         ],
         |config| {

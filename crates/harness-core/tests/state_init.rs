@@ -4,9 +4,9 @@ mod support;
 
 use harness_api::FrontendApi;
 use harness_api::{AgentStatus, Message};
-use harness_core::{Harness, HarnessConfig, DEFAULT_SYSTEM_PROMPT};
+use harness_core::{DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig};
 
-use support::{simple_call, start, MockProviderExtension, TestTool, TurnScript};
+use support::{MockProviderExtension, TestTool, TurnScript, simple_call, start};
 
 #[tokio::test]
 async fn harness_builds_and_runs_with_zero_extensions() {
@@ -21,7 +21,11 @@ async fn harness_builds_and_runs_with_zero_extensions() {
     assert!(snapshot.tools.is_empty());
     assert!(snapshot.extensions.is_empty());
     assert_eq!(snapshot.system_prompt, DEFAULT_SYSTEM_PROMPT);
-    assert_eq!(snapshot.messages.len(), 1, "only the leading system message");
+    assert_eq!(
+        snapshot.messages.len(),
+        1,
+        "only the leading system message"
+    );
 
     assert!(harness.models().await.is_empty());
     assert!(matches!(
@@ -35,14 +39,11 @@ async fn harness_builds_and_runs_with_zero_extensions() {
 
 #[tokio::test]
 async fn initial_state_seeds_prompt_tools_and_default_model() {
-    let ready = start(
-        vec![TurnScript::text(&["ok"])],
-        |config| {
-            config.system_prompt = "be terse".into();
-            config.tools = vec![TestTool::text("echo", "hi")];
-            config.thinking_level = harness_api::ThinkingLevel::Low;
-        },
-    )
+    let ready = start(vec![TurnScript::text(&["ok"])], |config| {
+        config.system_prompt = "be terse".into();
+        config.tools = vec![TestTool::text("echo", "hi")];
+        config.thinking_level = harness_api::ThinkingLevel::Low;
+    })
     .await;
 
     let snapshot = ready.harness.snapshot();
@@ -131,7 +132,10 @@ async fn credits_are_reported_only_when_the_provider_has_them() {
 async fn tool_loadout_change_is_announced_in_a_system_message() {
     let ready = start(vec![TurnScript::text(&["ok"])], |_| {}).await;
     // Adding a tool mid-run must be announced before the next request.
-    ready.harness.agent().set_tools(vec![TestTool::text("late", "hi")]);
+    ready
+        .harness
+        .agent()
+        .set_tools(vec![TestTool::text("late", "hi")]);
     ready.prompt("hello").await;
     ready.finish().await;
     let messages = ready.harness.snapshot().messages.clone();

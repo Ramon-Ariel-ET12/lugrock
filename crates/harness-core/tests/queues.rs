@@ -5,7 +5,7 @@ mod support;
 use harness_api::FrontendApi;
 use harness_api::{HarnessError, Message, QueueMode};
 
-use support::{start, start_default, TestTool, TurnScript};
+use support::{TestTool, TurnScript, start, start_default};
 
 fn user_texts(messages: &[Message]) -> Vec<String> {
     messages
@@ -24,7 +24,10 @@ fn user_texts(messages: &[Message]) -> Vec<String> {
 #[tokio::test]
 async fn steering_queued_before_a_run_is_injected_before_the_request() {
     let ready = start_default(vec![TurnScript::text(&["ok"])]).await;
-    ready.handle.steer("steer me".to_string()).expect("queue steering");
+    ready
+        .handle
+        .steer("steer me".to_string())
+        .expect("queue steering");
     ready.prompt("prompt").await;
     ready.finish().await;
 
@@ -91,9 +94,7 @@ async fn all_mode_drains_every_steering_message_at_once() {
         .provider
         .requests()
         .iter()
-        .map(|request| {
-            user_texts(&request.messages)
-        })
+        .map(|request| user_texts(&request.messages))
         .collect::<Vec<_>>();
     // Both steers are injected at the same drain point, before the first request.
     assert_eq!(counts.len(), 2);
@@ -129,7 +130,9 @@ async fn follow_ups_run_after_the_agent_would_stop() {
     assert_eq!(turns, 2);
     let assistant = ready.assistant_messages();
     assert_eq!(
-        assistant.last().map(harness_api::AssistantMessage::text_content),
+        assistant
+            .last()
+            .map(harness_api::AssistantMessage::text_content),
         Some("follow up answer".to_string())
     );
 }
@@ -138,7 +141,10 @@ async fn follow_ups_run_after_the_agent_would_stop() {
 async fn clearing_queues_drops_pending_messages() {
     let ready = start_default(vec![TurnScript::text(&["ok"])]).await;
     ready.handle.follow_up("drop me".to_string());
-    ready.handle.steer("drop me too".to_string()).expect("queue");
+    ready
+        .handle
+        .steer("drop me too".to_string())
+        .expect("queue");
     assert_eq!(ready.harness.snapshot().queues.steering, 1);
     assert_eq!(ready.harness.snapshot().queues.follow_up, 1);
 
@@ -155,20 +161,22 @@ async fn clearing_queues_drops_pending_messages() {
 
 #[tokio::test]
 async fn continue_from_an_assistant_tail_uses_queued_steering() {
-    let ready = start_default(vec![TurnScript::text(&["first"]), TurnScript::text(&["second"])]).await;
+    let ready = start_default(vec![
+        TurnScript::text(&["first"]),
+        TurnScript::text(&["second"]),
+    ])
+    .await;
     ready.prompt("go").await;
     ready.finish().await;
     assert_eq!(
-        ready
-            .harness
-            .snapshot()
-            .messages
-            .last()
-            .map(Message::role),
+        ready.harness.snapshot().messages.last().map(Message::role),
         Some("assistant")
     );
 
-    ready.handle.steer("continue please".to_string()).expect("queue");
+    ready
+        .handle
+        .steer("continue please".to_string())
+        .expect("queue");
     ready.handle.continue_run().await.expect("continue");
     ready.finish().await;
 

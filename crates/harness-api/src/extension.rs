@@ -227,9 +227,10 @@ impl fmt::Debug for Capability {
                 .debug_tuple("Provider")
                 .field(&provider.metadata().id)
                 .finish(),
-            Self::Frontend(frontend) => {
-                f.debug_tuple("Frontend").field(&frontend.manifest().id).finish()
-            }
+            Self::Frontend(frontend) => f
+                .debug_tuple("Frontend")
+                .field(&frontend.manifest().id)
+                .finish(),
         }
     }
 }
@@ -274,7 +275,10 @@ impl fmt::Debug for ExtensionContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtensionContext")
             .field("extension_id", &self.extension_id)
-            .field("config_keys", &self.config.values().keys().collect::<Vec<_>>())
+            .field(
+                "config_keys",
+                &self.config.values().keys().collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }

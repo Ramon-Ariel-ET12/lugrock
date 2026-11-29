@@ -4,9 +4,7 @@
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use harness_api::{
-    ExtensionError, ModelId, ModelInfo, Provider, ProviderMetadata, ProviderStream,
-};
+use harness_api::{ExtensionError, ModelId, ModelInfo, Provider, ProviderMetadata, ProviderStream};
 use tokio::sync::OnceCell;
 
 /// One registered provider and its lazily discovered catalog.
@@ -181,18 +179,24 @@ impl ProviderRegistry {
     ) -> Result<ProviderStream, harness_api::ProviderError> {
         let provider = self
             .provider(request.model.id.provider.as_str())
-            .ok_or_else(|| harness_api::ProviderError::Other(format!(
-                "provider not registered: {}",
-                request.model.id.provider
-            )))?;
+            .ok_or_else(|| {
+                harness_api::ProviderError::Other(format!(
+                    "provider not registered: {}",
+                    request.model.id.provider
+                ))
+            })?;
         provider.stream(request, cancel).await
     }
 
     fn lock(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<RegisteredProvider>>> {
-        self.providers.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.providers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<RegisteredProvider>>> {
-        self.providers.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.providers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

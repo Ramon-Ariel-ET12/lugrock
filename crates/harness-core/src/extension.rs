@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use harness_api::{
     Capability, ExtensionConfig, ExtensionContext, ExtensionError, ExtensionEvent,
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend,
-    FrontendManifest, HarnessExtension, HarnessEvent, Provider,
+    FrontendManifest, HarnessEvent, HarnessExtension, Provider,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -128,15 +128,21 @@ impl Registrar {
     }
 
     fn lock_active(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_frontends(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Frontend>>> {
-        self.frontends.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.frontends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_capabilities(&self) -> std::sync::MutexGuard<'_, Vec<CapabilityRecord>> {
-        self.capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -254,7 +260,8 @@ impl ExtensionHost {
         let mut seen: Vec<String> = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let id = entry.manifest.id.clone();
-            self.transition(index, ExtensionStage::Discovered, None).await;
+            self.transition(index, ExtensionStage::Discovered, None)
+                .await;
             self.transition(index, ExtensionStage::Loading, None).await;
 
             if seen.contains(&id) {
@@ -267,7 +274,8 @@ impl ExtensionHost {
                 continue;
             }
 
-            self.transition(index, ExtensionStage::Initializing, None).await;
+            self.transition(index, ExtensionStage::Initializing, None)
+                .await;
             let context = ExtensionContext::new(
                 id.clone(),
                 self.configs.get(&id).cloned().unwrap_or_default(),
@@ -281,7 +289,8 @@ impl ExtensionHost {
             match result {
                 Ok(()) => {
                     self.announce_capabilities(index, &id).await;
-                    self.transition(index, ExtensionStage::Registered, None).await;
+                    self.transition(index, ExtensionStage::Registered, None)
+                        .await;
                     self.transition(index, ExtensionStage::Active, None).await;
                 }
                 Err(error) => {
@@ -362,12 +371,7 @@ impl ExtensionHost {
         }
     }
 
-    async fn announce_rollback(
-        &self,
-        index: usize,
-        extension_id: &str,
-        capability: &Capability,
-    ) {
+    async fn announce_rollback(&self, index: usize, extension_id: &str, capability: &Capability) {
         let detail = capability_detail(capability, true);
         self.emit_capability(index, extension_id, detail).await;
     }
@@ -388,11 +392,15 @@ impl ExtensionHost {
     }
 
     fn lock_entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
-        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_states(&self) -> std::sync::MutexGuard<'_, Vec<ExtensionState>> {
-        self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -464,7 +472,10 @@ mod tests {
         }
 
         async fn shutdown(&self) -> Result<(), ExtensionError> {
-            self.order.lock().unwrap().push(format!("shutdown:{}", self.id));
+            self.order
+                .lock()
+                .unwrap()
+                .push(format!("shutdown:{}", self.id));
             Ok(())
         }
     }
@@ -609,7 +620,12 @@ mod tests {
         host.shutdown().await;
         assert_eq!(
             *order.lock().unwrap(),
-            vec!["init:first", "init:second", "shutdown:second", "shutdown:first"]
+            vec![
+                "init:first",
+                "init:second",
+                "shutdown:second",
+                "shutdown:first"
+            ]
         );
     }
 
@@ -618,7 +634,9 @@ mod tests {
         let registry = Arc::new(ProviderRegistry::new());
         let registrar = Registrar::new(registry);
         registrar.set_active(Some("test".into()));
-        registrar.register_frontend(Arc::new(TestFrontend)).expect("first");
+        registrar
+            .register_frontend(Arc::new(TestFrontend))
+            .expect("first");
         let error = registrar
             .register_frontend(Arc::new(TestFrontend))
             .expect_err("duplicate");

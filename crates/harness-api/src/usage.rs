@@ -204,7 +204,9 @@ impl ContextUsage {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn from_usage(usage: Option<&Usage>, context_window: u64) -> Self {
-        let tokens = usage.map(super::usage::Usage::context_tokens).filter(|t| *t > 0);
+        let tokens = usage
+            .map(super::usage::Usage::context_tokens)
+            .filter(|t| *t > 0);
         let percent = match (tokens, context_window) {
             (Some(t), w) if w > 0 => Some((t as f64) / (w as f64) * 100.0),
             _ => None,
@@ -241,17 +243,32 @@ mod tests {
             total_tokens: 30,
             ..Usage::default()
         };
-        totals.add(&usage, Some(Cost { total: 1.0, ..Cost::default() }));
+        totals.add(
+            &usage,
+            Some(Cost {
+                total: 1.0,
+                ..Cost::default()
+            }),
+        );
         assert_eq!(totals.cache_write, 4);
         assert_eq!(totals.cost.map(|c| c.total), Some(1.0));
-        totals.add(&usage, Some(Cost { total: 2.0, ..Cost::default() }));
+        totals.add(
+            &usage,
+            Some(Cost {
+                total: 2.0,
+                ..Cost::default()
+            }),
+        );
         assert_eq!(totals.cost.map(|c| c.total), Some(3.0));
         totals.add(&usage, None);
         assert_eq!(totals.cost, None, "unknown pricing poisons the estimate");
 
         let mut unpriced = UsageTotals::default();
         unpriced.add(&usage, None);
-        assert_eq!(unpriced.cost, None, "a first unpriced response stays unknown");
+        assert_eq!(
+            unpriced.cost, None,
+            "a first unpriced response stays unknown"
+        );
     }
 
     #[test]

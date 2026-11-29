@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_api::{
-    AccountCredits, AgentHooks, AgentSnapshot, CreditsCapability, ExtensionConfig,
-    ExtensionError, ExtensionState, Frontend, FrontendApi, FrontendError, HarnessError,
-    HarnessExtension, Message, ModelId, ModelInfo, QueueMode, RunId, Subscription,
-    ThinkingLevel, Tool, ToolExecutionMode,
+    AccountCredits, AgentHooks, AgentSnapshot, CreditsCapability, ExtensionConfig, ExtensionError,
+    ExtensionState, Frontend, FrontendApi, FrontendError, HarnessError, HarnessExtension, Message,
+    ModelId, ModelInfo, QueueMode, RunId, Subscription, ThinkingLevel, Tool, ToolExecutionMode,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -377,9 +376,7 @@ async fn refresh_credits(inner: &Arc<Inner>) {
         return;
     };
     if provider.credits_capability() == CreditsCapability::Available {
-        let credits = provider
-            .account_credits(CancellationToken::new())
-            .await;
+        let credits = provider.account_credits(CancellationToken::new()).await;
         inner.agent.set_credits(credits);
     }
 }

@@ -4,7 +4,7 @@ mod support;
 
 use harness_api::HarnessEvent;
 
-use support::{start_default, EventLog, TurnScript};
+use support::{EventLog, TurnScript, start_default};
 
 #[tokio::test]
 async fn every_subscriber_observes_the_same_order() {

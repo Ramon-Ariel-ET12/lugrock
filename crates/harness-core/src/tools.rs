@@ -91,8 +91,7 @@ pub async fn execute_tool_calls(
     mode: ToolExecutionMode,
 ) -> ToolBatch {
     let force_sequential = calls.iter().any(|call| {
-        tool_named(ctx.tools, &call.name)
-            .and_then(|tool| tool.descriptor().execution_mode)
+        tool_named(ctx.tools, &call.name).and_then(|tool| tool.descriptor().execution_mode)
             == Some(ToolExecutionMode::Sequential)
     });
     if mode == ToolExecutionMode::Sequential || force_sequential {
@@ -106,7 +105,10 @@ pub async fn execute_tool_calls(
 ///
 /// Streamed arguments may parse and still be incomplete, so none of them are
 /// safe to execute; each is reported as an error so the model can re-issue it.
-pub async fn fail_truncated_tool_calls(ctx: &ToolRunContext<'_>, calls: Vec<ToolCall>) -> ToolBatch {
+pub async fn fail_truncated_tool_calls(
+    ctx: &ToolRunContext<'_>,
+    calls: Vec<ToolCall>,
+) -> ToolBatch {
     let mut messages = Vec::new();
     let mut finalized = Vec::new();
     for call in calls {
@@ -237,10 +239,7 @@ async fn prepare(ctx: &ToolRunContext<'_>, call: &ToolCall) -> Preparation {
         return Preparation::Immediate(ToolResult::error("Operation aborted"));
     }
     let Some(tool) = tool_named(ctx.tools, &call.name) else {
-        return Preparation::Immediate(ToolResult::error(format!(
-            "Tool {} not found",
-            call.name
-        )));
+        return Preparation::Immediate(ToolResult::error(format!("Tool {} not found", call.name)));
     };
     if let Some(error) = &call.arguments_error {
         return Preparation::Immediate(ToolResult::error(format!(
@@ -274,9 +273,9 @@ async fn prepare(ctx: &ToolRunContext<'_>, call: &ToolCall) -> Preparation {
             terminate,
         }) = decision
         {
-            let mut result = ToolResult::error(reason.unwrap_or_else(|| {
-                "Tool execution was blocked".to_string()
-            }));
+            let mut result = ToolResult::error(
+                reason.unwrap_or_else(|| "Tool execution was blocked".to_string()),
+            );
             result.terminate = terminate;
             return Preparation::Immediate(result);
         }
@@ -338,7 +337,10 @@ async fn execute_prepared(
         Err(panic) => {
             let detail = panic_message(panic.as_ref());
             (
-                ToolResult::error(format!("Tool {} panicked: {detail}", prepared.tool_call.name)),
+                ToolResult::error(format!(
+                    "Tool {} panicked: {detail}",
+                    prepared.tool_call.name
+                )),
                 true,
             )
         }

@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harness_api::{
-    AgentEvent, AccountCredits, ApiFormat, AssistantMessage, Content, CostClass, CreditsCapability,
-    ExtensionContext, ExtensionError, ExtensionManifest, HarnessExtension, HarnessEvent, Message,
-    ModelId, ModelInfo, Modality, Provider, ProviderError, ProviderEvent, ProviderMetadata,
+    AccountCredits, AgentEvent, ApiFormat, AssistantMessage, Content, CostClass, CreditsCapability,
+    ExtensionContext, ExtensionError, ExtensionManifest, HarnessEvent, HarnessExtension, Message,
+    Modality, ModelId, ModelInfo, Provider, ProviderError, ProviderEvent, ProviderMetadata,
     ProviderStream, Subscription, ThinkingContent, ToolCall, ToolCallContext, ToolDescriptor,
     ToolExecutionMode, ToolResult, Usage,
 };
@@ -211,12 +211,19 @@ impl MockProvider {
         self.scripts_lock_requests().clone()
     }
 
-    fn scripts_lock_requests(&self) -> std::sync::MutexGuard<'_, Vec<harness_api::CompletionRequest>> {
-        self.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn scripts_lock_requests(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<harness_api::CompletionRequest>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn next_script(&self) -> TurnScript {
-        let mut scripts = self.scripts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut scripts = self
+            .scripts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if scripts.is_empty() {
             TurnScript::text(&["(no script)"])
         } else {
@@ -257,16 +264,13 @@ impl Provider for MockProvider {
             return Err(error);
         }
         let events = build_events(&script, &request);
-        let stream = futures::stream::unfold(
-            MockState::Events(events.into_iter()),
-            |state| async move {
+        let stream =
+            futures::stream::unfold(MockState::Events(events.into_iter()), |state| async move {
                 match state {
                     MockState::Events(mut iter) => {
                         let event = iter.next()?;
                         match event {
-                            MockEvent::Provider(event) => {
-                                Some((event, MockState::Events(iter)))
-                            }
+                            MockEvent::Provider(event) => Some((event, MockState::Events(iter))),
                             MockEvent::Hang => {
                                 // A provider that ignores cancellation: the core must
                                 // still abort, because it races the stream against the token.
@@ -277,8 +281,7 @@ impl Provider for MockProvider {
                     }
                     MockState::Done => None,
                 }
-            },
-        );
+            });
         let _ = cancel;
         Ok(Box::pin(stream))
     }
@@ -325,7 +328,8 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
         let mut accumulated = String::new();
         for chunk in &script.thinking {
             accumulated.push_str(chunk);
-            message.content[index as usize] = Content::Thinking(ThinkingContent::new(accumulated.clone()));
+            message.content[index as usize] =
+                Content::Thinking(ThinkingContent::new(accumulated.clone()));
             out.push(MockEvent::Provider(ProviderEvent::BlockDelta {
                 index,
                 kind: harness_api::BlockKind::Thinking,
@@ -630,12 +634,10 @@ impl EventLog {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let events = self.events();
-            if events.iter().any(|event| {
-                matches!(
-                    event,
-                    HarnessEvent::Agent(AgentEvent::AgentEnd { .. })
-                )
-            }) {
+            if events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Agent(AgentEvent::AgentEnd { .. })))
+            {
                 return events;
             }
             assert!(
@@ -700,10 +702,7 @@ pub fn collapsed_event_names(events: &[HarnessEvent]) -> Vec<String> {
 /// Assistant messages of a transcript.
 #[must_use]
 pub fn assistants(messages: &[Message]) -> Vec<&AssistantMessage> {
-    messages
-        .iter()
-        .filter_map(Message::as_assistant)
-        .collect()
+    messages.iter().filter_map(Message::as_assistant).collect()
 }
 
 /// Waits until the snapshot reports the given predicate, with a timeout.

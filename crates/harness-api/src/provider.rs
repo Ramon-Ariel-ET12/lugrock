@@ -196,7 +196,10 @@ pub trait Provider: Send + Sync {
 
     /// Fetches the current model catalog. Called at most once per harness
     /// lifetime, and again only when a caller asks for a refresh.
-    async fn discover_models(&self, cancel: CancellationToken) -> Result<Vec<ModelInfo>, ProviderError>;
+    async fn discover_models(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<ModelInfo>, ProviderError>;
 
     /// Provider-selected default model, for example a model it verified as free.
     fn default_model(&self) -> Option<ModelId> {

@@ -1,0 +1,138 @@
+//! Error envelope parsing for the three wire formats Command Code answers on.
+//!
+//! Two envelopes exist in the wild: the route-level OpenAI/Anthropic shapes and
+//! a gateway shape (`{"success":false,"error":{code,status,message,docs}}`).
+//! Both are parsed here, and mapped onto [`ProviderError`] by the provider.
+
+use harness_api::ProviderError;
+/// A parsed error body.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ErrorBody {
+    /// Provider error code (`unsupported_model`, `cmd_zdr_no_providers`, …).
+    pub code: Option<String>,
+    /// Human-readable message.
+    pub message: String,
+}
+
+/// Extracts message and code from any of the envelopes.
+///
+/// All three shapes carry an `error` object: the route-level ones put the code
+/// in `code` (`OpenAI`) or `type` (Anthropic), the gateway one in `code`. A single
+/// tolerant parser handles them, and a non-JSON body falls back to a trimmed
+/// excerpt so the user still sees what the endpoint said.
+#[must_use]
+pub fn parse_error_body(body: &str) -> ErrorBody {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ErrorBody {
+            code: None,
+            message: excerpt(body),
+        };
+    };
+
+    if let Some(error) = value.get("error").filter(|error| error.is_object()) {
+        let code = error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| error.get("type").and_then(serde_json::Value::as_str))
+            .map(str::to_string);
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| "request rejected".to_string(), str::to_string);
+        return ErrorBody { code, message };
+    }
+
+    ErrorBody {
+        code: None,
+        message: excerpt(body),
+    }
+}
+
+fn excerpt(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "empty error body".to_string();
+    }
+    if trimmed.len() > 400 {
+        return format!("{}…", &trimmed[..400]);
+    }
+    trimmed.to_string()
+}
+
+/// Maps a failed response onto a provider error.
+#[must_use]
+pub fn from_response(status: u16, body: &str) -> ProviderError {
+    let parsed = parse_error_body(body);
+    match status {
+        401 | 403 if parsed.code.as_deref() == Some("authentication_error") || status == 401 => {
+            ProviderError::Auth {
+                message: parsed.message,
+            }
+        }
+        _ => ProviderError::Http {
+            status,
+            message: parsed.message,
+            code: parsed.code,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_route_level_openai_envelope() {
+        let body = r#"{"error":{"message":"Model \"x\" is not supported on this endpoint.","type":"invalid_request_error","param":"model","code":"unsupported_model"}}"#;
+        let parsed = parse_error_body(body);
+        assert_eq!(parsed.code.as_deref(), Some("unsupported_model"));
+        assert!(parsed.message.contains("not supported"));
+    }
+
+    #[test]
+    fn parses_gateway_envelope() {
+        let body = r#"{"success":false,"error":{"code":"UNAUTHORIZED","status":401,"message":"Invalid 'Authorization' header or token.","docs":"https://commandcode.ai/docs/reference/errors/unauthorized"}}"#;
+        let parsed = parse_error_body(body);
+        assert_eq!(parsed.code.as_deref(), Some("UNAUTHORIZED"));
+        assert!(parsed.message.contains("Invalid"));
+    }
+
+    #[test]
+    fn parses_anthropic_envelope() {
+        let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        let parsed = parse_error_body(body);
+        assert_eq!(parsed.code.as_deref(), Some("overloaded_error"));
+        assert_eq!(parsed.message, "Overloaded");
+    }
+
+    #[test]
+    fn falls_back_to_an_excerpt() {
+        let parsed = parse_error_body("upstream blew up");
+        assert_eq!(parsed.message, "upstream blew up");
+        assert!(parsed.code.is_none());
+    }
+
+    #[test]
+    fn maps_401_to_authentication_failure() {
+        let error = from_response(
+            401,
+            r#"{"success":false,"error":{"code":"UNAUTHORIZED","message":"nope"}}"#,
+        );
+        assert!(matches!(error, ProviderError::Auth { .. }));
+    }
+
+    #[test]
+    fn keeps_zdr_refusal_as_http_error_with_code() {
+        let error = from_response(
+            422,
+            r#"{"error":{"message":"This model has no zero-data-retention upstream.","type":"invalid_request_error","code":"cmd_zdr_no_providers"}}"#,
+        );
+        match error {
+            ProviderError::Http { status, code, .. } => {
+                assert_eq!(status, 422);
+                assert_eq!(code.as_deref(), Some("cmd_zdr_no_providers"));
+            }
+            other => panic!("expected an HTTP error, got {other:?}"),
+        }
+    }
+}

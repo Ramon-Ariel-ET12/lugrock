@@ -7,11 +7,15 @@ use std::time::Duration;
 use harness_api::FrontendApi;
 use harness_api::{AgentStatus, HarnessEvent, StopReason};
 
-use support::{start_default, wait_until, TurnScript};
+use support::{TurnScript, start_default, wait_until};
 
 #[tokio::test]
 async fn abort_mid_stream_settles_the_run_as_aborted() {
-    let ready = start_default(vec![TurnScript::hanging(), TurnScript::text(&["recovered"])]).await;
+    let ready = start_default(vec![
+        TurnScript::hanging(),
+        TurnScript::text(&["recovered"]),
+    ])
+    .await;
 
     ready.prompt("start something long").await;
     wait_until(&ready.handle, Duration::from_secs(2), |snapshot| {
@@ -34,7 +38,10 @@ async fn abort_mid_stream_settles_the_run_as_aborted() {
 
     let assistant = ready.assistant_messages().pop().expect("assistant message");
     assert_eq!(assistant.stop_reason, StopReason::Aborted);
-    assert_eq!(assistant.error_message.as_deref(), Some("Operation aborted"));
+    assert_eq!(
+        assistant.error_message.as_deref(),
+        Some("Operation aborted")
+    );
 
     let end = events
         .iter()

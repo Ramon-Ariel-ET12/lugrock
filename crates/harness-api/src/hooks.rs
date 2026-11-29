@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::content::Content;
 use crate::content::ToolCall;
-use crate::model::ModelId;
 use crate::message::{AssistantMessage, Message, ToolResultMessage};
+use crate::model::ModelId;
 use crate::thinking::ThinkingLevel;
 use crate::tools::ToolResult;
 use crate::usage::Usage;

@@ -4,7 +4,7 @@ mod support;
 
 use harness_api::{AgentEvent, HarnessEvent};
 
-use support::{collapsed_event_names, simple_call, start_default, TestTool, TurnScript};
+use support::{TestTool, TurnScript, collapsed_event_names, simple_call, start_default};
 
 #[tokio::test]
 async fn plain_prompt_event_sequence() {
@@ -108,10 +108,7 @@ async fn turn_indices_increase_and_agent_end_is_last() {
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(
-                event,
-                HarnessEvent::Agent(AgentEvent::AgentEnd { .. })
-            ))
+            .filter(|event| matches!(event, HarnessEvent::Agent(AgentEvent::AgentEnd { .. })))
             .count(),
         1,
         "exactly one agent_end per run"

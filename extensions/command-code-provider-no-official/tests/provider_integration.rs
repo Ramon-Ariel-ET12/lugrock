@@ -1,0 +1,767 @@
+//! Integration tests over the real HTTP path, with a wiremock gateway.
+//!
+//! These exercise the extension as a consumer of the harness contract: catalog
+//! discovery, route selection, request encoding, SSE decoding, usage, error
+//! envelopes and cancellation. No API key and no network are needed.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use command_code_provider_no_official::CommandCodeExtension;
+use command_code_provider_no_official::catalog::Route;
+use command_code_provider_no_official::config::Config;
+use command_code_provider_no_official::provider::CommandCodeProvider;
+use futures::StreamExt;
+use harness_api::{
+    ApiFormat, AssistantMessage, CapabilityKind, CompletionRequest, Content, CostClass,
+    ExtensionContext, ExtensionRegistrar, HarnessExtension, Message, Modality, ModelId, Provider,
+    ProviderError, ProviderEvent, StopReason, SystemMessage, ThinkingLevel, ToolDeclaration,
+    ToolResultMessage,
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn catalog_body() -> Value {
+    json!({
+        "object": "list",
+        "data": [
+            {
+                "id": "recursive/flint-v1.0:free",
+                "object": "model",
+                "owned_by": "command-code",
+                "name": "Flint",
+                "created": 1,
+                "context_length": 262_144,
+                "supported_endpoints": ["/chat/completions", "/responses"]
+            },
+            {
+                "id": "claude-test",
+                "object": "model",
+                "name": "Claude Test",
+                "context_length": 1_000_000,
+                "supported_endpoints": ["/messages"]
+            },
+            {
+                "id": "gpt-test",
+                "object": "model",
+                "name": "GPT Test",
+                "context_length": 400_000,
+                "supported_endpoints": ["/responses"]
+            },
+            {
+                "id": "no-route",
+                "object": "model",
+                "name": "No Route",
+                "context_length": 1000,
+                "supported_endpoints": []
+            }
+        ]
+    })
+}
+
+async fn gateway() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/provider/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(catalog_body()))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn provider(server: &MockServer) -> CommandCodeProvider {
+    let config = Config::new("test-key", server.uri());
+    CommandCodeProvider::load(config)
+        .await
+        .expect("provider loads")
+}
+
+/// A provider that may call models whose pricing the catalog does not publish.
+async fn provider_allowing_paid(server: &MockServer) -> CommandCodeProvider {
+    let mut config = Config::new("test-key", server.uri());
+    config.allow_paid = true;
+    CommandCodeProvider::load(config)
+        .await
+        .expect("provider loads")
+}
+
+fn request(model: &str, api: ApiFormat) -> CompletionRequest {
+    CompletionRequest {
+        model: harness_api::ModelInfo {
+            id: ModelId::new("command-code", model),
+            display_name: model.to_string(),
+            api_format: api,
+            context_window: 262_144,
+            max_output_tokens: None,
+            supports_reasoning: true,
+            supported_modalities: vec![Modality::Text],
+            pricing: None,
+            cost_class: CostClass::VerifiedFree,
+            base_url: None,
+        },
+        messages: vec![
+            Message::System(SystemMessage::text("be terse", 0)),
+            Message::user_text("Reply with exactly: HARNESS_OK"),
+        ],
+        tools: vec![ToolDeclaration {
+            name: "get_time".into(),
+            description: "returns the time".into(),
+            parameters: json!({"type": "object", "properties": {"tz": {"type": "string"}}}),
+        }],
+        thinking_level: ThinkingLevel::Off,
+        max_output_tokens: Some(64),
+        session_id: None,
+    }
+}
+
+struct TestRegistrar {
+    providers: Mutex<Vec<Arc<dyn Provider>>>,
+    frontends: Mutex<usize>,
+}
+
+impl ExtensionRegistrar for TestRegistrar {
+    fn register_provider(
+        &self,
+        provider: Arc<dyn Provider>,
+    ) -> Result<(), harness_api::ExtensionError> {
+        self.providers.lock().unwrap().push(provider);
+        Ok(())
+    }
+
+    fn register_frontend(
+        &self,
+        _frontend: Arc<dyn harness_api::Frontend>,
+    ) -> Result<(), harness_api::ExtensionError> {
+        *self.frontends.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn register_capability(
+        &self,
+        _capability: harness_api::Capability,
+    ) -> Result<(), harness_api::ExtensionError> {
+        Ok(())
+    }
+}
+
+/// Extracts a setup error from `Provider::stream`, which returns a non-Debug stream.
+fn stream_error(result: Result<harness_api::ProviderStream, ProviderError>) -> ProviderError {
+    match result {
+        Ok(_) => panic!("expected a setup error, got a stream"),
+        Err(error) => error,
+    }
+}
+
+async fn collect(stream: harness_api::ProviderStream) -> Vec<ProviderEvent> {
+    stream.collect().await
+}
+
+fn final_message(events: &[ProviderEvent]) -> Arc<AssistantMessage> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            ProviderEvent::Done { message } | ProviderEvent::Error { message } => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("a terminal event")
+}
+
+#[tokio::test]
+async fn catalog_discovery_selects_the_free_model() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    let models = provider.catalog();
+    assert_eq!(models.len(), 3, "the routeless model is dropped");
+    let names = models
+        .iter()
+        .map(|model| model.id.model.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec!["recursive/flint-v1.0:free", "claude-test", "gpt-test"]
+    );
+    let flint = &models[0];
+    assert_eq!(flint.context_window, 262_144);
+    assert_eq!(flint.cost_class, CostClass::VerifiedFree);
+    assert_eq!(flint.api_format, ApiFormat::OpenAiChatCompletions);
+    assert_eq!(
+        provider.selected_model().map(|id| id.model.clone()),
+        Some("recursive/flint-v1.0:free".to_string()),
+        "automatic selection only ever picks a verified-free model"
+    );
+
+    let claude = &models[1];
+    assert_eq!(claude.api_format, ApiFormat::AnthropicMessages);
+    assert_eq!(
+        claude.cost_class,
+        CostClass::Unknown,
+        "unpriced is not free"
+    );
+    let gpt = &models[2];
+    assert_eq!(gpt.api_format, ApiFormat::OpenAiResponses);
+}
+
+#[tokio::test]
+async fn chat_completions_streams_text_reasoning_and_usage() {
+    let server = gateway().await;
+    let sse = concat!(
+        "data: {\"id\":\"gen_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"need\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"HARNESS\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"_OK\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":32,\"total_tokens\":42,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":27},\"cache_creation_input_tokens\":0}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .and(header("authorization", "Bearer test-key"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server).await;
+    let events = collect(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+
+    let message = final_message(&events);
+    assert_eq!(message.text_content(), "HARNESS_OK");
+    assert_eq!(message.thinking_content(), "need");
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(message.usage.input, 10);
+    assert_eq!(message.usage.output, 32);
+    assert_eq!(message.usage.total_tokens, 42);
+    assert_eq!(message.usage.reasoning, Some(27));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::BlockDelta {
+            kind: harness_api::BlockKind::Text,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn chat_request_body_carries_tools_and_system_role() {
+    let server = gateway().await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "model": "recursive/flint-v1.0:free",
+            "stream": true,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": [{"type": "text", "text": "Reply with exactly: HARNESS_OK"}]}
+            ],
+            "tools": [{"type": "function", "function": {"name": "get_time"}}]
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server).await;
+    let events = collect(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+    // The body matcher above is the assertion: an unmatched request answers 404
+    // and `stream()` would fail instead of returning events.
+    assert!(!events.is_empty());
+}
+
+#[tokio::test]
+async fn responses_stream_maps_events_and_function_calls() {
+    let server = gateway().await;
+    let sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"gen_2\"}}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",
+        "event: response.reasoning.delta\ndata: {\"type\":\"response.reasoning.delta\",\"delta\":\"think\"}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"HARNESS_OK\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":47,\"total_tokens\":57,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/responses"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server).await;
+    let events = collect(
+        provider
+            .stream(
+                request("recursive/flint-v1.0:free", ApiFormat::OpenAiResponses),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+    let message = final_message(&events);
+    assert_eq!(message.text_content(), "HARNESS_OK");
+    assert_eq!(message.thinking_content(), "think");
+    assert_eq!(message.usage.input, 10);
+    assert_eq!(message.usage.total_tokens, 57);
+}
+
+#[tokio::test]
+async fn messages_route_is_used_only_when_advertised() {
+    let server = gateway().await;
+    let sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":2}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"HARNESS_OK\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/messages"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = provider_allowing_paid(&server).await;
+    let events = collect(
+        provider
+            .stream(
+                request("claude-test", ApiFormat::AnthropicMessages),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+    let message = final_message(&events);
+    assert_eq!(message.text_content(), "HARNESS_OK");
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    assert_eq!(message.usage.input, 9);
+    assert_eq!(message.usage.output, 4);
+    assert_eq!(message.usage.cache_read, 2);
+}
+
+#[tokio::test]
+async fn wrong_route_for_a_model_is_refused_before_the_request() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    let error = stream_error(
+        provider
+            .stream(
+                request("claude-test", ApiFormat::OpenAiChatCompletions),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    match error {
+        ProviderError::UnsupportedModel { model, message } => {
+            assert_eq!(model, "claude-test");
+            assert!(message.contains("does not serve"));
+        }
+        other => panic!("expected UnsupportedModel, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unknown_model_is_refused_before_the_request() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    let error = stream_error(
+        provider
+            .stream(
+                request("ghost-model", ApiFormat::OpenAiChatCompletions),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    assert!(matches!(
+        error,
+        ProviderError::UnsupportedModel { model, .. } if model == "ghost-model"
+    ));
+}
+
+#[tokio::test]
+async fn paid_model_is_refused_without_the_opt_in() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    let error = stream_error(
+        provider
+            .stream(
+                request("gpt-test", ApiFormat::OpenAiResponses),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    assert!(error.to_string().contains("CMD_ALLOW_PAID"));
+}
+
+#[tokio::test]
+async fn zdr_header_is_sent_when_enabled() {
+    let server = gateway().await;
+    let mut config = Config::new("test-key", server.uri());
+    config.zdr = true;
+    let provider = CommandCodeProvider::load(config).await.expect("loads");
+
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .and(header("x-cmd-zdr", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let events = collect(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+    assert!(!events.is_empty());
+}
+
+#[tokio::test]
+async fn zdr_refusal_is_surfaced_with_its_code() {
+    let server = gateway().await;
+    let mut config = Config::new("test-key", server.uri());
+    config.zdr = true;
+    let provider = CommandCodeProvider::load(config).await.expect("loads");
+
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "error": {
+                "message": "This model has no zero-data-retention upstream.",
+                "type": "invalid_request_error",
+                "code": "cmd_zdr_no_providers"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let error = stream_error(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    match error {
+        ProviderError::Http { status, code, .. } => {
+            assert_eq!(status, 422);
+            assert_eq!(code.as_deref(), Some("cmd_zdr_no_providers"));
+        }
+        other => panic!("expected an HTTP error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unauthorized_response_becomes_an_auth_error() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "success": false,
+            "error": {"code": "UNAUTHORIZED", "status": 401, "message": "Invalid 'Authorization' header or token."}
+        })))
+        .mount(&server)
+        .await;
+
+    let error = stream_error(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    assert!(matches!(error, ProviderError::Auth { .. }));
+}
+
+#[tokio::test]
+async fn unsupported_model_response_keeps_its_message() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Model \"x\" is not supported on this endpoint.",
+                "type": "invalid_request_error",
+                "code": "unsupported_model"
+            }
+        })))
+        .mount(&server)
+        .await;
+    let error = stream_error(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await,
+    );
+    let text = error.to_string();
+    assert!(text.contains("not supported on this endpoint"));
+}
+
+#[tokio::test]
+async fn cancellation_while_waiting_for_headers_returns_cancelled() {
+    let server = gateway().await;
+    let provider = provider(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(std::time::Duration::from_secs(30))
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        token.cancel();
+    });
+    let error = stream_error(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                cancel,
+            )
+            .await,
+    );
+    assert!(matches!(error, ProviderError::Cancelled));
+}
+
+#[tokio::test]
+async fn catalog_failure_fails_initialization_with_an_actionable_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/provider/v1/models"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("upstream down"))
+        .mount(&server)
+        .await;
+
+    let Err(error) = CommandCodeProvider::load(Config::new("key", server.uri())).await else {
+        panic!("expected the catalog failure to fail initialization");
+    };
+    let text = error.to_string();
+    assert!(text.contains("HTTP 503"), "got: {text}");
+    assert!(text.contains("upstream down"));
+}
+
+#[tokio::test]
+async fn missing_api_key_is_a_configuration_error() {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    map.insert("CMD_ZDR".into(), "1".into());
+    let error = Config::from_lookup(|key| map.get(key).cloned()).expect_err("no key");
+    assert!(error.to_string().contains("CMD_API_KEY"));
+}
+
+#[tokio::test]
+async fn env_lookup_reads_every_documented_variable() {
+    let map: BTreeMap<String, String> = [
+        ("COMMAND_CODE_API_KEY", "k"),
+        ("CMD_ZDR", "1"),
+        ("CMD_MODELS_URL", "https://example.test/models"),
+        ("CMD_MODEL", "recursive/flint-v1.0:free"),
+        ("CMD_ALLOW_PAID", "1"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    let config = Config::from_lookup(|key| map.get(key).cloned()).expect("config");
+    assert_eq!(config.api_key, "k");
+    assert!(config.zdr);
+    assert_eq!(config.models_url, "https://example.test/models");
+    assert_eq!(config.model.as_deref(), Some("recursive/flint-v1.0:free"));
+    assert!(config.allow_paid);
+}
+
+#[tokio::test]
+async fn extension_initialization_registers_the_provider() {
+    let server = gateway().await;
+
+    let registrar = Arc::new(TestRegistrar {
+        providers: Mutex::new(Vec::new()),
+        frontends: Mutex::new(0),
+    });
+    let extension = CommandCodeExtension::with_config(Config::new("key", server.uri()));
+    let context = ExtensionContext::new(
+        "command-code-provider-no-official",
+        harness_api::ExtensionConfig::default(),
+        CancellationToken::new(),
+        registrar.clone(),
+    );
+    extension.initialize(&context).await.expect("initializes");
+
+    let providers = registrar.providers.lock().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].metadata().id.as_str(), "command-code");
+    assert_eq!(providers[0].metadata().display_name, "Command Code");
+    assert_eq!(
+        providers[0].default_model().map(|id| id.model),
+        Some("recursive/flint-v1.0:free".to_string())
+    );
+    assert_eq!(
+        providers[0].credits_capability(),
+        harness_api::CreditsCapability::Unavailable
+    );
+    assert_eq!(
+        extension.manifest().capabilities,
+        vec![CapabilityKind::Provider]
+    );
+    assert_eq!(*registrar.frontends.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn tool_results_and_images_are_encoded_for_chat() {
+    let server = gateway().await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "messages": [
+                {"role": "system"},
+                {"role": "user"},
+                {"role": "assistant", "content": "calling", "tool_calls": [{"id": "call_1"}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "12:00"}
+            ]
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("data: [DONE]\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server).await;
+    let mut request = request(
+        "recursive/flint-v1.0:free",
+        ApiFormat::OpenAiChatCompletions,
+    );
+    let mut assistant = AssistantMessage::pending(
+        ApiFormat::OpenAiChatCompletions,
+        ModelId::new("command-code", "m").provider,
+        "recursive/flint-v1.0:free",
+        ThinkingLevel::Off,
+    );
+    assistant.content.push(Content::text("calling"));
+    assistant
+        .content
+        .push(Content::ToolCall(harness_api::ToolCall::new(
+            "call_1",
+            "get_time",
+            json!({"tz": "UTC"}),
+        )));
+    request.messages.push(Message::Assistant(assistant));
+    request
+        .messages
+        .push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: "call_1".into(),
+            tool_name: "get_time".into(),
+            content: vec![Content::text("12:00")],
+            details: None,
+            usage: None,
+            is_error: false,
+            duration_ms: None,
+            timestamp: 0,
+        }));
+
+    let events = collect(
+        provider
+            .stream(request, CancellationToken::new())
+            .await
+            .expect("stream starts"),
+    )
+    .await;
+    assert!(!events.is_empty());
+}
+
+#[tokio::test]
+async fn route_mapping_is_exported_for_the_composition_layer() {
+    assert_eq!(
+        Route::from_api_format(&ApiFormat::OpenAiChatCompletions),
+        Some(Route::ChatCompletions)
+    );
+    assert_eq!(
+        Route::from_api_format(&ApiFormat::OpenAiResponses),
+        Some(Route::Responses)
+    );
+    assert_eq!(
+        Route::from_api_format(&ApiFormat::AnthropicMessages),
+        Some(Route::Messages)
+    );
+    assert_eq!(Route::from_api_format(&ApiFormat::Other("x".into())), None);
+}

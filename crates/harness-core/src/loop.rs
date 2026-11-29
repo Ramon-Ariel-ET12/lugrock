@@ -12,8 +12,8 @@ use std::time::Instant;
 use harness_api::{
     AgentEvent, AgentHooks, AgentSnapshot, AssistantMessage, CompletionRequest, ExtensionEvent,
     HarnessError, HarnessEvent, Message, ModelInfo, ProviderEvent, QueueMode, QueueSnapshot,
-    RunEndReason, RunId, StopReason, SystemMessage, ThinkingLevel, Tool, ToolCall,
-    ToolDeclaration, ToolResultMessage, TurnContext, TurnDecision,
+    RunEndReason, RunId, StopReason, SystemMessage, ThinkingLevel, Tool, ToolCall, ToolDeclaration,
+    ToolResultMessage, TurnContext, TurnDecision,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -23,10 +23,10 @@ use crate::event_bus::EventBus;
 use crate::extension::ExtensionHost;
 use crate::queue::PendingQueue;
 use crate::registry::ProviderRegistry;
-use crate::state::{declared_tools, AgentState};
+use crate::state::{AgentState, declared_tools};
 use crate::tools::{
-    emit_message, execute_tool_calls, fail_truncated_tool_calls, EmitSink, ToolBatch,
-    ToolRunContext,
+    EmitSink, ToolBatch, ToolRunContext, emit_message, execute_tool_calls,
+    fail_truncated_tool_calls,
 };
 
 /// Fixed runtime settings of one agent.
@@ -135,7 +135,9 @@ impl Agent {
     // ---------------------------------------------------------------- state
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, AgentState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Current state snapshot.
@@ -153,11 +155,17 @@ impl Agent {
     #[must_use]
     pub fn queues(&self) -> QueueSnapshot {
         let (steering, steering_mode) = {
-            let queue = self.steering.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let queue = self
+                .steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (queue.len(), queue.mode())
         };
         let (follow_up, follow_up_mode) = {
-            let queue = self.follow_up.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let queue = self
+                .follow_up
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (queue.len(), queue.mode())
         };
         QueueSnapshot {
@@ -466,17 +474,21 @@ impl Agent {
             cancel: cancel.clone(),
             handle: Mutex::new(None),
         });
-        *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active.clone());
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active.clone());
 
         let agent = Arc::clone(self);
         let task_id = run_id.clone();
         let task_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            agent
-                .run_lifecycle(messages, task_id, task_cancel)
-                .await;
+            agent.run_lifecycle(messages, task_id, task_cancel).await;
         });
-        *active.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        *active
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         Ok(run_id)
     }
 
@@ -501,7 +513,10 @@ impl Agent {
             state.pending_tool_calls.clear();
             state.run_id = None;
         }
-        *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.idle.send_replace(false);
     }
 
@@ -582,14 +597,8 @@ impl Agent {
             (state.model.clone(), state.thinking_level)
         };
         let model = model.ok_or(HarnessError::NoModel)?;
-        if self
-            .registry
-            .provider(model.id.provider.as_str())
-            .is_none()
-        {
-            return Err(HarnessError::NoProvider(
-                model.id.provider.to_string(),
-            ));
+        if self.registry.provider(model.id.provider.as_str()).is_none() {
+            return Err(HarnessError::NoProvider(model.id.provider.to_string()));
         }
 
         let mut run = RunState {
@@ -607,8 +616,7 @@ impl Agent {
             run_id: run_id.clone(),
         })
         .await;
-        self.dispatch(AgentEvent::TurnStart { turn_index: 1 })
-            .await;
+        self.dispatch(AgentEvent::TurnStart { turn_index: 1 }).await;
 
         // The prompt batch announces any tool-loadout change first, as Pi does.
         for message in self.declare_tool_changes(&transcript, messages) {
@@ -707,8 +715,7 @@ impl Agent {
                     return Ok(reason);
                 }
 
-                let calls: Vec<ToolCall> =
-                    message.tool_calls().into_iter().cloned().collect();
+                let calls: Vec<ToolCall> = message.tool_calls().into_iter().cloned().collect();
                 let mut tool_results: Vec<Arc<ToolResultMessage>> = Vec::new();
                 has_more_tool_calls = false;
 
@@ -821,10 +828,7 @@ impl Agent {
         };
 
         let started = Instant::now();
-        let stream = self
-            .registry
-            .stream(request, run.cancel.clone())
-            .await;
+        let stream = self.registry.stream(request, run.cancel.clone()).await;
 
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -894,9 +898,7 @@ impl Agent {
                 | ProviderEvent::BlockEnd { partial: live, .. }
                 | ProviderEvent::ToolCallEnd { partial: live, .. } => {
                     let live = live.clone();
-                    if started_stream
-                        && let Some(last) = transcript.last_mut()
-                    {
+                    if started_stream && let Some(last) = transcript.last_mut() {
                         *last = Message::Assistant((*live).clone());
                     }
                     self.dispatch(AgentEvent::MessageUpdate {
@@ -998,11 +1000,7 @@ impl Agent {
     /// The transcript's system messages are the source of truth: the executable
     /// set is diffed against what the model was told, and a delta system message
     /// is inserted (or an existing pending one is patched) when they differ.
-    fn declare_tool_changes(
-        &self,
-        transcript: &[Message],
-        pending: Vec<Message>,
-    ) -> Vec<Message> {
+    fn declare_tool_changes(&self, transcript: &[Message], pending: Vec<Message>) -> Vec<Message> {
         let pending_system = pending
             .iter()
             .rposition(|message| matches!(message, Message::System(_)));

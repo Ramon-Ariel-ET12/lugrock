@@ -129,7 +129,11 @@ impl AgentState {
     /// Reads the snapshot projection.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
-    pub fn snapshot(&self, queues: QueueSnapshot, extensions: Vec<ExtensionState>) -> AgentSnapshot {
+    pub fn snapshot(
+        &self,
+        queues: QueueSnapshot,
+        extensions: Vec<ExtensionState>,
+    ) -> AgentSnapshot {
         let context_window = self.model.as_ref().map_or(0, |m| m.context_window);
         AgentSnapshot {
             run_id: self.run_id.clone(),
@@ -148,9 +152,7 @@ impl AgentState {
                 tokens: self.last_context_tokens,
                 context_window,
                 percent: match (self.last_context_tokens, context_window) {
-                    (Some(tokens), w) if w > 0 => {
-                        Some(tokens as f64 / w as f64 * 100.0)
-                    }
+                    (Some(tokens), w) if w > 0 => Some(tokens as f64 / w as f64 * 100.0),
                     _ => None,
                 },
             },
@@ -197,7 +199,10 @@ impl AgentState {
 pub fn declarations_for(tools: &[Arc<dyn Tool>]) -> Vec<ToolDeclaration> {
     let mut descriptors: Vec<ToolDescriptor> = tools.iter().map(|t| t.descriptor()).collect();
     descriptors.sort_by(|a, b| a.name.cmp(&b.name));
-    descriptors.iter().map(ToolDescriptor::declaration).collect()
+    descriptors
+        .iter()
+        .map(ToolDescriptor::declaration)
+        .collect()
 }
 
 /// Folds the tool declarations announced by a transcript.

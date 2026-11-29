@@ -181,7 +181,10 @@ impl AssistantMessage {
     /// Every tool call in the message, in order.
     #[must_use]
     pub fn tool_calls(&self) -> Vec<&ToolCall> {
-        self.content.iter().filter_map(Content::as_tool_call).collect()
+        self.content
+            .iter()
+            .filter_map(Content::as_tool_call)
+            .collect()
     }
 
     /// True when the message ended in failure.

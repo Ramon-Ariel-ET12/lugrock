@@ -20,14 +20,12 @@ mod agent_loop;
 
 pub use event_bus::EventBus;
 pub use extension::{ExtensionHost, Registrar};
-pub use harness::{
-    AgentHandle, DEFAULT_SYSTEM_PROMPT, Harness, HarnessBuilder, HarnessConfig,
-};
+pub use harness::{AgentHandle, DEFAULT_SYSTEM_PROMPT, Harness, HarnessBuilder, HarnessConfig};
 pub use queue::PendingQueue;
 pub use registry::{ProviderRegistry, RegisteredProvider};
 pub use tools::{
-    emit_message, execute_tool_calls, fail_truncated_tool_calls, tool_result_message, EmitSink,
-    FinalizedToolCall, PreparedToolCall, ToolBatch, ToolRunContext,
+    EmitSink, FinalizedToolCall, PreparedToolCall, ToolBatch, ToolRunContext, emit_message,
+    execute_tool_calls, fail_truncated_tool_calls, tool_result_message,
 };
 
 /// The agent runtime, for embedding a loop without the harness facade.

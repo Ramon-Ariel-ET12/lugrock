@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use harness_api::{
     ExtensionContext, ExtensionError, ExtensionManifest, ExtensionStage, Frontend, FrontendApi,
-    FrontendError, FrontendManifest, HarnessExtension, HarnessError, ModelId,
+    FrontendError, FrontendManifest, HarnessError, HarnessExtension, ModelId,
 };
 use harness_core::{Harness, HarnessConfig};
 use tokio_util::sync::CancellationToken;
@@ -52,7 +52,12 @@ struct DuplicateProviderExtension {
 #[async_trait]
 impl HarnessExtension for DuplicateProviderExtension {
     fn manifest(&self) -> ExtensionManifest {
-        ExtensionManifest::new("duplicate", "Duplicate", "0.1.0", "registers the same provider")
+        ExtensionManifest::new(
+            "duplicate",
+            "Duplicate",
+            "0.1.0",
+            "registers the same provider",
+        )
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -160,10 +165,7 @@ impl Frontend for RecordingFrontend {
         _cancel: CancellationToken,
     ) -> Result<(), FrontendError> {
         self.ran.store(true, Ordering::SeqCst);
-        *self.saw_model.lock().unwrap() = api
-            .snapshot()
-            .model
-            .map(|model| model.display_name);
+        *self.saw_model.lock().unwrap() = api.snapshot().model.map(|model| model.display_name);
         *self.saw_state.lock().unwrap() = api.extension_states().first().map(|state| state.stage);
         let run = api.prompt("from the frontend".to_string()).await?;
         api.wait_for_idle().await;
