@@ -1,128 +1,209 @@
-//! Rendering: conversation, input line, and the status/metrics panel.
+//! Rendering: a Claude-Code-style transcript, a single prompt line, and a
+//! compact metrics footer.
+//!
+//! The transcript uses role markers instead of labels and frames: `>` for the
+//! user, `⏺` for the agent, `✻` for reasoning, `⎿` for tool output, `✗` for
+//! failures. Attachments render as one dim summary line, never as the pasted
+//! file. Below the prompt line sit the status and metrics the brief requires.
 
-use harness_api::{AssistantMessage, Content, ContextUsage, Message, ModelInfo, ToolResultMessage};
+use harness_api::{
+    AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo, ToolResultMessage,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::app::AppState;
+use crate::attach;
 use crate::format;
 
 const USER_COLOR: Color = Color::Cyan;
-const ASSISTANT_COLOR: Color = Color::Green;
+const AGENT_COLOR: Color = Color::Green;
 const TOOL_COLOR: Color = Color::Magenta;
-const THINKING_COLOR: Color = Color::DarkGray;
+const MUTED: Color = Color::DarkGray;
 const ERROR_COLOR: Color = Color::Red;
-const LABEL_COLOR: Color = Color::DarkGray;
 const NOTE_COLOR: Color = Color::Blue;
+const HINT_COLOR: Color = Color::DarkGray;
+
+const USER_MARK: &str = ">";
+const AGENT_MARK: &str = "⏺";
+const THINKING_MARK: &str = "✻";
+const TOOL_RESULT_MARK: &str = "⎿";
+const ERROR_MARK: &str = "✗";
+const NOTE_MARK: &str = "·";
+const BANNER_MARK: &str = "✻";
 
 /// Draws the whole interface.
 pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     let area = frame.area();
-    let status_height = u16::try_from(status_lines(app).len() + 2).unwrap_or(9);
+    let footer = footer_lines(app);
+    let footer_height = u16::try_from(footer.len()).unwrap_or(6);
+
     let chunks = Layout::vertical([
         Constraint::Min(3),
-        Constraint::Length(3),
-        Constraint::Length(status_height),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(footer_height),
     ])
     .split(area);
 
     draw_conversation(frame, chunks[0], app);
-    draw_input(frame, chunks[1], app);
-    draw_status(frame, chunks[2], app);
+    draw_rule(frame, chunks[1]);
+    draw_input(frame, chunks[2], app);
+    draw_rule(frame, chunks[3]);
+    draw_footer(frame, chunks[4], &footer);
+    draw_completion(frame, chunks[2], app);
+}
+
+fn draw_rule(frame: &mut Frame<'_>, area: Rect) {
+    let rule = "─".repeat(usize::from(area.width));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(MUTED)))),
+        area,
+    );
 }
 
 fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let width = usize::from(area.width.saturating_sub(2).max(10));
-    let lines = conversation_with_notices(&app.snapshot, &app.notices, width, app.tick);
-    let height = usize::from(area.height.saturating_sub(2));
+    let width = usize::from(area.width.saturating_sub(1).max(10));
+    let lines = transcript_lines(app, width);
+    let height = usize::from(area.height);
     let offset = if app.scroll == usize::MAX {
         lines.len().saturating_sub(height)
     } else {
         app.scroll.min(lines.len().saturating_sub(1))
     };
-
-    let paragraph = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" conversation "),
-        )
-        .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0));
+    let paragraph = Paragraph::new(lines).scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0));
     frame.render_widget(paragraph, area);
 }
 
 fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let status = if app.is_running() {
-        "queues as steering"
+    let marker = if app.is_running() {
+        THINKING_MARK
     } else {
-        "enter sends"
+        USER_MARK
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" prompt · {status} · esc aborts · ctrl+q quits "));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let text = app.input.text();
+    let style = if app.is_running() {
+        Style::default().fg(MUTED)
+    } else {
+        Style::default().fg(USER_COLOR)
+    };
     let line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(USER_COLOR)),
-        Span::raw(text.clone()),
+        Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
+        Span::raw(app.input.text()),
     ]);
-    frame.render_widget(Paragraph::new(line), inner);
+    frame.render_widget(Paragraph::new(line), area);
 
-    let cursor = app.input.cursor();
-    let x = inner
+    let x = area
         .x
         .saturating_add(2)
-        .saturating_add(u16::try_from(cursor).unwrap_or(u16::MAX));
-    if x < inner.x.saturating_add(inner.width) {
-        frame.set_cursor_position((x, inner.y));
+        .saturating_add(u16::try_from(app.input.cursor()).unwrap_or(u16::MAX));
+    if x < area.x.saturating_add(area.width) {
+        frame.set_cursor_position((x, area.y));
     }
 }
 
-fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" status and metrics ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
+    let Some(completion) = &app.completion else {
+        return;
+    };
+    if completion.candidates.is_empty() {
+        return;
+    }
+    let rows = completion.candidates.len().min(8);
+    let height = u16::try_from(rows).unwrap_or(8) + 2;
+    let width = input.width.saturating_sub(2).clamp(20, 72);
+    let y = input.y.saturating_sub(height);
+    let area = Rect::new(input.x, y, width, height);
 
-    let lines = status_lines(app)
-        .into_iter()
-        .map(Line::from)
+    let items = completion
+        .candidates
+        .iter()
+        .take(rows)
+        .map(|candidate| {
+            let is_dir = candidate.ends_with('/');
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_dir { "▸ " } else { "  " },
+                    Style::default().fg(if is_dir { USER_COLOR } else { MUTED }),
+                ),
+                Span::styled(candidate.clone(), Style::default()),
+            ]))
+        })
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED))
+                .title(Span::styled(" @path ", Style::default().fg(HINT_COLOR))),
+        )
+        .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Reset));
+    let mut state = ListState::default();
+    state.select(Some(completion.selected.min(rows.saturating_sub(1))));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// The status panel contents, as plain strings.
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
+    let styled = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let style = if index == 0 {
+                Style::default().fg(HINT_COLOR)
+            } else if line.starts_with("error:") || line.starts_with("extension failed:") {
+                Style::default().fg(ERROR_COLOR)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(line.clone(), style))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(styled), area);
+}
+
+/// The footer contents, as plain strings.
 #[must_use]
-pub fn status_lines(app: &AppState) -> Vec<String> {
+pub fn footer_lines(app: &AppState) -> Vec<String> {
     let snapshot = &app.snapshot;
     let provider = snapshot.model.as_ref().map_or_else(
         || "none".to_string(),
         |model| app.provider_name(model.id.provider.as_str()),
     );
-    let model = match &snapshot.model {
-        Some(model) => model.display_name.clone(),
-        None => "none".to_string(),
+    let model = snapshot
+        .model
+        .as_ref()
+        .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
+
+    let hints = if app.is_running() {
+        format!(
+            "Status: {}   esc interrupt · ⇥ complete · ctrl+q quit",
+            app.status_text()
+        )
+    } else {
+        format!(
+            "Status: {}   ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit",
+            app.status_text()
+        )
     };
 
     let mut lines = vec![
-        format!("Provider: {provider}          Model: {model}"),
-        format!("Status: {}", app.status_text()),
+        hints,
+        format!("Provider: {provider}   Model: {model}"),
         format::usage_line(&snapshot.usage),
-        format!("Context: {}", format::context(&snapshot.context)),
         format!(
-            "Estimated cost: {}          Account credits: {}",
+            "Context: {}   Estimated cost: {}   Account credits: {}",
+            format::context(&snapshot.context),
             format::cost(
                 snapshot.usage.cost.as_ref(),
                 snapshot
                     .model
                     .as_ref()
-                    .map_or(harness_api::CostClass::Unknown, |model| model.cost_class)
+                    .map_or(CostClass::Unknown, |model| { model.cost_class })
             ),
             format::credits(snapshot.credits.as_ref())
         ),
@@ -131,7 +212,7 @@ pub fn status_lines(app: &AppState) -> Vec<String> {
     let mut extras = Vec::new();
     if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
         extras.push(format!(
-            "queued: {} steering / {} follow-up",
+            "queued {} steering / {} follow-up",
             snapshot.queues.steering, snapshot.queues.follow_up
         ));
     }
@@ -147,32 +228,18 @@ pub fn status_lines(app: &AppState) -> Vec<String> {
     lines
 }
 
-/// Conversation lines, already wrapped to `width`.
+/// The transcript, already wrapped to `width`.
 #[must_use]
-pub fn conversation_lines(
-    snapshot: &harness_api::AgentSnapshot,
-    width: usize,
-    tick: usize,
-) -> Vec<Line<'static>> {
-    conversation_with_notices(snapshot, &[], width, tick)
-}
-
-/// Conversation lines including informational notices from slash commands.
-#[must_use]
-pub fn conversation_with_notices(
-    snapshot: &harness_api::AgentSnapshot,
-    snapshot_notices: &[String],
-    width: usize,
-    tick: usize,
-) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let snapshot = &app.snapshot;
+    let mut lines = banner(app, width);
 
     for message in snapshot.messages.iter().skip(1) {
         match message {
             Message::System(system) => {
                 let text = system.text_content();
                 if !text.trim().is_empty() {
-                    push_block(&mut lines, "system", &text, LABEL_COLOR, width);
+                    push_marked(&mut lines, NOTE_MARK, MUTED, &text, width);
                 }
             }
             Message::User(user) => {
@@ -182,73 +249,104 @@ pub fn conversation_with_notices(
                     .filter_map(Content::as_text)
                     .collect::<Vec<_>>()
                     .join("\n");
-                push_block(&mut lines, "you", &text, USER_COLOR, width);
+                let (visible, chips) = attach::split(&text);
+                push_marked(&mut lines, USER_MARK, USER_COLOR, &visible, width);
+                for chip in chips {
+                    push_marked(&mut lines, TOOL_RESULT_MARK, MUTED, &chip, width);
+                }
             }
-            Message::Assistant(assistant) => {
-                push_assistant(&mut lines, assistant, width, false);
-            }
-            Message::ToolResult(result) => {
-                push_tool_result(&mut lines, result, width);
-            }
+            Message::Assistant(assistant) => push_assistant(&mut lines, assistant, width, None),
+            Message::ToolResult(result) => push_tool_result(&mut lines, result, width),
         }
     }
 
     if let Some(partial) = &snapshot.streaming_message {
-        push_assistant(&mut lines, partial, width, true);
-        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][tick % 8];
-        lines.push(Line::from(Span::styled(
-            format!("{spinner} streaming…"),
-            Style::default().fg(THINKING_COLOR),
-        )));
+        push_assistant(&mut lines, partial, width, app.elapsed_secs());
     }
 
-    for notice in snapshot_notices {
-        push_block(&mut lines, "note", notice, NOTE_COLOR, width);
+    for notice in &app.notices {
+        push_marked(&mut lines, NOTE_MARK, NOTE_COLOR, notice, width);
     }
 
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Type a prompt and press Enter, /help for commands.".to_string(),
-            Style::default().fg(THINKING_COLOR),
-        )));
+        push_marked(
+            &mut lines,
+            NOTE_MARK,
+            MUTED,
+            "type a prompt and press enter — /help lists commands",
+            width,
+        );
     }
     lines
 }
 
+fn banner(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let snapshot = &app.snapshot;
+    let provider = snapshot.model.as_ref().map_or_else(
+        || "no provider".to_string(),
+        |model| app.provider_name(model.id.provider.as_str()),
+    );
+    let model = snapshot.model.as_ref().map_or_else(
+        || "no model".to_string(),
+        |model| model.display_name.clone(),
+    );
+    let cwd = app.root.display().to_string();
+
+    let mut lines = Vec::new();
+    push_marked(
+        &mut lines,
+        BANNER_MARK,
+        AGENT_COLOR,
+        &format!("own-harness · {provider} · {model}"),
+        width,
+    );
+    push_marked(
+        &mut lines,
+        "",
+        MUTED,
+        &format!("cwd {cwd} · /help commands · @path attaches files"),
+        width,
+    );
+    lines.push(Line::from(""));
+    lines
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn push_assistant(
     lines: &mut Vec<Line<'static>>,
     assistant: &AssistantMessage,
     width: usize,
-    streaming: bool,
+    elapsed: Option<f64>,
 ) {
-    let text = assistant.text_content();
     let thinking = assistant.thinking_content();
     if !thinking.is_empty() {
-        push_block(lines, "thinking", &thinking, THINKING_COLOR, width);
+        push_marked(lines, THINKING_MARK, MUTED, &thinking, width);
     }
     for call in assistant.tool_calls() {
-        let arguments = call
-            .arguments
-            .as_object()
-            .map_or_else(String::new, |_| call.arguments.to_string());
-        let line = format!("→ {}({arguments})", call.name);
-        for wrapped in wrap(&line, width.saturating_sub(2)) {
-            lines.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(wrapped, Style::default().fg(TOOL_COLOR)),
-            ]));
-        }
+        let line = format!("{}({})", call.name, call.arguments);
+        push_marked(lines, AGENT_MARK, TOOL_COLOR, &line, width);
     }
+    let text = assistant.text_content();
     if !text.is_empty() {
-        let label = if streaming { "agent…" } else { "agent" };
-        push_block(lines, label, &text, ASSISTANT_COLOR, width);
+        push_marked(lines, AGENT_MARK, AGENT_COLOR, &text, width);
     }
     if assistant.is_failure() {
         let message = assistant
             .error_message
             .clone()
             .unwrap_or_else(|| "request failed".to_string());
-        push_block(lines, "error", &message, ERROR_COLOR, width);
+        push_marked(lines, ERROR_MARK, ERROR_COLOR, &message, width);
+    }
+    if let Some(elapsed) = elapsed {
+        let frame = elapsed.max(0.0).round() as usize;
+        let spinner = ["✻", "✶", "✷", "✸"][frame % 4];
+        push_marked(
+            lines,
+            "",
+            MUTED,
+            &format!("{spinner} streaming… {elapsed:.1}s"),
+            width,
+        );
     }
 }
 
@@ -263,29 +361,33 @@ fn push_tool_result(lines: &mut Vec<Line<'static>>, result: &ToolResultMessage, 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let label = if result.is_error {
-        "tool error"
-    } else {
-        "tool result"
-    };
-    let color = if result.is_error {
-        ERROR_COLOR
-    } else {
-        THINKING_COLOR
-    };
-    push_block(lines, label, &text, color, width);
+    let color = if result.is_error { ERROR_COLOR } else { MUTED };
+    push_marked(lines, TOOL_RESULT_MARK, color, &text, width);
 }
 
-fn push_block(lines: &mut Vec<Line<'static>>, label: &str, text: &str, color: Color, width: usize) {
+/// Pushes one marked block: the marker on the first line, two spaces after.
+fn push_marked(
+    lines: &mut Vec<Line<'static>>,
+    marker: &str,
+    color: Color,
+    text: &str,
+    width: usize,
+) {
+    // One marker column plus a space, always: continuation lines keep the indent
+    // so wrapped output stays aligned.
     let wrapped = wrap(text, width.saturating_sub(2));
     for (index, chunk) in wrapped.into_iter().enumerate() {
         let prefix = if index == 0 {
-            Span::styled(
-                format!("{label:<8} "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )
+            if marker.is_empty() {
+                Span::raw("  ")
+            } else {
+                Span::styled(
+                    format!("{marker} "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )
+            }
         } else {
-            Span::raw("         ")
+            Span::raw("  ")
         };
         lines.push(Line::from(vec![
             prefix,

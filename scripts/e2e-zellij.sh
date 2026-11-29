@@ -170,10 +170,30 @@ else
     fail "Free model confirmed by the runtime" "no VerifiedFree line in the log"
 fi
 
+# ---------------------------------------------------------- path completion
+
+note "Completing a file reference"
+type_text "@Cargo.t"
+send_key "Tab"
+if wait_for "> @Cargo.toml" 10; then
+    pass "Path completion" "tab completed @Cargo.t to @Cargo.toml"
+else
+    fail "Path completion" "the completion popup did not complete the path"
+    fail_screen
+fi
+send_key "Ctrl u"
+press_enter
+sleep 1
+if screen | grep -qF "Status: Idle"; then
+    pass "Clear input" "ctrl+u emptied the line (enter sent nothing)"
+else
+    fail "Clear input" "the line was not empty after ctrl+u"
+fi
+
 # ------------------------------------------------------- prompt and stream
 
-note "Submitting a prompt"
-type_text "Reply with exactly: HARNESS_OK"
+note "Submitting a prompt with an attached file"
+type_text "Reply with exactly: HARNESS_OK @Cargo.toml"
 press_enter
 
 SAW_STREAMING=0
@@ -190,6 +210,19 @@ if wait_for "Status: Idle" 30; then
     pass "Conversation rendering" "answer rendered and the run settled"
 else
     fail "Conversation rendering" "status never returned to Idle"
+fi
+
+if screen | grep -qF "@Cargo.toml ·"; then
+    pass "File attachment" "the referenced file is attached and shown as one line"
+else
+    fail "File attachment" "no attachment summary in the transcript"
+    fail_screen
+fi
+
+if screen | grep -qF "> Reply with exactly: HARNESS_OK @Cargo.toml"; then
+    pass "Prompt line shows the reference" "user text keeps @Cargo.toml"
+else
+    fail "Prompt line shows the reference" "the typed text was not rendered"
 fi
 
 TOKENS_LINE="$(screen | grep -m1 'Input ' || true)"

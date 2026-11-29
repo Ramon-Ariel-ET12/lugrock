@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod attach;
 pub mod command;
+pub mod completion;
 pub mod format;
 pub mod keys;
 pub mod ui;
@@ -41,12 +43,15 @@ pub const FRONTEND_ID: &str = "agent-tui";
 pub struct TuiConfig {
     /// Refresh interval for the elapsed counter and snapshot.
     pub tick: Duration,
+    /// Root `@path` references are resolved against (default: the working directory).
+    pub root: Option<std::path::PathBuf>,
 }
 
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             tick: Duration::from_millis(200),
+            root: None,
         }
     }
 }
@@ -76,7 +81,10 @@ impl AgentTui {
         api: Arc<dyn FrontendApi>,
         cancel: CancellationToken,
     ) -> Result<(), FrontendError> {
-        let mut app = bootstrap(api.as_ref());
+        let mut app = match &self.config.root {
+            Some(root) => bootstrap_at(api.as_ref(), root.clone()),
+            None => bootstrap(api.as_ref()),
+        };
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -170,7 +178,14 @@ impl HarnessExtension for AgentTui {
 /// Builds the initial application state from a snapshot.
 #[must_use]
 pub fn bootstrap(api: &dyn FrontendApi) -> AppState {
-    let mut app = AppState::new(api.snapshot());
+    let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    bootstrap_at(api, root)
+}
+
+/// Builds the initial application state with an explicit `@path` root.
+#[must_use]
+pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState {
+    let mut app = AppState::with_root(api.snapshot(), root);
     app.providers = api
         .providers()
         .into_iter()
@@ -194,13 +209,46 @@ pub async fn handle_key(
     api: &dyn FrontendApi,
     key: KeyEvent,
 ) -> Result<bool, FrontendError> {
+    // An open completion list owns the arrow keys and Esc; Tab is handled by
+    // `Action::Complete` so it also *opens* the list.
+    if app.completion_open() {
+        match key.code {
+            crossterm::event::KeyCode::Esc => {
+                app.dismiss_completion();
+                return Ok(false);
+            }
+            crossterm::event::KeyCode::Up => {
+                app.move_completion(false);
+                return Ok(false);
+            }
+            crossterm::event::KeyCode::Down => {
+                app.move_completion(true);
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+
     let action = keys::action_for(key, app.is_running());
     if action == Action::Abort {
         api.abort();
         app.refresh(api.snapshot());
         return Ok(false);
     }
-    match app.apply(&action) {
+    let outcome = app.apply(&action);
+    if matches!(
+        action,
+        Action::Insert(_)
+            | Action::Backspace
+            | Action::Delete
+            | Action::Left
+            | Action::Right
+            | Action::Home
+            | Action::End
+    ) {
+        app.refresh_completion();
+    }
+    match outcome {
         Outcome::None => Ok(false),
         Outcome::Quit => Ok(true),
         Outcome::Abort => {
@@ -211,13 +259,27 @@ pub async fn handle_key(
             if let Some(command) = command::parse(&text) {
                 return handle_command(app, api, command).await;
             }
+            // `@path` references are resolved here, by the frontend: the prompt
+            // the model receives carries the file or listing, the transcript
+            // still shows what the user typed.
+            let composed = match attach::collect(&text, &app.root) {
+                Ok(attachments) if !attachments.is_empty() => attach::compose(&text, &attachments),
+                Ok(_) => text.clone(),
+                Err(errors) => {
+                    app.record_error(errors.join("; "));
+                    // Bad reference: give the line back so it can be fixed.
+                    app.input.set(&text);
+                    return Ok(false);
+                }
+            };
             let result = if app.is_running() {
-                api.steer(text)
+                api.steer(composed)
             } else {
-                api.prompt(text).await.map(|_| ())
+                api.prompt(composed).await.map(|_| ())
             };
             if let Err(error) = result {
                 app.record_error(error.to_string());
+                app.input.set(&text);
             }
             app.refresh(api.snapshot());
             Ok(false)
@@ -507,7 +569,11 @@ mod tests {
             "a verified-free model is labelled, not priced"
         );
         assert!(screen.contains("Account credits: unavailable"));
-        assert!(screen.contains("prompt"), "the input block is labelled");
+        // Claude-Code-style chrome: banner, prompt marker, key hints.
+        assert!(screen.contains("✻ own-harness"), "{screen}");
+        assert!(screen.contains("cwd "), "the attach root is visible");
+        assert!(screen.contains("> "), "the prompt marker");
+        assert!(screen.contains("⏎ send"), "the key hints");
     }
 
     #[tokio::test]
@@ -534,8 +600,8 @@ mod tests {
         let screen = render(&app, 100, 30);
 
         assert!(screen.contains("HARNESS_OK"), "{screen}");
-        assert!(screen.contains("you"), "{screen}");
-        assert!(screen.contains("agent…"));
+        assert!(screen.contains("> Reply with exactly"), "{screen}");
+        assert!(screen.contains("⏺ HARNESS_OK"), "{screen}");
         assert!(screen.contains("streaming…"));
         assert!(screen.contains("Status: Streaming"));
     }
@@ -563,8 +629,7 @@ mod tests {
 
         let screen = render(&app, 100, 30);
         assert!(screen.contains("Status: Error"));
-        assert!(screen.contains("Operation aborted"));
-        assert!(screen.contains("error"));
+        assert!(screen.contains("✗ Operation aborted"), "{screen}");
     }
 
     #[tokio::test]
@@ -833,8 +898,10 @@ mod tests {
         assert!(notice.contains("42 ms"), "{notice}");
 
         let screen = render(&app, 100, 30);
-        assert!(screen.contains("note"), "the notice is rendered: {screen}");
-        assert!(screen.contains("reloaded"));
+        assert!(
+            screen.contains("· reloaded"),
+            "the notice is rendered: {screen}"
+        );
         assert!(app.input.text().is_empty());
     }
 
@@ -890,5 +957,209 @@ mod tests {
             "{:?}",
             app.error
         );
+    }
+
+    // --------------------------------------------------------- @path support
+
+    fn temp_project(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("own-harness-tui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("write");
+        std::fs::write(dir.join("notes.txt"), "hello from the file\n").expect("write");
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").expect("write");
+        dir
+    }
+
+    async fn type_text(app: &mut AppState, api: &dyn FrontendApi, text: &str) {
+        for character in text.chars() {
+            handle_key(
+                app,
+                api,
+                KeyEvent::new(
+                    crossterm::event::KeyCode::Char(character),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .expect("key");
+        }
+    }
+
+    #[tokio::test]
+    async fn at_references_are_attached_to_the_prompt() {
+        let root = temp_project("attach");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        submit(&mut app, runtime.as_ref(), "explain @notes.txt").await;
+
+        let prompts = runtime.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("<attached path=\"notes.txt\" kind=\"file\""),
+            "the attachment block is in the prompt: {}",
+            prompts[0]
+        );
+        assert!(prompts[0].contains("hello from the file"));
+        assert!(app.input.text().is_empty());
+    }
+
+    #[tokio::test]
+    async fn directory_references_attach_a_listing() {
+        let root = temp_project("dir");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        submit(&mut app, runtime.as_ref(), "review @src/").await;
+
+        let prompts = runtime.prompts();
+        assert!(prompts[0].contains("kind=\"dir\""), "{}", prompts[0]);
+        assert!(prompts[0].contains("src/main.rs"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_reference_is_reported_and_the_line_is_kept() {
+        let root = temp_project("missing");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        submit(&mut app, runtime.as_ref(), "read @nope.txt").await;
+
+        assert!(runtime.prompts().is_empty(), "nothing is sent");
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("@nope.txt")),
+            "{:?}",
+            app.error
+        );
+        assert_eq!(app.input.text(), "read @nope.txt", "the line is given back");
+    }
+
+    #[tokio::test]
+    async fn attached_content_is_not_re_rendered_in_the_transcript() {
+        let root = temp_project("chip");
+        let attachments = attach::collect("@notes.txt", &root).expect("collect");
+        let composed = attach::compose("see @notes.txt", &attachments);
+
+        let mut snapshot = snapshot_with(true);
+        snapshot.messages = Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::User(harness_api::UserMessage {
+                content: vec![Content::text(composed)],
+                timestamp: 0,
+            }),
+        ]);
+        let app = AppState::with_root(snapshot, root);
+        let screen = render(&app, 100, 40);
+
+        assert!(screen.contains("> see @notes.txt"), "{screen}");
+        assert!(screen.contains("⎿ @notes.txt · 1 lines"), "{screen}");
+        assert!(
+            !screen.contains("hello from the file"),
+            "the file body stays out of the transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_completes_a_path_reference() {
+        let root = temp_project("complete");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        type_text(&mut app, runtime.as_ref(), "@Carg").await;
+        assert!(app.completion_open(), "typing a reference opens the list");
+        let screen = render(&app, 100, 40);
+        assert!(screen.contains("@path"), "the popup is titled: {screen}");
+        assert!(screen.contains("Cargo.toml"), "{screen}");
+
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Tab,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("tab");
+
+        assert_eq!(app.input.text(), "@Cargo.toml ");
+        assert!(!app.completion_open(), "a file closes the list");
+    }
+
+    #[tokio::test]
+    async fn completing_a_directory_keeps_the_list_open() {
+        let root = temp_project("complete-dir");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        type_text(&mut app, runtime.as_ref(), "@s").await;
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Tab,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("tab");
+
+        assert_eq!(app.input.text(), "@src/");
+        assert!(app.completion_open(), "the next level is offered");
+        assert_eq!(
+            app.completion.as_ref().map(|open| open.candidates.clone()),
+            Some(vec!["src/main.rs".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn escape_closes_the_completion_without_aborting() {
+        let root = temp_project("escape");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        type_text(&mut app, runtime.as_ref(), "@C").await;
+        assert!(app.completion_open());
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("esc");
+
+        assert!(!app.completion_open());
+        assert_eq!(runtime.aborts(), 0, "esc closed the list, not the run");
+        assert_eq!(app.input.text(), "@C");
+    }
+
+    #[tokio::test]
+    async fn ctrl_u_clears_the_line_and_the_completion() {
+        let root = temp_project("clear");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        type_text(&mut app, runtime.as_ref(), "@C").await;
+        assert!(app.completion_open());
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Char('u'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ),
+        )
+        .await
+        .expect("ctrl+u");
+
+        assert!(app.input.text().is_empty());
+        assert!(!app.completion_open());
     }
 }

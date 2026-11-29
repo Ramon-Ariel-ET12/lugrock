@@ -82,5 +82,11 @@ extension marketplaces, advanced TUI navigation, other concrete providers.
   and `CapabilityKind` already name tools, storage, context, middleware and
   observability, and `register_capability` rejects them with a precise error until
   they exist.
+* **Attachments are prompt text, not a first-class type.** `@path` support lives
+  in the TUI: references are resolved against the working directory and appended
+  as delimited `<attached …>` blocks. There is no image/attachment content type in
+  the public API yet, no `@` references for other frontends, and the caps are
+  deliberate (48 KiB per file, 192 KiB per prompt, 200 entries and depth 3 for
+  directories; binary files are replaced by a note).
 * **Logging in TUI mode goes to a file** (`own-harness.log` by default) because
   stdout/stderr belong to the interface. `HARNESS_LOG` selects the filter.

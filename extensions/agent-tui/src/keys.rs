@@ -35,6 +35,10 @@ pub enum Action {
     PageDown,
     /// Jump to the newest output.
     ScrollToBottom,
+    /// Accept the highlighted `@path` completion, or open the list.
+    Complete,
+    /// Clear the input line.
+    ClearInput,
     /// Nothing to do.
     None,
 }
@@ -56,7 +60,8 @@ pub fn action_for(key: KeyEvent, running: bool) -> Action {
             }
         }
         KeyCode::Char('q' | 'd') if ctrl => Action::Quit,
-        KeyCode::Char('u') if ctrl => Action::None,
+        KeyCode::Char('u') if ctrl => Action::ClearInput,
+        KeyCode::Char('e') if ctrl => Action::ScrollToBottom,
         KeyCode::Char(character) => Action::Insert(character),
         KeyCode::Enter => Action::Submit,
         KeyCode::Esc => {
@@ -76,7 +81,7 @@ pub fn action_for(key: KeyEvent, running: bool) -> Action {
         KeyCode::Down => Action::ScrollDown,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
-        KeyCode::Tab => Action::ScrollToBottom,
+        KeyCode::Tab => Action::Complete,
         _ => Action::None,
     }
 }
@@ -139,6 +144,12 @@ mod tests {
         assert_eq!(action_for(key(KeyCode::Down), false), Action::ScrollDown);
         assert_eq!(action_for(key(KeyCode::PageUp), false), Action::PageUp);
         assert_eq!(action_for(key(KeyCode::PageDown), false), Action::PageDown);
-        assert_eq!(action_for(key(KeyCode::Tab), false), Action::ScrollToBottom);
+        assert_eq!(action_for(ctrl('e'), false), Action::ScrollToBottom);
+    }
+
+    #[test]
+    fn tab_completes_paths_and_ctrl_u_clears_the_line() {
+        assert_eq!(action_for(key(KeyCode::Tab), false), Action::Complete);
+        assert_eq!(action_for(ctrl('u'), false), Action::ClearInput);
     }
 }

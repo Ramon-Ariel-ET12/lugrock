@@ -82,6 +82,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 * Slash commands: `/reload` (re-run the extension lifecycle and report what
   changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
   to the model.
+* Interface: Claude-Code-style transcript with role markers (`>`, `⏺`, `✻`, `⎿`,
+  `✗`), a single prompt line between rules, and a metrics footer.
+* `@path` references: files are attached with their content, directories as a
+  bounded listing, both under hard caps (48 KiB/file, 192 KiB/prompt, 200 entries,
+  depth 3); binary files are noted instead of pasted. A completion popup lists
+  candidate paths as you type (`Tab` accepts, directories continue a level), and a
+  missing path is reported without sending anything, with the line given back.
 * Renders only from public snapshots and events; terminal state restored on quit
   and on panic.
 
@@ -92,13 +99,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   182 passed, 0 failed
+cargo test --workspace                                   208 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 6, `harness-core` 81 (16 unit + 65 integration
 across 10 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `agent-tui` 38.
+integration), `agent-tui` 64.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -151,7 +158,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-184530
+Temporary session: harness-e2e-229745
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -162,6 +169,8 @@ Streaming: PASS
 Prompt submission: PASS
 Token accounting: PASS
 Context metrics: PASS
+Path completion: PASS
+File attachment: PASS
 Extension reload: PASS
 Abort behavior: PASS
 Post-abort recovery: PASS
@@ -180,11 +189,15 @@ Free model confirmed by the runtime        PASS cost_class=VerifiedFree
 Prompt submission                          PASS prompt reached the model
 Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
-Token accounting                           PASS input=17
-Context metrics                            PASS Context: 40 / 262,144 (0.02%)
+Token accounting                           PASS input=594 (attachment included)
+Context metrics                            PASS Context: 628 / 262,144 (0.24%)
+Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
+Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
+File attachment                            PASS the referenced file is attached and shown as one line
+Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
-Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (116 ms)
+Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (172 ms)
 Reload keeps provider and model             PASS still on the verified-free model
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
@@ -209,8 +222,14 @@ Session isolation                          PASS every pre-existing session survi
   `Context: 39 / 262,144 (0.01%)`), i.e. produced by the runtime, not the UI.
 * **Unavailable metrics**: `Estimated cost: free (verified by provider)` and
   `Account credits: unavailable` — no zero is invented.
+* **Path completion**: typing `@Cargo.t` and pressing `Tab` completed the path in
+  the prompt line; `Ctrl+U` then emptied it, proven by `Enter` sending nothing
+  (status stayed idle, no request).
+* **File attachment**: `Reply with exactly: HARNESS_OK @Cargo.toml` reached the
+  model with the file's content (`input=594` tokens instead of 17) while the
+  transcript showed only the typed line plus `⎿ @Cargo.toml · 70 lines`.
 * **Extension reload**: `/reload` re-ran both extensions' lifecycle (shutdown,
-  release, initialize, register) in 116 ms, re-fetched the 105-model catalog, kept
+  release, initialize, register) in 172 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
   intact; the prompts that follow prove the harness still runs requests afterwards.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while

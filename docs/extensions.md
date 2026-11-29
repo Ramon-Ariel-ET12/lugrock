@@ -153,6 +153,13 @@ The `agent-tui` crate shows the pattern: bootstrap from `snapshot()` +
 `providers()`, subscribe with replay, `select!` over `crossterm`'s event stream,
 the subscription, and a tick, and re-read the snapshot after every event.
 
+It also shows where context assembly belongs: `@path` references are resolved by
+the frontend (`attach.rs`), which reads the files and appends delimited
+`<attached …>` blocks to the prompt text. The runtime stays text-in/text-out, so
+any frontend can offer its own attachment UX without the core learning about
+files — and the transcript still shows what the user typed, because the
+interface parses its own blocks back out for rendering.
+
 ## 5. Testing an extension
 
 Do not test it through the core. Test the extension's own contracts:

@@ -1,6 +1,6 @@
 # Testing
 
-182 tests, no API key required. Live validation is separate and explicit.
+208 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -56,16 +56,18 @@ cost availability, model ids, content helpers.
 | `src/*` unit tests (38) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (38)
+### `agent-tui` (64)
 
 | Module | What it proves |
 |---|---|
 | `format.rs` (5) | thousands separators, "unavailable" is never zero, free vs priced vs unknown cost, context rendering, usage line |
-| `keys.rs` (5) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q |
+| `keys.rs` (6) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q, Tab, Ctrl+U, Ctrl+E |
 | `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
 | `ui.rs` (4) | word wrapping: width, hard breaks, unicode, empty paragraphs |
+| `attach.rs` (11) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
+| `completion.rs` (6) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound |
 | `command.rs` (3) | `/reload`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (13) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command |
+| `lib.rs` (21) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U |
 
 ## Live smoke (needs credentials)
 
@@ -112,7 +114,9 @@ What it does:
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
 
-The rows it reports are the ones in the brief (provider and TUI initialization,
+New rows beyond the brief cover this build's additions: path completion, clearing
+the line, file attachment, and the prompt line keeping its `@reference`. The rows
+it reports also include the ones in the brief (provider and TUI initialization,
 free-model verification, provider/model display, prompt submission, streaming,
 conversation rendering, token accounting, context metrics, unavailable
 cost/credits, abort, post-abort recovery, terminal rendering, clean shutdown and
@@ -136,13 +140,15 @@ Then, watching the real screen:
 3. watch the text arrive incrementally and `Status: Streaming` → `Status: Idle`;
 4. read the counters: `Input …`, `Output …`, `Context: … / 262,144`, and
    `Estimated cost: free (verified by provider)`, `Account credits: unavailable`;
-5. type `/reload`, press Enter; confirm a `note  reloaded …` line appears and the
-   provider/model panel is unchanged;
-6. type `Count from 1 to 40, one number per line.`, press Enter, press `Esc`
+5. type `@Cargo.t` and press `Tab`; confirm the line completes to `@Cargo.toml`,
+   then press `Ctrl+U` to clear it;
+6. type `/reload`, press Enter; confirm a `· reloaded …` line appears and the
+   footer is unchanged;
+7. type `Count from 1 to 40, one number per line.`, press Enter, press `Esc`
    while streaming, confirm `error  Operation aborted` and `Status: Error`;
-7. type `Reply with exactly: HARNESS_OK` again, confirm the agent still answers;
-8. press `Ctrl+Q`; confirm the shell prompt returns and accepts `echo ok`;
-9. `zellij kill-session harness-manual` and `zellij delete-session harness-manual`.
+8. type `Reply with exactly: HARNESS_OK` again, confirm the agent still answers;
+9. press `Ctrl+Q`; confirm the shell prompt returns and accepts `echo ok`;
+10. `zellij kill-session harness-manual` and `zellij delete-session harness-manual`.
 
 Record which of those you actually performed; do not claim the automated run if
 you did the manual one.

@@ -39,7 +39,7 @@ that ever changes.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 182 tests, no API key needed
+cargo test --workspace           # 208 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -93,10 +93,27 @@ refuses a model whose price the catalog does not publish unless
   (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
   reasoning, tool calls, usage, errors and cancellation, ZDR header, and
   free-model cost safety.
-* **Terminal frontend** — conversation, prompt line, and a status/metrics panel
-  (provider, model, status, tokens, cache, context, cost, credits) built purely
-  from public snapshots and events, plus slash commands (`/reload`, `/help`,
-  `/quit`).
+* **Terminal frontend** — Claude-Code-style transcript (role markers instead of
+  frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
+  single prompt line, and a metrics footer (provider, model, status, tokens,
+  cache, context, cost, credits) built purely from public snapshots and events.
+  `@path` references attach files and directories (with bounded reads and a
+  completion popup), and slash commands cover `/reload`, `/help` and `/quit`.
+
+```text
+✻ own-harness · Command Code · Flint
+  cwd /home/me/project · /help commands · @path attaches files
+
+> fix the build, see @Cargo.toml
+  ⎿ @Cargo.toml · 24 lines
+⏺ HARNESS_OK
+
+────────────────────────────────────────────────────────────────
+Status: Idle   ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit
+Provider: Command Code   Model: Flint
+Input 17   Output 19   Cache read 0   Cache write unavailable   Total 36
+Context: 40 / 262,144 (0.02%)   Estimated cost: free (verified by provider)   Account credits: unavailable
+```
 
 ## Documentation
 

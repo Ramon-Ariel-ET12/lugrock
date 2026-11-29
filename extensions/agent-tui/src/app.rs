@@ -1,10 +1,12 @@
 //! Frontend state: the last snapshot, the input line, and scroll position.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use harness_api::{AgentSnapshot, AgentStatus, RunId};
 
+use crate::completion;
 use crate::keys::Action;
 
 /// Editable single-line input.
@@ -15,6 +17,12 @@ pub struct Input {
 }
 
 impl Input {
+    /// The buffer as characters, for token inspection.
+    #[must_use]
+    pub fn buffer_chars(&self) -> &[char] {
+        &self.buffer
+    }
+
     /// Inserts a character at the cursor.
     pub fn insert(&mut self, character: char) {
         self.buffer.insert(self.cursor, character);
@@ -74,12 +82,43 @@ impl Input {
         self.cursor
     }
 
+    /// Replaces the whole input and puts the cursor at the end.
+    pub fn set(&mut self, text: &str) {
+        self.buffer = text.chars().collect();
+        self.cursor = self.buffer.len();
+    }
+
+    /// Replaces the characters in `start..end` with `text`.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let start = start.min(self.buffer.len());
+        let end = end.min(self.buffer.len()).max(start);
+        self.buffer.splice(start..end, text.chars());
+        self.cursor = start + text.chars().count();
+    }
+
     /// Takes the text out and clears both buffer and cursor.
     pub fn take(&mut self) -> String {
         let text = self.text();
         self.buffer.clear();
         self.cursor = 0;
         text
+    }
+}
+
+/// Open completion list for an `@path` token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// Candidate paths, directories with a trailing slash.
+    pub candidates: Vec<String>,
+    /// Index of the highlighted candidate.
+    pub selected: usize,
+}
+
+impl Completion {
+    /// The highlighted candidate.
+    #[must_use]
+    pub fn selected_path(&self) -> Option<&str> {
+        self.candidates.get(self.selected).map(String::as_str)
     }
 }
 
@@ -109,6 +148,10 @@ pub struct AppState {
     pub error: Option<String>,
     /// Informational lines produced by slash commands, newest last.
     pub notices: Vec<String>,
+    /// Directory `@path` references are resolved against.
+    pub root: PathBuf,
+    /// Open `@path` completion, if any.
+    pub completion: Option<Completion>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -122,9 +165,17 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Creates the state from the first snapshot.
+    /// Creates the state from the first snapshot, rooted at the process working
+    /// directory.
     #[must_use]
     pub fn new(snapshot: AgentSnapshot) -> Self {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::with_root(snapshot, root)
+    }
+
+    /// Creates the state with an explicit root for `@path` references.
+    #[must_use]
+    pub fn with_root(snapshot: AgentSnapshot, root: PathBuf) -> Self {
         let run_id = snapshot.run_id.clone();
         Self {
             snapshot,
@@ -132,6 +183,8 @@ impl AppState {
             scroll: usize::MAX,
             error: None,
             notices: Vec::new(),
+            root,
+            completion: None,
             providers: BTreeMap::new(),
             run_started: run_id.as_ref().map(|_| Instant::now()),
             run_id,
@@ -254,6 +307,18 @@ impl AppState {
                 self.scroll = usize::MAX;
                 Outcome::None
             }
+            Action::ClearInput => {
+                self.input = Input::default();
+                self.completion = None;
+                Outcome::None
+            }
+            Action::Complete => {
+                // Tab accepts the highlighted candidate, or opens the list.
+                if !self.accept_completion() {
+                    self.refresh_completion();
+                }
+                Outcome::None
+            }
             Action::None => Outcome::None,
         }
     }
@@ -286,6 +351,105 @@ impl AppState {
             Some(elapsed) => format!("{base}  {elapsed:.1}s"),
             None => base,
         }
+    }
+
+    /// The `@path` token the cursor is inside, as `(start, text_after_at)`.
+    ///
+    /// Both are character indices into the input.
+    #[must_use]
+    pub fn reference_token(&self) -> Option<(usize, String)> {
+        let chars = self.input.buffer_chars();
+        let cursor = self.input.cursor().min(chars.len());
+        let mut start = cursor;
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start >= chars.len() || chars[start] != '@' {
+            return None;
+        }
+        let typed = chars[start + 1..cursor].iter().collect::<String>();
+        Some((start, typed))
+    }
+
+    /// Recomputes the completion list for the token under the cursor.
+    pub fn refresh_completion(&mut self) {
+        let Some((_, typed)) = self.reference_token() else {
+            self.completion = None;
+            return;
+        };
+        let candidates = completion::candidates(&self.root, &typed);
+        if candidates.is_empty() {
+            self.completion = None;
+            return;
+        }
+        let selected = self
+            .completion
+            .as_ref()
+            .map_or(0, |open| open.selected.min(candidates.len() - 1));
+        self.completion = Some(Completion {
+            candidates,
+            selected,
+        });
+    }
+
+    /// True when a completion list is open.
+    #[must_use]
+    pub fn completion_open(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    /// Moves the highlight; returns false when no completion is open.
+    pub fn move_completion(&mut self, forward: bool) -> bool {
+        let Some(completion) = &mut self.completion else {
+            return false;
+        };
+        let len = completion.candidates.len();
+        if len == 0 {
+            return false;
+        }
+        completion.selected = if forward {
+            (completion.selected + 1) % len
+        } else {
+            (completion.selected + len - 1) % len
+        };
+        true
+    }
+
+    /// Inserts the highlighted candidate, replacing the typed token.
+    ///
+    /// Returns true when something was inserted. A directory keeps the list open
+    /// for the next level; a file closes it and adds a space.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some((start, _)) = self.reference_token() else {
+            self.completion = None;
+            return false;
+        };
+        let Some(path) = self
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.selected_path().map(str::to_string))
+        else {
+            return false;
+        };
+        let end = self.input.cursor();
+        let is_dir = path.ends_with('/');
+        let replacement = if is_dir {
+            format!("@{path}")
+        } else {
+            format!("@{path} ")
+        };
+        self.input.replace_range(start, end, &replacement);
+        if is_dir {
+            self.refresh_completion();
+        } else {
+            self.completion = None;
+        }
+        true
+    }
+
+    /// Closes the completion list.
+    pub fn dismiss_completion(&mut self) {
+        self.completion = None;
     }
 
     /// A failed extension, if any, with its error text.
