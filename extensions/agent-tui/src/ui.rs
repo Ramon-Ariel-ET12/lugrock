@@ -16,6 +16,7 @@ const TOOL_COLOR: Color = Color::Magenta;
 const THINKING_COLOR: Color = Color::DarkGray;
 const ERROR_COLOR: Color = Color::Red;
 const LABEL_COLOR: Color = Color::DarkGray;
+const NOTE_COLOR: Color = Color::Blue;
 
 /// Draws the whole interface.
 pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
@@ -35,7 +36,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
 
 fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let width = usize::from(area.width.saturating_sub(2).max(10));
-    let lines = conversation_lines(&app.snapshot, width, app.tick);
+    let lines = conversation_with_notices(&app.snapshot, &app.notices, width, app.tick);
     let height = usize::from(area.height.saturating_sub(2));
     let offset = if app.scroll == usize::MAX {
         lines.len().saturating_sub(height)
@@ -153,6 +154,17 @@ pub fn conversation_lines(
     width: usize,
     tick: usize,
 ) -> Vec<Line<'static>> {
+    conversation_with_notices(snapshot, &[], width, tick)
+}
+
+/// Conversation lines including informational notices from slash commands.
+#[must_use]
+pub fn conversation_with_notices(
+    snapshot: &harness_api::AgentSnapshot,
+    snapshot_notices: &[String],
+    width: usize,
+    tick: usize,
+) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     for message in snapshot.messages.iter().skip(1) {
@@ -190,9 +202,13 @@ pub fn conversation_lines(
         )));
     }
 
+    for notice in snapshot_notices {
+        push_block(&mut lines, "note", notice, NOTE_COLOR, width);
+    }
+
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Type a prompt and press Enter.".to_string(),
+            "Type a prompt and press Enter, /help for commands.".to_string(),
             Style::default().fg(THINKING_COLOR),
         )));
     }

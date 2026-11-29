@@ -51,6 +51,11 @@ docs/ + scripts/                                2.6k lines architecture, mapping
   touching the loop.
 * Zero-extension operation is a tested, first-class configuration.
 * Frontends receive only `FrontendApi`: snapshots, events, public commands.
+* **Reload**: `reload_extensions()` re-runs shutdown → release capabilities →
+  initialize → register, re-resolves the model from the fresh catalogs, keeps the
+  transcript, refuses while a run is active, and isolates a failing extension
+  (`/reload` in the TUI). It is a lifecycle reload; compiled code cannot change
+  at runtime.
 
 **Command Code provider extension**
 
@@ -74,6 +79,9 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 * Status and metrics panel: provider, model, status, input/output/cache/total
   tokens, context used/window/percent, estimated cost, account credits, queue
   occupancy, extension failures, transient command errors.
+* Slash commands: `/reload` (re-run the extension lifecycle and report what
+  changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
+  to the model.
 * Renders only from public snapshots and events; terminal state restored on quit
   and on panic.
 
@@ -84,13 +92,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   167 passed, 0 failed
+cargo test --workspace                                   182 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 6, `harness-core` 59 (4 unit + 55 integration
+Test distribution: `harness-api` 6, `harness-core` 81 (16 unit + 65 integration
 across 10 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `agent-tui` 30.
+integration), `agent-tui` 38.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -142,7 +150,7 @@ execution; the script asserts on `zellij action dump-screen` output, not on logs
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-142988
+Temporary session: harness-e2e-184530
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -153,6 +161,7 @@ Streaming: PASS
 Prompt submission: PASS
 Token accounting: PASS
 Context metrics: PASS
+Extension reload: PASS
 Abort behavior: PASS
 Post-abort recovery: PASS
 Terminal rendering: PASS
@@ -171,9 +180,11 @@ Prompt submission                          PASS prompt reached the model
 Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 Token accounting                           PASS input=17
-Context metrics                            PASS Context: 37 / 262,144 (0.01%)
+Context metrics                            PASS Context: 40 / 262,144 (0.02%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
+Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (116 ms)
+Reload keeps provider and model             PASS still on the verified-free model
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt completed after the abort
@@ -197,6 +208,10 @@ Session isolation                          PASS every pre-existing session survi
   `Context: 39 / 262,144 (0.01%)`), i.e. produced by the runtime, not the UI.
 * **Unavailable metrics**: `Estimated cost: free (verified by provider)` and
   `Account credits: unavailable` — no zero is invented.
+* **Extension reload**: `/reload` re-ran both extensions' lifecycle (shutdown,
+  release, initialize, register) in 116 ms, re-fetched the 105-model catalog, kept
+  the verified-free Flint selected, and left the panel and the conversation
+  intact; the prompts that follow prove the harness still runs requests afterwards.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while
   `Status: Streaming`, then `error  Operation aborted` and `Status: Error`.
 * **Post-abort recovery**: a second prompt completed afterwards.
@@ -238,6 +253,8 @@ Summarised from `docs/limitations.md`:
   the header and the error path are unit-tested.
 * The live catalog publishes no pricing and no credits endpoint, so cost and
   credits are always `unavailable` for Command Code models.
+* `/reload` re-runs the extension lifecycle; it cannot re-import compiled code,
+  and it is refused while a run is active.
 * One transcript per harness: no persistence, no compaction, no branching.
 * No dynamic extension loading; extensions are compile-time crates registered by
   the composition layer.

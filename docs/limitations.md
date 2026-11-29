@@ -71,6 +71,13 @@ extension marketplaces, advanced TUI navigation, other concrete providers.
   is no "first frontend to exit wins" policy yet.
 * **Extension registration is compile-time.** No dynamic loading, no ABI. The
   composition layer decides which extensions exist.
+* **`/reload` re-runs the lifecycle, it cannot re-import code.** Compiled
+  extensions cannot be swapped at runtime, so a reload refreshes catalogs,
+  credentials, configuration and registrations — not behaviour. An extension
+  whose `initialize` is not idempotent will fail on reload (it is then reported as
+  `Failed`, and the rest of the harness keeps running).
+* **Reload is refused while a run is active** (`AlreadyRunning`): swapping a
+  provider under a streaming request is not attempted, by choice.
 * **Only `Provider` and `Frontend` capabilities are implemented.** `Capability`
   and `CapabilityKind` already name tools, storage, context, middleware and
   observability, and `register_capability` rejects them with a precise error until

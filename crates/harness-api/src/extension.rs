@@ -416,6 +416,15 @@ pub trait FrontendApi: Send + Sync {
     /// display name rather than the provider id.
     fn providers(&self) -> Vec<crate::provider::ProviderMetadata>;
 
+    /// Re-runs the extension lifecycle: shutdown, unload, initialize,
+    /// register.
+    ///
+    /// Reloading is refused while a run is active. The transcript is kept; the
+    /// model is re-resolved from the fresh catalogs, staying on the same model
+    /// id when it still exists and falling back to the provider's own default
+    /// when it does not.
+    async fn reload_extensions(&self) -> Result<ReloadReport, HarnessError>;
+
     /// Sets the requested reasoning level for future turns.
     fn set_thinking_level(&self, level: ThinkingLevel);
 
@@ -424,6 +433,40 @@ pub trait FrontendApi: Send + Sync {
 
     /// Lifecycle state of every extension.
     fn extension_states(&self) -> Vec<ExtensionState>;
+}
+
+/// Outcome of [`FrontendApi::reload_extensions`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReloadReport {
+    /// Lifecycle state of every extension after the reload.
+    pub extensions: Vec<ExtensionState>,
+    /// The provider catalogs after the reload.
+    pub models: Vec<ModelInfo>,
+    /// The model selected after the reload, `None` when no provider offers one.
+    pub model: Option<ModelInfo>,
+    /// How long the reload took.
+    pub duration_ms: u64,
+}
+
+impl ReloadReport {
+    /// Number of extensions that are active after the reload.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.extensions
+            .iter()
+            .filter(|state| state.stage.is_usable())
+            .count()
+    }
+
+    /// Ids and reasons of extensions that failed.
+    #[must_use]
+    pub fn failures(&self) -> Vec<(&str, &str)> {
+        self.extensions
+            .iter()
+            .filter(|state| state.stage == ExtensionStage::Failed)
+            .map(|state| (state.id.as_str(), state.error.as_deref().unwrap_or("")))
+            .collect()
+    }
 }
 
 /// Extension failure.

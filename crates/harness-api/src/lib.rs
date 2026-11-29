@@ -34,7 +34,7 @@ pub use events::{
 pub use extension::{
     Capability, CapabilityKind, ExtensionConfig, ExtensionContext, ExtensionError,
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend, FrontendApi,
-    FrontendError, FrontendManifest, HarnessExtension,
+    FrontendError, FrontendManifest, HarnessExtension, ReloadReport,
 };
 pub use hooks::{
     AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, AgentHooks,

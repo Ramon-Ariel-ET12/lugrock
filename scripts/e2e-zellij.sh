@@ -217,6 +217,24 @@ else
     fail "Account credits" "credits must read unavailable"
 fi
 
+# ---------------------------------------------------------------- reload
+
+note "Reloading extensions"
+type_text "/reload"
+press_enter
+if wait_for "reloaded" 30 && wait_for "Status: Idle" 10; then
+    pass "Extension reload" "$(screen | grep -m1 -o 'reloaded [^│]*' | sed 's/ *$//')"
+else
+    fail "Extension reload" "/reload did not report a result"
+    fail_screen
+fi
+if screen | grep -qF "Provider: Command Code" && screen | grep -qF "Model: Flint"; then
+    pass "Reload keeps provider and model" "still on the verified-free model"
+else
+    fail "Reload keeps provider and model" "provider or model lost after reload"
+    fail_screen
+fi
+
 # -------------------------------------------------------------------- abort
 
 note "Aborting a running generation"

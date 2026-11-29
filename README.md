@@ -39,7 +39,7 @@ that ever changes.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 167 tests, no API key needed
+cargo test --workspace           # 182 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -85,6 +85,9 @@ refuses a model whose price the catalog does not publish unless
   registration, active, shutdown in reverse order, unload, failure isolation,
   rollback of a failed extension's registrations, duplicate detection, and a
   capability registry that new categories can extend without touching the loop.
+  Extensions can be **reloaded** (`/reload` in the TUI): the lifecycle re-runs,
+  catalogs are re-fetched, capabilities are re-registered, and the model is
+  re-resolved from the fresh catalog.
 * **Command Code provider** — live catalog discovery (no hardcoded models),
   route selection per advertised endpoint for all three wire formats
   (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
@@ -92,7 +95,8 @@ refuses a model whose price the catalog does not publish unless
   free-model cost safety.
 * **Terminal frontend** — conversation, prompt line, and a status/metrics panel
   (provider, model, status, tokens, cache, context, cost, credits) built purely
-  from public snapshots and events.
+  from public snapshots and events, plus slash commands (`/reload`, `/help`,
+  `/quit`).
 
 ## Documentation
 

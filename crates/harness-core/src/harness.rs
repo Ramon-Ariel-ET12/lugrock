@@ -337,6 +337,14 @@ impl Harness {
         }
     }
 
+    /// Re-runs the extension lifecycle: shutdown, unload, initialize, register.
+    ///
+    /// Use it to pick up a changed catalog, new credentials, or a rebuilt
+    /// extension registration. Refused while a run is active.
+    pub async fn reload_extensions(&self) -> Result<harness_api::ReloadReport, HarnessError> {
+        reload_extensions(&self.inner).await
+    }
+
     /// Stops frontends and shuts extensions down in reverse order.
     pub async fn shutdown(&self) {
         self.inner.cancel.cancel();
@@ -357,6 +365,58 @@ impl Harness {
     pub async fn wait_for_idle(&self) {
         self.inner.agent.wait_for_idle().await;
     }
+}
+
+/// Re-runs the extension lifecycle and re-resolves the model.
+///
+/// Refused while a run is active: swapping providers mid-stream would break the
+/// request in flight. The transcript survives; the selected model id survives
+/// when the fresh catalog still offers it.
+async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadReport, HarnessError> {
+    if inner.agent.is_running() {
+        return Err(HarnessError::AlreadyRunning);
+    }
+    let started = std::time::Instant::now();
+    let previous = inner.agent.snapshot().model;
+
+    inner.extensions.reload().await;
+
+    let model = match previous {
+        Some(previous) => match inner.registry.find_model(&previous.id).await {
+            Some((_, model)) => Some(model),
+            // The provider stopped offering it; its own default is the only
+            // safe replacement (the provider applies its cost policy there).
+            None => inner.registry.default_model().await,
+        },
+        None => inner.registry.default_model().await,
+    };
+    match &model {
+        Some(model) => inner.agent.set_model(model.clone()),
+        None => inner.agent.clear_model(),
+    }
+    refresh_credits(inner).await;
+
+    let report = harness_api::ReloadReport {
+        extensions: inner.extensions.states(),
+        models: inner.registry.models().await,
+        model,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    tracing::info!(
+        active = report.active_count(),
+        failed = report.failures().len(),
+        models = report.models.len(),
+        model = report
+            .model
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |model| model.id.to_string()),
+        duration_ms = report.duration_ms,
+        "extensions reloaded"
+    );
+    if let Some(model) = &report.model {
+        tracing::info!(model = %model.id, cost_class = ?model.cost_class, "model after reload");
+    }
+    Ok(report)
 }
 
 async fn set_model(inner: &Arc<Inner>, id: ModelId) -> Result<ModelInfo, HarnessError> {
@@ -471,6 +531,10 @@ impl FrontendApi for AgentHandle {
 
     fn providers(&self) -> Vec<harness_api::ProviderMetadata> {
         self.inner.registry.metadata()
+    }
+
+    async fn reload_extensions(&self) -> Result<harness_api::ReloadReport, HarnessError> {
+        reload_extensions(&self.inner).await
     }
 
     fn set_thinking_level(&self, level: ThinkingLevel) {

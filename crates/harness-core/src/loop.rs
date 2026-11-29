@@ -181,6 +181,14 @@ impl Agent {
         self.lock_state().set_model(model);
     }
 
+    /// Removes the active model, leaving the harness without a provider.
+    pub fn clear_model(&self) {
+        let mut state = self.lock_state();
+        state.model = None;
+        state.last_context_tokens = None;
+        state.credits = None;
+    }
+
     /// Caches the account credits reported by the provider.
     pub fn set_credits(&self, credits: Option<harness_api::AccountCredits>) {
         self.lock_state().credits = credits;

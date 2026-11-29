@@ -107,6 +107,8 @@ pub struct AppState {
     pub scroll: usize,
     /// Transient error from a rejected command.
     pub error: Option<String>,
+    /// Informational lines produced by slash commands, newest last.
+    pub notices: Vec<String>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -129,6 +131,7 @@ impl AppState {
             input: Input::default(),
             scroll: usize::MAX,
             error: None,
+            notices: Vec::new(),
             providers: BTreeMap::new(),
             run_started: run_id.as_ref().map(|_| Instant::now()),
             run_id,
@@ -174,6 +177,17 @@ impl AppState {
     /// Records a rejected command.
     pub fn record_error(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
+        self.scroll = usize::MAX;
+    }
+
+    /// Records an informational line from a slash command.
+    pub fn record_notice(&mut self, notice: impl Into<String>) {
+        self.error = None;
+        self.notices.push(notice.into());
+        // Keep the transcript readable: only the recent notices are shown.
+        if self.notices.len() > 8 {
+            self.notices.remove(0);
+        }
         self.scroll = usize::MAX;
     }
 
@@ -354,6 +368,19 @@ mod tests {
         assert_eq!(app.scroll, 1);
         app.apply(&Action::ScrollToBottom);
         assert_eq!(app.scroll, usize::MAX);
+    }
+
+    #[test]
+    fn notices_are_capped_and_clear_the_error() {
+        let mut app = state();
+        app.record_error("broken");
+        app.record_notice("reloaded");
+        assert!(app.error.is_none());
+        for index in 0..20 {
+            app.record_notice(format!("notice {index}"));
+        }
+        assert_eq!(app.notices.len(), 8);
+        assert_eq!(app.notices.last().map(String::as_str), Some("notice 19"));
     }
 
     #[test]

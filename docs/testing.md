@@ -1,6 +1,6 @@
 # Testing
 
-167 tests, no API key required. Live validation is separate and explicit.
+182 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -30,7 +30,7 @@ appears anywhere.
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers.
 
-### `harness-core` (59)
+### `harness-core` (81)
 
 | File | What it proves |
 |---|---|
@@ -45,6 +45,7 @@ cost availability, model ids, content helpers.
 | `tests/queues.rs` (11) | initial steering poll, both drain modes, follow-ups, clears, continue fallbacks, busy rejection |
 | `tests/tools.rs` (14) | sequential/parallel ordering, sequential override, unknown tool, bad arguments, blocked calls, after-hook rewrite, terminate rules, truncation, panic handling, ids and args |
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
+| `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
@@ -55,15 +56,16 @@ cost availability, model ids, content helpers.
 | `src/*` unit tests (38) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (30)
+### `agent-tui` (38)
 
 | Module | What it proves |
 |---|---|
 | `format.rs` (5) | thousands separators, "unavailable" is never zero, free vs priced vs unknown cost, context rendering, usage line |
 | `keys.rs` (5) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q |
-| `app.rs` (7) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting |
+| `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
 | `ui.rs` (4) | word wrapping: width, hard breaks, unicode, empty paragraphs |
-| `lib.rs` (9) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command |
+| `command.rs` (3) | `/reload`, `/help`, `/quit`, aliases, unknown commands are not prompts |
+| `lib.rs` (13) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command |
 
 ## Live smoke (needs credentials)
 
@@ -110,11 +112,12 @@ What it does:
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
 
-The rows it reports are the ones in the brief: provider and TUI initialization,
+The rows it reports are the ones in the brief (provider and TUI initialization,
 free-model verification, provider/model display, prompt submission, streaming,
 conversation rendering, token accounting, context metrics, unavailable
 cost/credits, abort, post-abort recovery, terminal rendering, clean shutdown and
-session isolation. `docs/report.md` records the result of an actual run.
+session isolation) plus two it needs for this build: **extension reload** and
+**reload keeps provider and model**. `docs/report.md` records the result of an actual run.
 
 ### Manual fallback
 
@@ -133,11 +136,13 @@ Then, watching the real screen:
 3. watch the text arrive incrementally and `Status: Streaming` → `Status: Idle`;
 4. read the counters: `Input …`, `Output …`, `Context: … / 262,144`, and
    `Estimated cost: free (verified by provider)`, `Account credits: unavailable`;
-5. type `Count from 1 to 40, one number per line.`, press Enter, press `Esc`
+5. type `/reload`, press Enter; confirm a `note  reloaded …` line appears and the
+   provider/model panel is unchanged;
+6. type `Count from 1 to 40, one number per line.`, press Enter, press `Esc`
    while streaming, confirm `error  Operation aborted` and `Status: Error`;
-6. type `Reply with exactly: HARNESS_OK` again, confirm the agent still answers;
-7. press `Ctrl+Q`; confirm the shell prompt returns and accepts `echo ok`;
-8. `zellij kill-session harness-manual`.
+7. type `Reply with exactly: HARNESS_OK` again, confirm the agent still answers;
+8. press `Ctrl+Q`; confirm the shell prompt returns and accepts `echo ok`;
+9. `zellij kill-session harness-manual` and `zellij delete-session harness-manual`.
 
 Record which of those you actually performed; do not claim the automated run if
 you did the manual one.

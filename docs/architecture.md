@@ -128,6 +128,36 @@ Discovered → Loading → Initializing → Registered → Active → ShuttingDo
 * Lifecycle events are published on the same bus, so a frontend can show why a
   provider is missing.
 
+### Reloading extensions
+
+`Harness::reload_extensions()` (exposed to frontends as
+`FrontendApi::reload_extensions()`, bound to `/reload` in the TUI) re-runs the
+whole lifecycle:
+
+```text
+active → ShuttingDown → Unloaded        (reverse order, as on shutdown)
+       → release capabilities           (providers, frontends)
+       → Discovered → Loading → Initializing → Registered → Active
+       → re-resolve the model           (same id if the fresh catalog has it,
+                                         otherwise the provider's own default)
+```
+
+Releasing capabilities before re-initializing is what keeps re-registration from
+tripping over its own provider and frontend ids. Reloading is refused while a run
+is active (`HarnessError::AlreadyRunning`), so a provider is never swapped under a
+request in flight. The transcript is kept: this reloads extensions, it does not
+reset the conversation.
+
+It is a lifecycle reload, not a code reload: extensions are compiled crates, so
+`initialize` runs again with whatever the new build and environment provide
+(fresh catalog, changed `CMD_*`, rebuilt registration), but the loaded code itself
+cannot change at runtime. `initialize` and `shutdown` must therefore be
+idempotent — see `docs/extensions.md`.
+
+`ReloadReport` carries the resulting `ExtensionState`s, the fresh catalog, the
+selected model and the duration, so a frontend can report what happened without
+re-deriving anything.
+
 The registry stores `Capability` values. Adding a category later (tools, storage,
 context providers, middleware, observability) means adding a variant and a slot;
 the agent loop does not change. `CapabilityKind` already names those categories

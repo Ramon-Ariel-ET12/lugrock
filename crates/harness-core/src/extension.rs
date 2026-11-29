@@ -304,6 +304,25 @@ impl ExtensionHost {
         *self.lock_entries() = entries;
     }
 
+    /// Re-runs the whole lifecycle: shutdown, release capabilities, initialize
+    /// again.
+    ///
+    /// Capabilities are released first, otherwise re-initialization would trip
+    /// over its own provider and frontend ids. The extension list itself is
+    /// unchanged: reloading re-runs `initialize`, it does not re-import code.
+    pub async fn reload(self: &Arc<Self>) {
+        self.shutdown().await;
+        for state in self.states() {
+            let released = self.registrar.rollback(&state.id);
+            tracing::debug!(
+                extension = %state.id,
+                capabilities = released.len(),
+                "released capabilities before reload"
+            );
+        }
+        self.start().await;
+    }
+
     /// Shuts extensions down in reverse registration order.
     pub async fn shutdown(self: &Arc<Self>) {
         let entries = std::mem::take(&mut *self.lock_entries());

@@ -9,10 +9,12 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod command;
 pub mod format;
 pub mod keys;
 pub mod ui;
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -206,6 +208,9 @@ pub async fn handle_key(
             Ok(false)
         }
         Outcome::Submit(text) => {
+            if let Some(command) = command::parse(&text) {
+                return handle_command(app, api, command).await;
+            }
             let result = if app.is_running() {
                 api.steer(text)
             } else {
@@ -215,6 +220,64 @@ pub async fn handle_key(
                 app.record_error(error.to_string());
             }
             app.refresh(api.snapshot());
+            Ok(false)
+        }
+    }
+}
+
+/// Handles one slash command. Returns `true` when the frontend should stop.
+pub async fn handle_command(
+    app: &mut AppState,
+    api: &dyn FrontendApi,
+    command: command::Command,
+) -> Result<bool, FrontendError> {
+    match command {
+        command::Command::Reload => {
+            match api.reload_extensions().await {
+                Ok(report) => {
+                    app.providers = api
+                        .providers()
+                        .into_iter()
+                        .map(|provider| (provider.id.to_string(), provider.display_name))
+                        .collect();
+                    app.refresh(api.snapshot());
+                    let failures = report.failures();
+                    let model = report
+                        .model
+                        .as_ref()
+                        .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
+                    let mut summary = format!(
+                        "reloaded {} extension(s), {} model(s), model {model} ({} ms)",
+                        report.active_count(),
+                        report.models.len(),
+                        report.duration_ms
+                    );
+                    if !failures.is_empty() {
+                        let names = failures
+                            .iter()
+                            .map(|(id, error)| format!("{id}: {error}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let _ = write!(summary, " — failed: {names}");
+                    }
+                    app.record_notice(summary);
+                }
+                Err(error) => app.record_error(format!("/reload failed: {error}")),
+            }
+            Ok(false)
+        }
+        command::Command::Help => {
+            for line in command::HELP_LINES {
+                app.record_notice(line);
+            }
+            Ok(false)
+        }
+        command::Command::Quit => {
+            app.quit = true;
+            Ok(true)
+        }
+        command::Command::Unknown(name) => {
+            app.record_error(format!("unknown command `{name}` — try /help"));
             Ok(false)
         }
     }
@@ -239,6 +302,8 @@ mod tests {
         prompts: Mutex<Vec<String>>,
         steers: Mutex<Vec<String>>,
         aborts: Mutex<usize>,
+        reloads: Mutex<usize>,
+        reload_error: Mutex<Option<harness_api::HarnessError>>,
         sender: Mutex<Option<tokio::sync::mpsc::Sender<harness_api::EventEnvelope>>>,
     }
 
@@ -250,6 +315,8 @@ mod tests {
                 prompts: Mutex::new(Vec::new()),
                 steers: Mutex::new(Vec::new()),
                 aborts: Mutex::new(0),
+                reloads: Mutex::new(0),
+                reload_error: Mutex::new(None),
                 sender: Mutex::new(None),
             })
         }
@@ -268,6 +335,14 @@ mod tests {
 
         fn aborts(&self) -> usize {
             *self.aborts.lock().unwrap()
+        }
+
+        fn reloads(&self) -> usize {
+            *self.reloads.lock().unwrap()
+        }
+
+        fn fail_reload(&self, error: harness_api::HarnessError) {
+            *self.reload_error.lock().unwrap() = Some(error);
         }
     }
 
@@ -344,6 +419,22 @@ mod tests {
                 display_name: "Command Code".into(),
                 version: "0.1.0".into(),
             }]
+        }
+
+        async fn reload_extensions(
+            &self,
+        ) -> Result<harness_api::ReloadReport, harness_api::HarnessError> {
+            *self.reloads.lock().unwrap() += 1;
+            if let Some(error) = self.reload_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let snapshot = self.snapshot();
+            Ok(harness_api::ReloadReport {
+                extensions: snapshot.extensions.clone(),
+                models: vec![model_info("recursive/flint-v1.0:free".into())],
+                model: snapshot.model,
+                duration_ms: 42,
+            })
         }
 
         fn set_thinking_level(&self, _level: ThinkingLevel) {}
@@ -679,6 +770,11 @@ mod tests {
             fn providers(&self) -> Vec<ProviderMetadata> {
                 Vec::new()
             }
+            async fn reload_extensions(
+                &self,
+            ) -> Result<harness_api::ReloadReport, harness_api::HarnessError> {
+                Err(harness_api::HarnessError::NoModel)
+            }
             fn set_thinking_level(&self, _level: ThinkingLevel) {}
             async fn credits(&self) -> Option<AccountCredits> {
                 None
@@ -707,5 +803,92 @@ mod tests {
         );
         let screen = render(&app, 120, 30);
         assert!(screen.contains("error: no model selected"));
+    }
+
+    /// Types a line into the prompt and presses Enter.
+    async fn submit(app: &mut AppState, api: &dyn FrontendApi, text: &str) -> bool {
+        for character in text.chars() {
+            app.input.insert(character);
+        }
+        handle_key(app, api, key(crossterm::event::KeyCode::Enter))
+            .await
+            .expect("key")
+    }
+
+    #[tokio::test]
+    async fn reload_command_reloads_extensions_and_reports_it() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        let quit = submit(&mut app, runtime.as_ref(), "/reload").await;
+
+        assert!(!quit);
+        assert_eq!(runtime.reloads(), 1);
+        assert!(runtime.prompts().is_empty(), "a command is never a prompt");
+        assert_eq!(app.notices.len(), 1);
+        let notice = &app.notices[0];
+        assert!(notice.contains("reloaded 0 extension(s)"), "{notice}");
+        assert!(notice.contains("1 model(s)"), "{notice}");
+        assert!(notice.contains("model Flint"), "{notice}");
+        assert!(notice.contains("42 ms"), "{notice}");
+
+        let screen = render(&app, 100, 30);
+        assert!(screen.contains("note"), "the notice is rendered: {screen}");
+        assert!(screen.contains("reloaded"));
+        assert!(app.input.text().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_failure_is_reported_without_losing_the_interface() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.fail_reload(harness_api::HarnessError::AlreadyRunning);
+        let mut app = bootstrap(runtime.as_ref());
+
+        submit(&mut app, runtime.as_ref(), "/reload").await;
+
+        assert_eq!(runtime.reloads(), 1);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("already processing")),
+            "{:?}",
+            app.error
+        );
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("/reload failed"));
+    }
+
+    #[tokio::test]
+    async fn help_lists_the_commands_and_quit_leaves() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        submit(&mut app, runtime.as_ref(), "/help").await;
+        assert_eq!(app.notices.len(), command::HELP_LINES.len());
+        let screen = render(&app, 120, 30);
+        assert!(screen.contains("/reload"));
+        assert!(screen.contains("/quit"));
+
+        let quit = submit(&mut app, runtime.as_ref(), "/quit").await;
+        assert!(quit);
+        assert!(app.quit);
+        assert!(runtime.prompts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_commands_are_rejected_locally() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        submit(&mut app, runtime.as_ref(), "/model gpt").await;
+
+        assert!(runtime.prompts().is_empty(), "never sent to the model");
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("unknown command `/model`")),
+            "{:?}",
+            app.error
+        );
     }
 }

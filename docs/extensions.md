@@ -105,6 +105,23 @@ Rules that matter:
 The Command Code extension is a full worked example, including three wire
 formats and SSE decoding (`extensions/command-code-provider-no-official/src`).
 
+## 3a. Reloading: make the lifecycle idempotent
+
+`/reload` re-runs `shutdown()` and then `initialize()` on every extension, after
+releasing the capabilities they registered. An extension therefore has to
+survive its own lifecycle twice:
+
+* `shutdown()` must stop background work and drop clients, but leave the
+  extension object usable for another `initialize()`;
+* `initialize()` must rebuild whatever it needs (fetch the catalog again, re-read
+  the environment) instead of assuming it runs once;
+* registrations are attributed to the extension and released automatically, so
+  registering the same provider id again is expected, not a duplicate.
+
+For the Command Code extension that is exactly the useful behaviour: the catalog
+is re-fetched, so new models appear and a changed `CMD_MODEL`/`CMD_API_KEY` takes
+effect, all without restarting the process.
+
 ## 4. Frontends
 
 ```rust
@@ -120,7 +137,7 @@ trait Frontend: Send + Sync {
 `subscribe_with_replay()`, `prompt()`, `continue_run()`, `steer()`,
 `follow_up()`, `abort()`, `wait_for_idle()`, the queue clears and modes,
 `set_model()`, `models()`, `providers()`, `set_thinking_level()`, `credits()`,
-`extension_states()`.
+`extension_states()`, `reload_extensions()`.
 
 Things a frontend must not do, and cannot:
 
