@@ -487,20 +487,6 @@ impl FrontendApi for AgentHandle {
     }
 }
 
-impl AgentHandle {
-    /// The harness-level runtime.
-    #[must_use]
-    pub fn agent(&self) -> &Arc<Agent> {
-        &self.inner.agent
-    }
-}
-
-impl From<Arc<Inner>> for AgentHandle {
-    fn from(inner: Arc<Inner>) -> Self {
-        Self { inner }
-    }
-}
-
 impl Harness {
     /// Extension registration error of a specific extension, if it failed.
     #[must_use]
