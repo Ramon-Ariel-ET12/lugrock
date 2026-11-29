@@ -123,11 +123,11 @@ async fn collect(mut stream: ProviderStream, events: &mut usize) -> String {
                 message = format!("{:?}", error.stop_reason);
                 text = error.error_message.clone().unwrap_or_default();
             }
-            ProviderEvent::BlockDelta { kind, delta, .. } => {
-                if kind == harness_api::BlockKind::Text {
-                    text.push_str(&delta);
-                }
-            }
+            ProviderEvent::BlockDelta {
+                kind: harness_api::BlockKind::Text,
+                delta,
+                ..
+            } => text.push_str(&delta),
             _ => {}
         }
     }

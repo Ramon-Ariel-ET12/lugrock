@@ -469,6 +469,10 @@ impl FrontendApi for AgentHandle {
         self.inner.registry.models().await
     }
 
+    fn providers(&self) -> Vec<harness_api::ProviderMetadata> {
+        self.inner.registry.metadata()
+    }
+
     fn set_thinking_level(&self, level: ThinkingLevel) {
         self.inner.agent.set_thinking_level(level);
     }
@@ -484,16 +488,6 @@ impl FrontendApi for AgentHandle {
 }
 
 impl AgentHandle {
-    /// Every provider's metadata, for interfaces that label provider names.
-    pub fn provider_names(&self) -> Vec<(String, String)> {
-        self.inner
-            .registry
-            .metadata()
-            .into_iter()
-            .map(|meta| (meta.id.to_string(), meta.display_name))
-            .collect()
-    }
-
     /// The harness-level runtime.
     #[must_use]
     pub fn agent(&self) -> &Arc<Agent> {

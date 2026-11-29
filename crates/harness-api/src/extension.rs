@@ -412,6 +412,10 @@ pub trait FrontendApi: Send + Sync {
     /// Every model every registered provider offers.
     async fn models(&self) -> Vec<ModelInfo>;
 
+    /// Metadata of every registered provider, for interfaces that show a
+    /// display name rather than the provider id.
+    fn providers(&self) -> Vec<crate::provider::ProviderMetadata>;
+
     /// Sets the requested reasoning level for future turns.
     fn set_thinking_level(&self, level: ThinkingLevel);
 
