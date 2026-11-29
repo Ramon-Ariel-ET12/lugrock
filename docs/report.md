@@ -145,8 +145,9 @@ cost is claimed.
 
 ## 3. Zellij End-to-End Validation
 
-Executed with `./scripts/e2e-zellij.sh` (the run recorded below is the last full
-execution; the script asserts on `zellij action dump-screen` output, not on logs).
+Executed with `./scripts/e2e-zellij.sh`. The run recorded below is one full
+execution (repeated afterwards with the same result, reload in 128 ms instead of
+116 ms); the script asserts on `zellij action dump-screen` output, not on logs.
 
 ```text
 Zellij version: zellij 0.46.1
