@@ -9,6 +9,7 @@ use harness_api::{AgentSnapshot, AgentStatus, RunId};
 use crate::completion;
 use crate::icons::IconPack;
 use crate::keys::Action;
+use crate::palette::ColorPalette;
 
 /// Editable single-line input.
 #[derive(Debug, Clone, Default)]
@@ -155,6 +156,8 @@ pub struct AppState {
     pub completion: Option<Completion>,
     /// Glyph pack used for rendering.
     pub icons: IconPack,
+    /// Semantic colors used for rendering.
+    pub palette: ColorPalette,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -182,6 +185,7 @@ impl AppState {
         let run_id = snapshot.run_id.clone();
         Self {
             icons: IconPack::from_env(),
+            palette: ColorPalette::from_env(),
             snapshot,
             input: Input::default(),
             scroll: usize::MAX,

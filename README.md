@@ -35,11 +35,28 @@ The core has no dependency on `reqwest`, `eventsource-stream`, `ratatui` or
 `crossterm`, and never names an extension. `scripts/check.sh` fails the build if
 that ever changes.
 
+## Colors
+
+The built-in palette (`own-harness-dark`) is the only one for now; a theme file
+loader (`settings/themes/<name>`) will plug into the same seam. Until then the
+palette can be tuned from the environment:
+
+```bash
+HARNESS_PALETTE=dark \
+HARNESS_PALETTE_OVERRIDES='tool.read=#89dceb,tool.bash=bright-green,text=#cdd6f4' \
+./target/debug/own-harness
+```
+
+Colors accept `#rgb`, `#rrggbb`, a 0–255 terminal index, or a name (`red`,
+`bright-blue`, `dark-gray`, …). Unknown roles are accepted — that is what makes a
+theme able to add `diff.added` or `tool.webfetch` without a code change — and an
+unparsable color is reported instead of silently ignored.
+
 ## Quick start
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 213 tests, no API key needed
+cargo test --workspace           # 226 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -101,6 +118,13 @@ refuses a model whose price the catalog does not publish unless
   completion popup), and slash commands cover `/reload`, `/help` and `/quit`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.
+* **Colors by semantic role.** Every cell is painted from a palette keyed by role
+  name — `text`, `primary`, `secondary`, `accent`, `muted`, `border`, `success`,
+  `warn`, `info`, `error`, `critical`, `user`, `agent`, `thinking`, `attachment`,
+  `status.*` and one role per tool (`tool.read`, `tool.bash`, `tool.edit`, …) —
+  never a literal color. Roles are **open**: a lookup walks a dotted fallback
+  chain (`tool.read` → `tool` → `text`), so a theme can single out one tool, all
+  tools, or nothing at all.
 
 ```text
  own-harness 0.1.0 · Command Code · Flint

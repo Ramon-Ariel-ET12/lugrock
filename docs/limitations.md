@@ -82,6 +82,11 @@ extension marketplaces, advanced TUI navigation, other concrete providers.
   and `CapabilityKind` already name tools, storage, context, middleware and
   observability, and `register_capability` rejects them with a precise error until
   they exist.
+* **Themes are not loaded from disk yet.** The palette is data-driven (role
+  strings → colors, open role set, dotted fallback) and `HARNESS_PALETTE_OVERRIDES`
+  exercises the same seam a `settings/themes/<name>` loader will use, but there is
+  no theme directory, no variant switching beyond the `variant` field, and no live
+  palette reload. `/reload` re-runs extensions; it does not re-read a theme.
 * **The default glyphs need a Nerd Font.** Roles and metrics are drawn with Nerd
   Font icons; on an unpatched terminal they render as boxes or blanks. Run with
   `--icons ascii` (or `HARNESS_ICONS=ascii`) there — every slot has a single-width

@@ -275,6 +275,17 @@ else
     fail_screen
 fi
 
+# A second reload proves the lifecycle is idempotent (capabilities are released
+# and re-registered, not duplicated).
+type_text "/reload"
+press_enter
+if wait_for_count "reloaded" 2 30; then
+    pass "Second reload" "the lifecycle runs again cleanly"
+else
+    fail "Second reload" "the second reload did not report a result"
+    fail_screen
+fi
+
 # -------------------------------------------------------------------- abort
 
 note "Aborting a running generation"

@@ -1,13 +1,13 @@
 //! Rendering: a Claude-Code-style transcript, a single prompt line, and a
-//! metrics footer, drawn with the selected glyph pack.
+//! metrics footer, drawn with the selected glyph pack and color palette.
 //!
-//! The interface tries to use the whole screen: an empty transcript shows a
-//! landing panel instead of a void, the footer lays its pairs out in two columns
-//! when the terminal is wide enough, and the completion list grows with the
-//! number of candidates.
+//! Every color comes from [`crate::palette`] by semantic role, never from a
+//! literal: a theme can restyle the interface by defining roles, including
+//! `tool.<name>` for individual tools.
 
 use harness_api::{
-    AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo, ToolResultMessage,
+    AgentStatus, AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo,
+    ToolResultMessage,
 };
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -19,32 +19,59 @@ use crate::app::AppState;
 use crate::attach;
 use crate::format;
 use crate::icons::{Icon, IconPack};
-
-const USER_COLOR: Color = Color::Cyan;
-const AGENT_COLOR: Color = Color::Green;
-const TOOL_COLOR: Color = Color::Magenta;
-const MUTED: Color = Color::DarkGray;
-const ERROR_COLOR: Color = Color::Red;
-const NOTE_COLOR: Color = Color::Blue;
-const HINT_COLOR: Color = Color::DarkGray;
-const ACCENT: Color = Color::Yellow;
+use crate::palette::{self, ColorPalette};
 
 /// Below this width the footer stacks its pairs instead of using two columns.
 const WIDE_FOOTER: u16 = 96;
 /// Height the completion list may grow to.
 const COMPLETION_ROWS: usize = 14;
 
+/// What a cell is, in palette terms.
+type Role = &'static str;
+
+/// Glyph and color context shared by every drawing helper.
+struct Look<'a> {
+    icons: IconPack,
+    palette: &'a ColorPalette,
+}
+
+impl<'a> Look<'a> {
+    fn new(app: &'a AppState) -> Self {
+        Self {
+            icons: app.icons,
+            palette: &app.palette,
+        }
+    }
+
+    fn color(&self, role: Role) -> Color {
+        self.palette.color(role)
+    }
+
+    fn style(&self, role: Role) -> Style {
+        Style::default().fg(self.color(role))
+    }
+}
+
 /// One footer row: either full width or a left/right pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FooterRow {
     /// A single line spanning the terminal.
-    Full(String),
+    Full {
+        /// Text.
+        text: String,
+        /// Palette role of the text.
+        role: Role,
+    },
     /// A pair, shown side by side on a wide terminal.
     Split {
-        /// Left column.
+        /// Left column text.
         left: String,
-        /// Right column.
+        /// Left column role.
+        left_role: Role,
+        /// Right column text.
         right: String,
+        /// Right column role.
+        right_role: Role,
         /// Right-align the right column (used for key hints).
         right_aligned: bool,
     },
@@ -52,6 +79,7 @@ pub enum FooterRow {
 
 /// Draws the whole interface.
 pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
+    let look = Look::new(app);
     let area = frame.area();
     let rows = footer_rows(app);
     let footer_height = footer_height(&rows, area.width);
@@ -65,23 +93,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     ])
     .split(area);
 
-    draw_conversation(frame, chunks[0], app);
-    draw_rule(frame, chunks[1]);
+    draw_conversation(frame, chunks[0], app, &look);
+    draw_rule(frame, chunks[1], &look);
     draw_input(frame, chunks[2], app);
-    draw_rule(frame, chunks[3]);
-    draw_footer(frame, chunks[4], &rows);
-    draw_completion(frame, chunks[2], app);
+    draw_rule(frame, chunks[3], &look);
+    draw_footer(frame, chunks[4], &rows, &look);
+    draw_completion(frame, chunks[2], app, &look);
 }
 
-fn draw_rule(frame: &mut Frame<'_>, area: Rect) {
+fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {
     let rule = "─".repeat(usize::from(area.width));
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(MUTED)))),
+        Paragraph::new(Line::from(Span::styled(
+            rule,
+            look.style(palette::role::BORDER),
+        ))),
         area,
     );
 }
 
-fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
     let width = usize::from(area.width.saturating_sub(1).max(10));
     let mut lines = transcript_lines(app, width);
     let height = usize::from(area.height);
@@ -107,16 +138,21 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         app.scroll.min(lines.len().saturating_sub(1))
     };
+    let _ = look;
 
     let paragraph = Paragraph::new(lines).scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0));
     frame.render_widget(paragraph, area);
 }
 
 fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let look = Look::new(app);
     let (marker, style) = if app.is_running() {
-        (app.icons.of(Icon::Thinking), Style::default().fg(ACCENT))
+        (
+            look.icons.of(Icon::Thinking),
+            look.style(palette::role::ACCENT),
+        )
     } else {
-        ("❯", Style::default().fg(USER_COLOR))
+        ("❯", look.style(palette::role::PRIMARY))
     };
     let line = Line::from(vec![
         Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
@@ -133,14 +169,13 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
 }
 
-fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
+fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Look<'_>) {
     let Some(completion) = &app.completion else {
         return;
     };
     if completion.candidates.is_empty() {
         return;
     }
-    let icons = app.icons;
     let rows = completion.candidates.len().min(COMPLETION_ROWS);
     let height = u16::try_from(rows).unwrap_or(8) + 2;
     // Half the terminal, so long paths fit; never wider than the screen allows.
@@ -156,14 +191,14 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
         .take(rows)
         .map(|candidate| {
             let is_dir = candidate.ends_with('/');
-            let (glyph, color) = if is_dir {
-                (icons.of(Icon::Folder), USER_COLOR)
+            let (glyph, role): (&str, Role) = if is_dir {
+                (look.icons.of(Icon::Folder), palette::role::PRIMARY)
             } else {
-                (icons.of(Icon::File), MUTED)
+                (look.icons.of(Icon::File), palette::role::MUTED)
             };
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{glyph} "), Style::default().fg(color)),
-                Span::styled(candidate.clone(), Style::default()),
+                Span::styled(format!("{glyph} "), look.style(role)),
+                Span::styled(candidate.clone(), look.style(palette::role::TEXT)),
             ]))
         })
         .collect::<Vec<_>>();
@@ -178,10 +213,14 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(MUTED))
-                .title(Span::styled(title, Style::default().fg(HINT_COLOR))),
+                .border_style(look.style(palette::role::BORDER))
+                .title(Span::styled(title, look.style(palette::role::MUTED))),
         )
-        .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Reset));
+        .highlight_style(
+            Style::default()
+                .bg(look.color(palette::role::BORDER))
+                .fg(look.color(palette::role::TEXT)),
+        );
     let mut state = ListState::default();
     state.select(Some(completion.selected.min(rows.saturating_sub(1))));
     frame.render_widget(Clear, area);
@@ -193,7 +232,7 @@ fn footer_height(rows: &[FooterRow], width: u16) -> u16 {
     let lines = rows
         .iter()
         .map(|row| match row {
-            FooterRow::Full(_) => 1,
+            FooterRow::Full { .. } => 1,
             FooterRow::Split { .. } if wide => 1,
             FooterRow::Split { .. } => 2,
         })
@@ -201,62 +240,64 @@ fn footer_height(rows: &[FooterRow], width: u16) -> u16 {
     lines.max(1)
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, rows: &[FooterRow]) {
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, rows: &[FooterRow], look: &Look<'_>) {
     let wide = area.width >= WIDE_FOOTER;
     let mut y = area.y;
     for row in rows {
         match row {
-            FooterRow::Full(text) => {
+            FooterRow::Full { text, role } => {
                 let rect = Rect::new(area.x, y, area.width, 1);
-                frame.render_widget(Paragraph::new(styled_line(text)), rect);
+                frame.render_widget(Paragraph::new(styled(text, role, look)), rect);
                 y = y.saturating_add(1);
             }
             FooterRow::Split {
                 left,
+                left_role,
                 right,
+                right_role,
                 right_aligned,
             } if wide => {
                 let rect = Rect::new(area.x, y, area.width, 1);
                 let columns =
                     Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                         .split(rect);
-                frame.render_widget(Paragraph::new(styled_line(left)), columns[0]);
+                frame.render_widget(Paragraph::new(styled(left, left_role, look)), columns[0]);
                 let right = if *right_aligned {
-                    Paragraph::new(styled_line(right)).alignment(Alignment::Right)
+                    Paragraph::new(styled(right, right_role, look)).alignment(Alignment::Right)
                 } else {
-                    Paragraph::new(styled_line(right))
+                    Paragraph::new(styled(right, right_role, look))
                 };
                 frame.render_widget(right, columns[1]);
                 y = y.saturating_add(1);
             }
-            FooterRow::Split { left, right, .. } => {
+            FooterRow::Split {
+                left,
+                left_role,
+                right,
+                right_role,
+                ..
+            } => {
                 let left_rect = Rect::new(area.x, y, area.width, 1);
-                frame.render_widget(Paragraph::new(styled_line(left)), left_rect);
+                frame.render_widget(Paragraph::new(styled(left, left_role, look)), left_rect);
                 y = y.saturating_add(1);
                 let right_rect = Rect::new(area.x, y, area.width, 1);
-                frame.render_widget(Paragraph::new(styled_line(right)), right_rect);
+                frame.render_widget(Paragraph::new(styled(right, right_role, look)), right_rect);
                 y = y.saturating_add(1);
             }
         }
     }
 }
 
-fn styled_line(text: &str) -> Line<'static> {
-    let style = if text.starts_with("error:") || text.contains("failed:") {
-        Style::default().fg(ERROR_COLOR)
-    } else if text.contains("Status:") {
-        Style::default().fg(HINT_COLOR)
-    } else {
-        Style::default()
-    };
-    Line::from(Span::styled(text.to_string(), style))
+fn styled(text: &str, role: Role, look: &Look<'_>) -> Line<'static> {
+    Line::from(Span::styled(text.to_string(), look.style(role)))
 }
 
-/// The footer rows, as plain strings.
+/// The footer rows, with the palette role of each cell.
 #[must_use]
 pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
     let snapshot = &app.snapshot;
     let icons = app.icons;
+    let palette = &app.palette;
     let provider = snapshot.model.as_ref().map_or_else(
         || "none".to_string(),
         |model| app.provider_name(model.id.provider.as_str()),
@@ -267,30 +308,68 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
         .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
 
     let status_icon = match snapshot.status {
-        harness_api::AgentStatus::Idle => Icon::StatusIdle,
-        harness_api::AgentStatus::Streaming => Icon::StatusStreaming,
-        harness_api::AgentStatus::ExecutingTools => Icon::StatusTools,
-        harness_api::AgentStatus::Error => Icon::StatusError,
+        AgentStatus::Idle => Icon::StatusIdle,
+        AgentStatus::Streaming => Icon::StatusStreaming,
+        AgentStatus::ExecutingTools => Icon::StatusTools,
+        AgentStatus::Error => Icon::StatusError,
+    };
+    let status_role: Role = match snapshot.status {
+        AgentStatus::Idle => palette::role::STATUS_IDLE,
+        AgentStatus::Streaming => palette::role::STATUS_STREAMING,
+        AgentStatus::ExecutingTools => palette::role::STATUS_TOOLS,
+        AgentStatus::Error => palette::role::STATUS_ERROR,
+    };
+
+    // Unavailable metrics are a warning, a verified-free price is a success, a
+    // published price is plain text: the palette carries that meaning.
+    let cost_role: Role = match (
+        snapshot
+            .model
+            .as_ref()
+            .map_or(CostClass::Unknown, |m| m.cost_class),
+        snapshot.usage.cost.is_some(),
+    ) {
+        (CostClass::VerifiedFree, _) => palette::role::SUCCESS,
+        (_, true) => palette::role::TEXT,
+        _ => palette::role::WARN,
+    };
+    let credits_role: Role = if snapshot.credits.is_some() {
+        palette::role::TEXT
+    } else {
+        palette::role::WARN
+    };
+    let context_role: Role = if snapshot.context.tokens.is_some() {
+        palette::role::TEXT
+    } else {
+        palette::role::WARN
     };
 
     let mut rows = vec![
         FooterRow::Split {
             left: format!("{} Status: {}", icons.of(status_icon), app.status_text()),
+            left_role: status_role,
             right: hints(app).to_string(),
+            right_role: palette::role::MUTED,
             right_aligned: true,
         },
         FooterRow::Split {
             left: format!("{} Provider: {provider}", icons.of(Icon::Provider)),
+            left_role: palette::role::SECONDARY,
             right: format!("{} Model: {model}", icons.of(Icon::Model)),
+            right_role: palette::role::SECONDARY,
             right_aligned: false,
         },
-        FooterRow::Full(usage_line(icons, snapshot)),
+        FooterRow::Full {
+            text: usage_line(icons, snapshot),
+            role: palette::role::TEXT,
+        },
         FooterRow::Split {
             left: format!(
                 "{} Context: {}",
                 icons.of(Icon::Context),
                 format::context(&snapshot.context)
             ),
+            left_role: context_role,
             right: format!(
                 "{} Estimated cost: {}",
                 icons.of(Icon::Cost),
@@ -302,6 +381,7 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
                         .map_or(CostClass::Unknown, |model| model.cost_class)
                 )
             ),
+            right_role: cost_role,
             right_aligned: false,
         },
         FooterRow::Split {
@@ -310,6 +390,7 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
                 icons.of(Icon::Credits),
                 format::credits(snapshot.credits.as_ref())
             ),
+            left_role: credits_role,
             right: if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
                 format!(
                     "{} Queued {} steering / {} follow-up",
@@ -320,22 +401,27 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
             } else {
                 String::new()
             },
+            right_role: palette::role::INFO,
             right_aligned: false,
         },
     ];
 
     if let Some((name, error)) = app.extension_failure() {
-        rows.push(FooterRow::Full(format!(
-            "{} extension failed: {name} — {error}",
-            icons.of(Icon::Error)
-        )));
+        rows.push(FooterRow::Full {
+            text: format!(
+                "{} extension failed: {name} — {error}",
+                icons.of(Icon::Error)
+            ),
+            role: palette::role::CRITICAL,
+        });
     }
     if let Some(error) = &app.error {
-        rows.push(FooterRow::Full(format!(
-            "{} error: {error}",
-            icons.of(Icon::Error)
-        )));
+        rows.push(FooterRow::Full {
+            text: format!("{} error: {error}", icons.of(Icon::Error)),
+            role: palette::role::ERROR,
+        });
     }
+    let _ = palette;
     rows
 }
 
@@ -345,7 +431,7 @@ pub fn footer_text(app: &AppState) -> Vec<String> {
     let mut lines = Vec::new();
     for row in footer_rows(app) {
         match row {
-            FooterRow::Full(text) => lines.push(text),
+            FooterRow::Full { text, .. } => lines.push(text),
             FooterRow::Split { left, right, .. } => {
                 if right.is_empty() {
                     lines.push(left);
@@ -395,12 +481,12 @@ pub fn landing(app: &AppState) -> bool {
 /// The transcript, already wrapped to `width`.
 #[must_use]
 pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let look = Look::new(app);
     let snapshot = &app.snapshot;
-    let icons = app.icons;
-    let mut lines = banner(app, width);
+    let mut lines = banner(app, width, &look);
 
     if landing(app) {
-        lines.extend(landing_lines(app, width));
+        lines.extend(landing_lines(app, width, &look));
         return lines;
     }
 
@@ -409,7 +495,14 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
             Message::System(system) => {
                 let text = system.text_content();
                 if !text.trim().is_empty() {
-                    push_marked(&mut lines, icons.of(Icon::Note), MUTED, &text, width);
+                    push_marked(
+                        &mut lines,
+                        look.icons.of(Icon::Note),
+                        palette::role::MUTED,
+                        &text,
+                        width,
+                        &look,
+                    );
                 }
             }
             Message::User(user) => {
@@ -422,41 +515,48 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                 let (visible, chips) = attach::split(&text);
                 push_marked(
                     &mut lines,
-                    icons.of(Icon::User),
-                    USER_COLOR,
+                    look.icons.of(Icon::User),
+                    palette::role::USER,
                     &visible,
                     width,
+                    &look,
                 );
                 for chip in chips {
-                    let glyph = if chip.dir {
-                        icons.of(Icon::Folder)
+                    let (glyph, role) = if chip.dir {
+                        (look.icons.of(Icon::Folder), palette::role::ATTACHMENT)
                     } else {
-                        icons.of(Icon::File)
+                        (look.icons.of(Icon::File), palette::role::ATTACHMENT)
                     };
-                    push_marked(&mut lines, glyph, MUTED, &chip.label, width);
+                    push_marked(&mut lines, glyph, role, &chip.label, width, &look);
                 }
             }
             Message::Assistant(assistant) => {
-                push_assistant(&mut lines, assistant, width, None, icons);
+                push_assistant(&mut lines, assistant, width, None, &look);
             }
             Message::ToolResult(result) => {
-                push_tool_result(&mut lines, result, width, icons);
+                push_tool_result(&mut lines, result, width, &look);
             }
         }
     }
 
     if let Some(partial) = &snapshot.streaming_message {
-        push_assistant(&mut lines, partial, width, app.elapsed_secs(), icons);
+        push_assistant(&mut lines, partial, width, app.elapsed_secs(), &look);
     }
 
     for notice in &app.notices {
-        push_marked(&mut lines, icons.of(Icon::Note), NOTE_COLOR, notice, width);
+        push_marked(
+            &mut lines,
+            look.icons.of(Icon::Note),
+            palette::role::INFO,
+            notice,
+            width,
+            &look,
+        );
     }
     lines
 }
 
-fn banner(app: &AppState, width: usize) -> Vec<Line<'static>> {
-    let icons = app.icons;
+fn banner(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'static>> {
     let snapshot = &app.snapshot;
     let provider = snapshot.model.as_ref().map_or_else(
         || "no provider".to_string(),
@@ -471,46 +571,46 @@ fn banner(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     push_marked(
         &mut lines,
-        icons.of(Icon::App),
-        AGENT_COLOR,
+        look.icons.of(Icon::App),
+        palette::role::PRIMARY,
         &format!(
             "own-harness {} · {provider} · {model}",
             env!("CARGO_PKG_VERSION")
         ),
         width,
+        look,
     );
     push_marked(
         &mut lines,
-        icons.of(Icon::Cwd),
-        MUTED,
+        look.icons.of(Icon::Cwd),
+        palette::role::MUTED,
         &format!("{cwd} · /help commands · @path attaches files"),
         width,
+        look,
     );
     lines.push(Line::from(""));
     lines
 }
 
-fn landing_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
-    let icons = app.icons;
+fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'static>> {
     let snapshot = &app.snapshot;
     let mut lines = Vec::new();
 
     let section = |lines: &mut Vec<Line<'static>>, icon: Icon, title: &str| {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{} ", icons.of(icon)),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                format!("{} ", look.icons.of(icon)),
+                look.style(palette::role::ACCENT)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 title.to_string(),
-                Style::default()
-                    .fg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
+                look.style(palette::role::TEXT).add_modifier(Modifier::BOLD),
             ),
         ]));
     };
     let item = |lines: &mut Vec<Line<'static>>, text: &str| {
-        push_marked(lines, "", MUTED, text, width);
+        push_marked(lines, "", palette::role::MUTED, text, width, look);
     };
 
     lines.push(Line::from(""));
@@ -575,26 +675,54 @@ fn push_assistant(
     assistant: &AssistantMessage,
     width: usize,
     elapsed: Option<f64>,
-    icons: IconPack,
+    look: &Look<'_>,
 ) {
     let thinking = assistant.thinking_content();
     if !thinking.is_empty() {
-        push_marked(lines, icons.of(Icon::Thinking), MUTED, &thinking, width);
+        push_marked(
+            lines,
+            look.icons.of(Icon::Thinking),
+            palette::role::THINKING,
+            &thinking,
+            width,
+            look,
+        );
     }
     for call in assistant.tool_calls() {
         let line = format!("{}({})", call.name, call.arguments);
-        push_marked(lines, icons.of(Icon::Tool), TOOL_COLOR, &line, width);
+        let role = palette::role::tool(&call.name);
+        // A tool the palette does not name falls back to `tool`, then `text`.
+        let color = if look.palette.spec(&role).is_some() {
+            Style::default().fg(look.palette.color(&role))
+        } else {
+            look.style(palette::role::TOOL)
+        };
+        push_with_style(lines, look.icons.of(Icon::Tool), color, &line, width);
     }
     let text = assistant.text_content();
     if !text.is_empty() {
-        push_marked(lines, icons.of(Icon::Agent), AGENT_COLOR, &text, width);
+        push_marked(
+            lines,
+            look.icons.of(Icon::Agent),
+            palette::role::AGENT,
+            &text,
+            width,
+            look,
+        );
     }
     if assistant.is_failure() {
         let message = assistant
             .error_message
             .clone()
             .unwrap_or_else(|| "request failed".to_string());
-        push_marked(lines, icons.of(Icon::Error), ERROR_COLOR, &message, width);
+        push_marked(
+            lines,
+            look.icons.of(Icon::Error),
+            palette::role::ERROR,
+            &message,
+            width,
+            look,
+        );
     }
     if let Some(elapsed) = elapsed {
         let frame = elapsed.max(0.0).round() as usize;
@@ -602,9 +730,10 @@ fn push_assistant(
         push_marked(
             lines,
             "",
-            MUTED,
+            palette::role::ACCENT,
             &format!("{spinner} streaming… {elapsed:.1}s"),
             width,
+            look,
         );
     }
 }
@@ -613,7 +742,7 @@ fn push_tool_result(
     lines: &mut Vec<Line<'static>>,
     result: &ToolResultMessage,
     width: usize,
-    icons: IconPack,
+    look: &Look<'_>,
 ) {
     let text = result
         .content
@@ -625,20 +754,31 @@ fn push_tool_result(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let color = if result.is_error { ERROR_COLOR } else { MUTED };
-    let glyph = if result.is_error {
-        icons.of(Icon::Error)
+    let (glyph, role) = if result.is_error {
+        (look.icons.of(Icon::Error), palette::role::ERROR)
     } else {
-        icons.of(Icon::Result)
+        (look.icons.of(Icon::Result), palette::role::MUTED)
     };
-    push_marked(lines, glyph, color, &text, width);
+    push_marked(lines, glyph, role, &text, width, look);
 }
 
-/// Pushes one marked block: marker on the first line, two spaces after.
+/// Pushes one marked block, coloring it by palette role.
 fn push_marked(
     lines: &mut Vec<Line<'static>>,
     marker: &str,
-    color: Color,
+    role: Role,
+    text: &str,
+    width: usize,
+    look: &Look<'_>,
+) {
+    push_with_style(lines, marker, look.style(role), text, width);
+}
+
+/// Pushes one marked block with an explicit style.
+fn push_with_style(
+    lines: &mut Vec<Line<'static>>,
+    marker: &str,
+    style: Style,
     text: &str,
     width: usize,
 ) {
@@ -650,18 +790,12 @@ fn push_marked(
             if marker.is_empty() {
                 Span::raw("  ")
             } else {
-                Span::styled(
-                    format!("{marker} "),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                )
+                Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD))
             }
         } else {
             Span::raw("  ")
         };
-        lines.push(Line::from(vec![
-            prefix,
-            Span::styled(chunk, Style::default().fg(color)),
-        ]));
+        lines.push(Line::from(vec![prefix, Span::styled(chunk, style)]));
     }
 }
 
@@ -770,10 +904,15 @@ mod tests {
         let rows = vec![
             FooterRow::Split {
                 left: "a".into(),
+                left_role: palette::role::TEXT,
                 right: "b".into(),
+                right_role: palette::role::MUTED,
                 right_aligned: false,
             },
-            FooterRow::Full("c".into()),
+            FooterRow::Full {
+                text: "c".into(),
+                role: palette::role::TEXT,
+            },
         ];
         assert_eq!(footer_height(&rows, 120), 2);
         assert_eq!(footer_height(&rows, 60), 3);

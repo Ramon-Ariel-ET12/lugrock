@@ -1,6 +1,6 @@
 # Testing
 
-213 tests, no API key required. Live validation is separate and explicit.
+226 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -56,7 +56,7 @@ cost availability, model ids, content helpers.
 | `src/*` unit tests (38) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (69)
+### `agent-tui` (82)
 
 | Module | What it proves |
 |---|---|
@@ -64,11 +64,12 @@ cost availability, model ids, content helpers.
 | `keys.rs` (6) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q, Tab, Ctrl+U, Ctrl+E |
 | `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
 | `ui.rs` (5) | word wrapping (width, hard breaks, unicode, empty paragraphs), footer height stacking |
+| `palette.rs` (9) | color parsing (hex/name/index) and round-trip, dotted fallback chain, open roles, overrides that accept new roles and reject bad colors without dropping good ones, the default palette defines every role the interface asks for, per-tool roles, override-spec parsing |
 | `icons.rs` (2) | pack name parsing and default, every slot has a single-width ASCII fallback |
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (6) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound |
 | `command.rs` (3) | `/reload`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (22) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U |
+| `lib.rs` (26) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), and `/reload` keeping the palette |
 
 ## Live smoke (needs credentials)
 
@@ -116,8 +117,9 @@ What it does:
    session survived.
 
 New rows beyond the brief cover this build's additions: path completion, clearing
-the line, file attachment, the prompt line keeping its `@reference`, and the
-landing panel that fills the empty screen. The rows
+the line, file attachment, the prompt line keeping its `@reference`, the landing
+panel that fills the empty screen, extension reload and a second reload (the
+lifecycle is idempotent). The rows
 it reports also include the ones in the brief (provider and TUI initialization,
 free-model verification, provider/model display, prompt submission, streaming,
 conversation rendering, token accounting, context metrics, unavailable

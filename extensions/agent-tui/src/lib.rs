@@ -15,6 +15,7 @@ pub mod completion;
 pub mod format;
 pub mod icons;
 pub mod keys;
+pub mod palette;
 pub mod ui;
 
 use std::fmt::Write as _;
@@ -48,6 +49,8 @@ pub struct TuiConfig {
     pub root: Option<std::path::PathBuf>,
     /// Glyph pack; defaults to `HARNESS_ICONS` or the Nerd Font set.
     pub icons: Option<icons::IconPack>,
+    /// Color palette; defaults to `HARNESS_PALETTE` or the built-in dark palette.
+    pub palette: Option<palette::ColorPalette>,
 }
 
 impl Default for TuiConfig {
@@ -56,6 +59,7 @@ impl Default for TuiConfig {
             tick: Duration::from_millis(200),
             root: None,
             icons: None,
+            palette: None,
         }
     }
 }
@@ -91,6 +95,9 @@ impl AgentTui {
         };
         if let Some(pack) = self.config.icons {
             app.icons = pack;
+        }
+        if let Some(palette) = self.config.palette.clone() {
+            app.palette = palette;
         }
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
@@ -545,6 +552,27 @@ mod tests {
     fn render_ascii(app: &mut AppState, width: u16, height: u16) -> String {
         app.icons = icons::IconPack::Ascii;
         render(app, width, height)
+    }
+
+    fn render_buffer(app: &AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| ui::draw(frame, app)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    /// Foreground color of the first cell of `needle` in the rendered buffer.
+    fn fg_of(buffer: &ratatui::buffer::Buffer, needle: &str) -> Option<ratatui::style::Color> {
+        for y in 0..buffer.area.height {
+            let row = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>();
+            if let Some(at) = row.find(needle) {
+                let x = u16::try_from(row[..at].chars().count()).ok()?;
+                return Some(buffer[(x, y)].fg);
+            }
+        }
+        None
     }
 
     fn render(app: &AppState, width: u16, height: u16) -> String {
@@ -1211,5 +1239,162 @@ mod tests {
 
         assert!(app.input.text().is_empty());
         assert!(!app.completion_open());
+    }
+
+    // ------------------------------------------------------------- palette
+
+    fn palette_with(pairs: &[(&str, &str)]) -> palette::ColorPalette {
+        palette::ColorPalette::default_dark()
+            .with_overrides(pairs.iter().map(|(role, color)| (*role, *color)))
+            .expect("overrides are valid")
+    }
+
+    #[tokio::test]
+    async fn palette_roles_color_the_transcript() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut snapshot = runtime.snapshot();
+        let mut assistant = AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "m",
+            ThinkingLevel::Off,
+        );
+        assistant.content.push(Content::text("agent words"));
+        let mut failed = assistant.clone();
+        failed.stop_reason = harness_api::StopReason::Error;
+        failed.content = Vec::new();
+        failed.error_message = Some("boom happened".into());
+
+        snapshot.messages = Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::User(harness_api::UserMessage {
+                content: vec![Content::text("user words")],
+                timestamp: 0,
+            }),
+            Message::Assistant(assistant),
+            Message::Assistant(failed),
+        ]);
+
+        let mut app = AppState::with_root(snapshot, std::env::temp_dir());
+        app.icons = icons::IconPack::Ascii;
+        app.palette = palette_with(&[
+            (palette::role::USER, "#ff0000"),
+            (palette::role::AGENT, "#00ff00"),
+            (palette::role::ERROR, "#0000ff"),
+        ]);
+
+        let buffer = render_buffer(&app, 100, 40);
+        assert_eq!(
+            fg_of(&buffer, "user words"),
+            Some(ratatui::style::Color::Rgb(0xff, 0x00, 0x00))
+        );
+        assert_eq!(
+            fg_of(&buffer, "agent words"),
+            Some(ratatui::style::Color::Rgb(0x00, 0xff, 0x00))
+        );
+        assert_eq!(
+            fg_of(&buffer, "boom happened"),
+            Some(ratatui::style::Color::Rgb(0x00, 0x00, 0xff))
+        );
+    }
+
+    #[tokio::test]
+    async fn each_tool_can_have_its_own_color_and_falls_back_to_tool() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut snapshot = runtime.snapshot();
+        let mut assistant = AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "m",
+            ThinkingLevel::Off,
+        );
+        let _ = &mut assistant;
+        snapshot.messages = Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::Assistant(assistant),
+        ]);
+        // Two tool calls on separate lines so each has its own color.
+        let mut with_tools = AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "m",
+            ThinkingLevel::Off,
+        );
+        with_tools
+            .content
+            .push(Content::ToolCall(harness_api::ToolCall::new(
+                "1",
+                "read",
+                serde_json::json!({}),
+            )));
+        with_tools
+            .content
+            .push(Content::ToolCall(harness_api::ToolCall::new(
+                "2",
+                "mystery",
+                serde_json::json!({}),
+            )));
+        let mut messages = (*snapshot.messages).clone();
+        messages.push(Message::Assistant(with_tools));
+        snapshot.messages = Arc::new(messages);
+
+        let mut app = AppState::with_root(snapshot, std::env::temp_dir());
+        app.icons = icons::IconPack::Ascii;
+        app.palette = palette_with(&[("tool.read", "#112233"), ("tool", "#445566")]);
+
+        let buffer = render_buffer(&app, 100, 40);
+        assert_eq!(
+            fg_of(&buffer, "read("),
+            Some(ratatui::style::Color::Rgb(0x11, 0x22, 0x33)),
+            "tool.read uses its own role"
+        );
+        assert_eq!(
+            fg_of(&buffer, "mystery("),
+            Some(ratatui::style::Color::Rgb(0x44, 0x55, 0x66)),
+            "an unknown tool falls back to `tool`"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_metrics_are_a_warning_and_free_is_a_success() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.icons = icons::IconPack::Ascii;
+        app.palette = palette_with(&[
+            (palette::role::WARN, "#aa0000"),
+            (palette::role::SUCCESS, "#00aa00"),
+        ]);
+
+        let buffer = render_buffer(&app, 120, 40);
+        assert_eq!(
+            fg_of(&buffer, "Account credits: unavailable"),
+            Some(ratatui::style::Color::Rgb(0xaa, 0x00, 0x00)),
+            "an unavailable balance is a warning, not plain text"
+        );
+        assert_eq!(
+            fg_of(&buffer, "Estimated cost:"),
+            Some(ratatui::style::Color::Rgb(0x00, 0xaa, 0x00)),
+            "a verified-free model is a success"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_the_palette() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.icons = icons::IconPack::Ascii;
+        app.palette = palette_with(&[(palette::role::TEXT, "#010203")]);
+        let before = app.palette.clone();
+
+        submit(&mut app, runtime.as_ref(), "/reload").await;
+
+        assert_eq!(runtime.reloads(), 1);
+        assert_eq!(app.palette, before, "reloading extensions keeps the theme");
+        let buffer = render_buffer(&app, 100, 40);
+        assert_eq!(
+            fg_of(&buffer, "Provider:"),
+            Some(ratatui::style::Color::Rgb(0xcb, 0xa6, 0xf7)),
+            "the secondary role still paints the provider line"
+        );
     }
 }

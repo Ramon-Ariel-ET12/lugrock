@@ -88,6 +88,11 @@ docs/ + scripts/                                2.6k lines architecture, mapping
   terminal and stacks them below 96 columns.
 * A landing panel fills the empty screen with the key bindings, the `@path` and
   slash-command hints, and the session facts instead of leaving a void.
+* Colors come from a semantic palette (`text`, `primary`, `secondary`, `success`,
+  `warn`, `info`, `error`, `critical`, `status.*`, and one role per tool). Roles
+  are open strings with a dotted fallback chain, so a theme can style
+  `tool.read` alone, all of `tool.*`, or nothing; `HARNESS_PALETTE_OVERRIDES`
+  exercises the same seam until theme files land.
 * `@path` references: files are attached with their content, directories as a
   bounded listing, both under hard caps (48 KiB/file, 192 KiB/prompt, 200 entries,
   depth 3); binary files are noted instead of pasted. A completion popup lists
@@ -103,13 +108,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   213 passed, 0 failed
+cargo test --workspace                                   226 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 6, `harness-core` 81 (16 unit + 65 integration
 across 10 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `agent-tui` 69.
+integration), `agent-tui` 82.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -162,7 +167,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-272251
+Temporary session: harness-e2e-310499
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -177,6 +182,7 @@ Landing panel: PASS
 Path completion: PASS
 File attachment: PASS
 Extension reload: PASS
+Second reload: PASS
 Abort behavior: PASS
 Post-abort recovery: PASS
 Terminal rendering: PASS
@@ -196,15 +202,16 @@ Prompt submission                          PASS prompt reached the model
 Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 Token accounting                           PASS input=594 (attachment included)
-Context metrics                            PASS Context: 686 / 262,144 (0.26%)
+Context metrics                            PASS Context: 670 / 262,144 (0.26%)
 Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
 Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
-Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (141 ms)
+Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (166 ms)
 Reload keeps provider and model             PASS still on the verified-free model
+Second reload                              PASS the lifecycle runs again cleanly
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt completed after the abort
@@ -237,6 +244,10 @@ Session isolation                          PASS every pre-existing session survi
 * **File attachment**: `Reply with exactly: HARNESS_OK @Cargo.toml` reached the
   model with the file's content (`input=594` tokens instead of 17) while the
   transcript showed only the typed line plus `⎿ @Cargo.toml · 70 lines`.
+* **Reload, twice**: `/reload` re-ran both extensions' lifecycle once and then
+  again in the same session (`reloaded 2 extension(s), 105 model(s)`, 166 ms),
+  proving capabilities are released and re-registered rather than duplicated, and
+  that the palette, transcript and input state survive.
 * **Extension reload**: `/reload` re-ran both extensions' lifecycle (shutdown,
   release, initialize, register) in 141 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
