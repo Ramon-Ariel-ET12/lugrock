@@ -1,0 +1,499 @@
+//! The extension contract: manifests, lifecycle, capabilities, and the
+//! frontend-facing API surface.
+//!
+//! Extensions depend on this crate only. The harness imports no extension, and
+//! an extension never receives a handle to runtime internals: it gets an
+//! [`ExtensionContext`] for registration, or a [`FrontendApi`] for consuming
+//! state and issuing commands.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::HarnessError;
+use crate::events::{AgentSnapshot, ExtensionEventKind, Subscription};
+use crate::ids::RunId;
+use crate::model::ModelId;
+use crate::model::ModelInfo;
+use crate::provider::Provider;
+use crate::thinking::ThinkingLevel;
+use crate::tools::QueueMode;
+use crate::usage::AccountCredits;
+
+/// Kinds of capability an extension can contribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CapabilityKind {
+    /// A model provider.
+    Provider,
+    /// A user interface that drives the runtime.
+    Frontend,
+    /// Tools callable by the model (reserved).
+    Tools,
+    /// Persistence backends (reserved).
+    Storage,
+    /// Context providers (reserved).
+    Context,
+    /// Request/response middleware (reserved).
+    Middleware,
+    /// Tracing/metrics exporters (reserved).
+    Observability,
+}
+
+impl fmt::Display for CapabilityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Provider => "provider",
+            Self::Frontend => "frontend",
+            Self::Tools => "tools",
+            Self::Storage => "storage",
+            Self::Context => "context",
+            Self::Middleware => "middleware",
+            Self::Observability => "observability",
+        };
+        f.write_str(name)
+    }
+}
+
+/// What an extension declares about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionManifest {
+    /// Unique extension id (`"command-code-provider-no-official"`).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Extension version.
+    pub version: String,
+    /// One-line description.
+    pub description: String,
+    /// Capabilities this extension intends to register.
+    pub capabilities: Vec<CapabilityKind>,
+    /// Free-form metadata for interfaces.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+impl ExtensionManifest {
+    /// Creates a manifest.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            version: version.into(),
+            description: description.into(),
+            capabilities: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Declares one capability kind.
+    #[must_use]
+    pub fn with_capability(mut self, kind: CapabilityKind) -> Self {
+        self.capabilities.push(kind);
+        self
+    }
+}
+
+/// Lifecycle stage of an extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionStage {
+    /// Announced by the composition layer, not yet loaded.
+    Discovered,
+    /// Being loaded.
+    Loading,
+    /// `initialize()` is running.
+    Initializing,
+    /// Initialized and capabilities registered.
+    Registered,
+    /// Active and usable.
+    Active,
+    /// `shutdown()` is running.
+    ShuttingDown,
+    /// Unloaded cleanly.
+    Unloaded,
+    /// Failed; the harness kept running without it.
+    Failed,
+}
+
+impl ExtensionStage {
+    /// The event kind that announces this stage.
+    #[must_use]
+    pub fn event_kind(self) -> ExtensionEventKind {
+        match self {
+            Self::Discovered => ExtensionEventKind::Discovered,
+            Self::Loading => ExtensionEventKind::Loading,
+            Self::Initializing => ExtensionEventKind::Initializing,
+            Self::Registered => ExtensionEventKind::Registered,
+            Self::Active => ExtensionEventKind::Active,
+            Self::ShuttingDown => ExtensionEventKind::ShuttingDown,
+            Self::Unloaded => ExtensionEventKind::Unloaded,
+            Self::Failed => ExtensionEventKind::Failed,
+        }
+    }
+
+    /// True when the extension can contribute capabilities in this stage.
+    #[must_use]
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Registered | Self::Active)
+    }
+}
+
+/// Observable lifecycle state of one extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionState {
+    /// Manifest id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Version.
+    pub version: String,
+    /// Current stage.
+    pub stage: ExtensionStage,
+    /// Failure text, when `stage` is `Failed`.
+    pub error: Option<String>,
+}
+
+/// Configuration handed to an extension by the composition layer.
+///
+/// Values are explicit and typed; an extension that needs environment
+/// variables reads them itself and documents it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionConfig {
+    values: BTreeMap<String, Value>,
+}
+
+impl ExtensionConfig {
+    /// Wraps a map of configuration values.
+    #[must_use]
+    pub fn new(values: BTreeMap<String, Value>) -> Self {
+        Self { values }
+    }
+
+    /// All values.
+    #[must_use]
+    pub fn values(&self) -> &BTreeMap<String, Value> {
+        &self.values
+    }
+
+    /// A string value.
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.values.get(key).and_then(Value::as_str)
+    }
+
+    /// A boolean value.
+    #[must_use]
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.values.get(key).and_then(Value::as_bool)
+    }
+
+    /// An unsigned integer value.
+    #[must_use]
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.values.get(key).and_then(Value::as_u64)
+    }
+}
+
+/// A capability an extension contributes.
+///
+/// The registry stores these; adding a category later means adding a variant
+/// and a slot, never touching the agent loop.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Capability {
+    /// A model provider.
+    Provider(Arc<dyn Provider>),
+    /// A user interface.
+    Frontend(Arc<dyn Frontend>),
+}
+
+impl fmt::Debug for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Provider(provider) => f
+                .debug_tuple("Provider")
+                .field(&provider.metadata().id)
+                .finish(),
+            Self::Frontend(frontend) => {
+                f.debug_tuple("Frontend").field(&frontend.manifest().id).finish()
+            }
+        }
+    }
+}
+
+impl Capability {
+    /// Capability kind, for manifests and events.
+    #[must_use]
+    pub fn kind(&self) -> CapabilityKind {
+        match self {
+            Self::Provider(_) => CapabilityKind::Provider,
+            Self::Frontend(_) => CapabilityKind::Frontend,
+        }
+    }
+}
+
+/// Sink the runtime provides so an extension can register capabilities.
+///
+/// All methods are synchronous and attributed to the calling extension by the
+/// runtime, which rejects duplicates and rolls back a failed extension.
+pub trait ExtensionRegistrar: Send + Sync {
+    /// Registers a model provider.
+    fn register_provider(&self, provider: Arc<dyn Provider>) -> Result<(), ExtensionError>;
+    /// Registers a frontend.
+    fn register_frontend(&self, frontend: Arc<dyn Frontend>) -> Result<(), ExtensionError>;
+    /// Registers any capability.
+    fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError>;
+}
+
+/// What an extension receives during `initialize`.
+#[derive(Clone)]
+pub struct ExtensionContext {
+    /// Id of the extension this context belongs to.
+    pub extension_id: String,
+    /// Composition-supplied configuration.
+    pub config: ExtensionConfig,
+    /// Cancelled when the harness shuts down.
+    pub cancel: CancellationToken,
+    registrar: Arc<dyn ExtensionRegistrar>,
+}
+
+impl fmt::Debug for ExtensionContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionContext")
+            .field("extension_id", &self.extension_id)
+            .field("config_keys", &self.config.values().keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtensionContext {
+    /// Creates a context. Used by the runtime.
+    #[must_use]
+    pub fn new(
+        extension_id: impl Into<String>,
+        config: ExtensionConfig,
+        cancel: CancellationToken,
+        registrar: Arc<dyn ExtensionRegistrar>,
+    ) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            config,
+            cancel,
+            registrar,
+        }
+    }
+
+    /// Registers a provider.
+    pub fn register_provider(&self, provider: Arc<dyn Provider>) -> Result<(), ExtensionError> {
+        self.registrar.register_provider(provider)
+    }
+
+    /// Registers a frontend.
+    pub fn register_frontend(&self, frontend: Arc<dyn Frontend>) -> Result<(), ExtensionError> {
+        self.registrar.register_frontend(frontend)
+    }
+
+    /// Registers any other capability.
+    pub fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
+        self.registrar.register_capability(capability)
+    }
+}
+
+/// An extension: a package that contributes capabilities to the harness.
+///
+/// Initialization failures are contained: the harness marks the extension
+/// `Failed`, rolls back its registrations and keeps running.
+#[async_trait]
+pub trait HarnessExtension: Send + Sync {
+    /// What this extension is.
+    fn manifest(&self) -> ExtensionManifest;
+
+    /// Registers capabilities. Called once, in registration order.
+    async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError>;
+
+    /// Releases resources. Called once, in reverse registration order.
+    async fn shutdown(&self) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+
+/// What a frontend declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontendManifest {
+    /// Unique frontend id (`"agent-tui"`).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+}
+
+/// A user interface driven by the harness public API.
+#[async_trait]
+pub trait Frontend: Send + Sync {
+    /// What this frontend is.
+    fn manifest(&self) -> FrontendManifest;
+
+    /// Runs the interface until it exits or `cancel` fires.
+    async fn run(
+        &self,
+        api: Arc<dyn FrontendApi>,
+        cancel: CancellationToken,
+    ) -> Result<(), FrontendError>;
+}
+
+/// The only surface a frontend has: snapshots, events, and public commands.
+///
+/// There is deliberately no accessor for runtime internals, no way to mutate
+/// transcript state directly, and no handle to tasks or queues.
+#[async_trait]
+pub trait FrontendApi: Send + Sync {
+    /// Current state snapshot.
+    fn snapshot(&self) -> AgentSnapshot;
+
+    /// Subscribes to events emitted from now on.
+    fn subscribe(&self) -> Subscription;
+
+    /// Subscribes to events and replays every journalled event first, so a
+    /// frontend started after extension initialization still sees it.
+    fn subscribe_with_replay(&self) -> Subscription;
+
+    /// Starts a run with a text prompt and returns immediately.
+    async fn prompt(&self, text: String) -> Result<RunId, HarnessError>;
+
+    /// Continues from the current transcript.
+    async fn continue_run(&self) -> Result<RunId, HarnessError>;
+
+    /// Queues a message injected after the current assistant turn.
+    fn steer(&self, text: String) -> Result<(), HarnessError>;
+
+    /// Queues a message processed after the agent would otherwise stop.
+    fn follow_up(&self, text: String);
+
+    /// Cancels the active run.
+    fn abort(&self);
+
+    /// Resolves when the active run and its listeners have settled.
+    async fn wait_for_idle(&self);
+
+    /// Removes queued steering messages.
+    fn clear_steering_queue(&self);
+
+    /// Removes queued follow-up messages.
+    fn clear_follow_up_queue(&self);
+
+    /// Removes both queues.
+    fn clear_all_queues(&self);
+
+    /// Sets the steering drain mode.
+    fn set_steering_mode(&self, mode: QueueMode);
+
+    /// Sets the follow-up drain mode.
+    fn set_follow_up_mode(&self, mode: QueueMode);
+
+    /// Selects a model by id, resolving it through the provider registry.
+    async fn set_model(&self, id: ModelId) -> Result<ModelInfo, HarnessError>;
+
+    /// Every model every registered provider offers.
+    async fn models(&self) -> Vec<ModelInfo>;
+
+    /// Sets the requested reasoning level for future turns.
+    fn set_thinking_level(&self, level: ThinkingLevel);
+
+    /// Account credits of the active provider, when it reports them.
+    async fn credits(&self) -> Option<AccountCredits>;
+
+    /// Lifecycle state of every extension.
+    fn extension_states(&self) -> Vec<ExtensionState>;
+}
+
+/// Extension failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExtensionError {
+    /// Two extensions declared the same id.
+    #[error("duplicate extension id: {id}")]
+    DuplicateId {
+        /// The duplicated id.
+        id: String,
+    },
+    /// A provider id is already registered.
+    #[error("duplicate provider id: {id}")]
+    DuplicateProvider {
+        /// The duplicated provider id.
+        id: String,
+    },
+    /// A frontend id is already registered.
+    #[error("duplicate frontend id: {id}")]
+    DuplicateFrontend {
+        /// The duplicated frontend id.
+        id: String,
+    },
+    /// The manifest is unusable.
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+    /// Configuration is missing or invalid.
+    #[error("configuration error: {0}")]
+    Config(String),
+    /// `initialize()` failed.
+    #[error("initialization failed: {0}")]
+    Initialize(String),
+    /// `shutdown()` failed.
+    #[error("shutdown failed: {0}")]
+    Shutdown(String),
+    /// Registration failed.
+    #[error("registration failed: {0}")]
+    Registration(String),
+    /// Anything else.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl ExtensionError {
+    /// Convenience constructor for configuration failures.
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config(message.into())
+    }
+
+    /// Convenience constructor for initialization failures.
+    pub fn initialize(message: impl Into<String>) -> Self {
+        Self::Initialize(message.into())
+    }
+}
+
+/// Frontend failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FrontendError {
+    /// The interface could not start (terminal, rendering, etc.).
+    #[error("startup failed: {0}")]
+    Startup(String),
+    /// The interface stopped because of an I/O error.
+    #[error("i/o error: {0}")]
+    Io(String),
+    /// The harness rejected a command.
+    #[error("harness error: {0}")]
+    Harness(String),
+    /// Anything else.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<HarnessError> for FrontendError {
+    fn from(value: HarnessError) -> Self {
+        Self::Harness(value.to_string())
+    }
+}

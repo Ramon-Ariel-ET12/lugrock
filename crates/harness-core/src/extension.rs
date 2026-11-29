@@ -1,0 +1,647 @@
+//! Extension host: discovery, lifecycle, registration and cleanup.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use harness_api::{
+    Capability, ExtensionConfig, ExtensionContext, ExtensionError, ExtensionEvent,
+    ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend,
+    FrontendManifest, HarnessExtension, HarnessEvent, Provider,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::event_bus::EventBus;
+use crate::registry::ProviderRegistry;
+
+/// One announced extension, before and after initialization.
+struct Entry {
+    extension: Arc<dyn HarnessExtension>,
+    manifest: ExtensionManifest,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.manifest.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A capability an extension registered, kept for rollback and event detail.
+struct CapabilityRecord {
+    extension_id: String,
+    capability: Capability,
+}
+
+/// The sink extensions register through. One extension initializes at a time,
+/// so a single "current extension" slot attributes every registration.
+pub struct Registrar {
+    registry: Arc<ProviderRegistry>,
+    frontends: Mutex<Vec<Arc<dyn Frontend>>>,
+    capabilities: Mutex<Vec<CapabilityRecord>>,
+    active: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for Registrar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registrar")
+            .field("active", &self.active.lock().ok().and_then(|g| g.clone()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Registrar {
+    /// Creates a registrar over the given provider registry.
+    #[must_use]
+    pub fn new(registry: Arc<ProviderRegistry>) -> Self {
+        Self {
+            registry,
+            frontends: Mutex::new(Vec::new()),
+            capabilities: Mutex::new(Vec::new()),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn set_active(&self, extension_id: Option<String>) {
+        *self.lock_active() = extension_id;
+    }
+
+    fn current(&self) -> Result<String, ExtensionError> {
+        self.lock_active().clone().ok_or_else(|| {
+            ExtensionError::Registration(
+                "capability registered outside extension initialization".into(),
+            )
+        })
+    }
+
+    fn record(&self, extension_id: String, capability: Capability) {
+        self.lock_capabilities().push(CapabilityRecord {
+            extension_id,
+            capability,
+        });
+    }
+
+    /// Removes every capability registered by `extension_id`, returning the ones
+    /// that were registered so the host can announce the rollback.
+    pub fn rollback(&self, extension_id: &str) -> Vec<Capability> {
+        let mut capabilities = self.lock_capabilities();
+        let mut kept = Vec::with_capacity(capabilities.len());
+        let mut removed = Vec::new();
+        for record in capabilities.drain(..) {
+            if record.extension_id == extension_id {
+                removed.push(record.capability);
+            } else {
+                kept.push(record);
+            }
+        }
+        *capabilities = kept;
+        for capability in &removed {
+            match capability {
+                Capability::Provider(provider) => {
+                    self.registry.unregister(provider.metadata().id.as_str());
+                }
+                Capability::Frontend(frontend) => {
+                    let id = frontend.manifest().id;
+                    self.lock_frontends()
+                        .retain(|existing| existing.manifest().id != id);
+                }
+                _ => {}
+            }
+        }
+        removed
+    }
+
+    /// Every registered frontend, in registration order.
+    #[must_use]
+    pub fn frontends(&self) -> Vec<Arc<dyn Frontend>> {
+        self.lock_frontends().clone()
+    }
+
+    /// Capabilities registered by one extension.
+    #[must_use]
+    pub fn capabilities_of(&self, extension_id: &str) -> Vec<Capability> {
+        self.lock_capabilities()
+            .iter()
+            .filter(|record| record.extension_id == extension_id)
+            .map(|record| record.capability.clone())
+            .collect()
+    }
+
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_frontends(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Frontend>>> {
+        self.frontends.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_capabilities(&self) -> std::sync::MutexGuard<'_, Vec<CapabilityRecord>> {
+        self.capabilities.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl ExtensionRegistrar for Registrar {
+    fn register_provider(&self, provider: Arc<dyn Provider>) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        self.registry.register(provider.clone())?;
+        self.record(extension_id, Capability::Provider(provider));
+        Ok(())
+    }
+
+    fn register_frontend(&self, frontend: Arc<dyn Frontend>) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let manifest = frontend.manifest();
+        if self
+            .lock_frontends()
+            .iter()
+            .any(|existing| existing.manifest().id == manifest.id)
+        {
+            return Err(ExtensionError::DuplicateFrontend { id: manifest.id });
+        }
+        self.lock_frontends().push(frontend.clone());
+        self.record(extension_id, Capability::Frontend(frontend));
+        Ok(())
+    }
+
+    fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
+        match capability {
+            Capability::Provider(provider) => self.register_provider(provider),
+            Capability::Frontend(frontend) => self.register_frontend(frontend),
+            other => Err(ExtensionError::Registration(format!(
+                "capability kind `{}` is not supported yet",
+                other.kind()
+            ))),
+        }
+    }
+}
+
+/// Owns extension lifecycle and the capability registry.
+#[derive(Debug)]
+pub struct ExtensionHost {
+    entries: Mutex<Vec<Entry>>,
+    states: Mutex<Vec<ExtensionState>>,
+    registrar: Arc<Registrar>,
+    registry: Arc<ProviderRegistry>,
+    bus: Arc<EventBus>,
+    cancel: CancellationToken,
+    configs: BTreeMap<String, ExtensionConfig>,
+}
+
+impl ExtensionHost {
+    /// Creates a host. Initialization happens in [`ExtensionHost::start`].
+    #[must_use]
+    pub fn new(
+        extensions: Vec<Arc<dyn HarnessExtension>>,
+        registry: Arc<ProviderRegistry>,
+        registrar: Arc<Registrar>,
+        bus: Arc<EventBus>,
+        cancel: CancellationToken,
+        configs: BTreeMap<String, ExtensionConfig>,
+    ) -> Self {
+        let entries = extensions
+            .into_iter()
+            .map(|extension| Entry {
+                manifest: extension.manifest(),
+                extension,
+            })
+            .collect::<Vec<_>>();
+        let states = entries
+            .iter()
+            .map(|entry| ExtensionState {
+                id: entry.manifest.id.clone(),
+                name: entry.manifest.name.clone(),
+                version: entry.manifest.version.clone(),
+                stage: ExtensionStage::Discovered,
+                error: None,
+            })
+            .collect::<Vec<_>>();
+        Self {
+            entries: Mutex::new(entries),
+            states: Mutex::new(states),
+            registrar,
+            registry,
+            bus,
+            cancel,
+            configs,
+        }
+    }
+
+    /// Lifecycle states, in registration order.
+    #[must_use]
+    pub fn states(&self) -> Vec<ExtensionState> {
+        self.lock_states().clone()
+    }
+
+    /// The registrar extensions registered through.
+    #[must_use]
+    pub fn registrar(&self) -> &Arc<Registrar> {
+        &self.registrar
+    }
+
+    /// The provider registry the harness reads models from.
+    #[must_use]
+    pub fn registry(&self) -> &Arc<ProviderRegistry> {
+        &self.registry
+    }
+
+    /// Runs discovery, loading, initialization and registration, in order.
+    ///
+    /// A failing extension is marked `Failed`, its registrations are rolled
+    /// back, and the remaining extensions still initialize. Duplicate ids are
+    /// rejected before initialization.
+    pub async fn start(self: &Arc<Self>) {
+        let entries = std::mem::take(&mut *self.lock_entries());
+        let mut seen: Vec<String> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let id = entry.manifest.id.clone();
+            self.transition(index, ExtensionStage::Discovered, None).await;
+            self.transition(index, ExtensionStage::Loading, None).await;
+
+            if seen.contains(&id) {
+                self.fail(index, ExtensionError::DuplicateId { id }).await;
+                continue;
+            }
+            seen.push(id.clone());
+            if let Err(error) = validate_manifest(&entry.manifest) {
+                self.fail(index, error).await;
+                continue;
+            }
+
+            self.transition(index, ExtensionStage::Initializing, None).await;
+            let context = ExtensionContext::new(
+                id.clone(),
+                self.configs.get(&id).cloned().unwrap_or_default(),
+                self.cancel.clone(),
+                self.registrar.clone(),
+            );
+            self.registrar.set_active(Some(id.clone()));
+            let result = entry.extension.initialize(&context).await;
+            self.registrar.set_active(None);
+
+            match result {
+                Ok(()) => {
+                    self.announce_capabilities(index, &id).await;
+                    self.transition(index, ExtensionStage::Registered, None).await;
+                    self.transition(index, ExtensionStage::Active, None).await;
+                }
+                Err(error) => {
+                    for capability in self.registrar.rollback(&id) {
+                        self.announce_rollback(index, &id, &capability).await;
+                    }
+                    self.fail(index, error).await;
+                }
+            }
+        }
+        *self.lock_entries() = entries;
+    }
+
+    /// Shuts extensions down in reverse registration order.
+    pub async fn shutdown(self: &Arc<Self>) {
+        let entries = std::mem::take(&mut *self.lock_entries());
+        for index in (0..entries.len()).rev() {
+            let usable = self
+                .lock_states()
+                .get(index)
+                .is_some_and(|state| state.stage.is_usable());
+            if !usable {
+                continue;
+            }
+            let entry = &entries[index];
+            self.transition(index, ExtensionStage::ShuttingDown, None)
+                .await;
+            match entry.extension.shutdown().await {
+                Ok(()) => {
+                    self.transition(index, ExtensionStage::Unloaded, None).await;
+                }
+                Err(error) => self.fail(index, error).await,
+            }
+        }
+        *self.lock_entries() = entries;
+    }
+
+    /// Stage of one extension.
+    #[must_use]
+    pub fn stage_of(&self, extension_id: &str) -> Option<ExtensionStage> {
+        self.lock_states()
+            .iter()
+            .find(|state| state.id == extension_id)
+            .map(|state| state.stage)
+    }
+
+    async fn transition(&self, index: usize, stage: ExtensionStage, detail: Option<String>) {
+        let (extension_id, detail) = {
+            let mut states = self.lock_states();
+            let Some(entry_state) = states.get_mut(index) else {
+                return;
+            };
+            if stage == ExtensionStage::Failed {
+                entry_state.error.clone_from(&detail);
+            }
+            entry_state.stage = stage;
+            (entry_state.id.clone(), detail)
+        };
+        self.bus
+            .emit(HarnessEvent::Extension(ExtensionEvent {
+                extension_id,
+                kind: stage.event_kind(),
+                stage,
+                detail,
+            }))
+            .await;
+    }
+
+    async fn fail(&self, index: usize, error: ExtensionError) {
+        self.transition(index, ExtensionStage::Failed, Some(error.to_string()))
+            .await;
+    }
+
+    async fn announce_capabilities(&self, index: usize, extension_id: &str) {
+        for capability in self.registrar.capabilities_of(extension_id) {
+            let detail = capability_detail(&capability, false);
+            self.emit_capability(index, extension_id, detail).await;
+        }
+    }
+
+    async fn announce_rollback(
+        &self,
+        index: usize,
+        extension_id: &str,
+        capability: &Capability,
+    ) {
+        let detail = capability_detail(capability, true);
+        self.emit_capability(index, extension_id, detail).await;
+    }
+
+    async fn emit_capability(&self, index: usize, extension_id: &str, detail: String) {
+        let stage = self
+            .lock_states()
+            .get(index)
+            .map_or(ExtensionStage::Initializing, |state| state.stage);
+        self.bus
+            .emit(HarnessEvent::Extension(ExtensionEvent {
+                extension_id: extension_id.to_string(),
+                kind: harness_api::ExtensionEventKind::CapabilityRegistered,
+                stage,
+                detail: Some(detail),
+            }))
+            .await;
+    }
+
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_states(&self) -> std::sync::MutexGuard<'_, Vec<ExtensionState>> {
+        self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn capability_detail(capability: &Capability, rollback: bool) -> String {
+    let prefix = if rollback { "rollback:" } else { "" };
+    match capability {
+        Capability::Provider(provider) => {
+            format!("{prefix}provider:{}", provider.metadata().id)
+        }
+        Capability::Frontend(frontend) => {
+            let FrontendManifest { id, .. } = frontend.manifest();
+            format!("{prefix}frontend:{id}")
+        }
+        _ => format!("{prefix}unsupported:{}", capability.kind()),
+    }
+}
+
+fn validate_manifest(manifest: &ExtensionManifest) -> Result<(), ExtensionError> {
+    if manifest.id.trim().is_empty() {
+        return Err(ExtensionError::InvalidManifest(
+            "extension id must not be empty".into(),
+        ));
+    }
+    if !manifest
+        .id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ExtensionError::InvalidManifest(format!(
+            "extension id `{}` must be lowercase alphanumeric with `-`, `_` or `.`",
+            manifest.id
+        )));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err(ExtensionError::InvalidManifest(
+            "extension version must not be empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_api::{FrontendApi, FrontendError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestExt {
+        id: &'static str,
+        fail: bool,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessExtension for TestExt {
+        fn manifest(&self) -> ExtensionManifest {
+            ExtensionManifest::new(self.id, self.id, "0.1.0", "test extension")
+        }
+
+        async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+            self.order
+                .lock()
+                .unwrap()
+                .push(format!("init:{}", context.extension_id));
+            if self.fail {
+                return Err(ExtensionError::initialize("boom"));
+            }
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), ExtensionError> {
+            self.order.lock().unwrap().push(format!("shutdown:{}", self.id));
+            Ok(())
+        }
+    }
+
+    struct TestFrontend;
+
+    #[async_trait::async_trait]
+    impl Frontend for TestFrontend {
+        fn manifest(&self) -> FrontendManifest {
+            FrontendManifest {
+                id: "test-frontend".into(),
+                name: "Test".into(),
+            }
+        }
+
+        async fn run(
+            &self,
+            _api: Arc<dyn FrontendApi>,
+            _cancel: CancellationToken,
+        ) -> Result<(), FrontendError> {
+            Ok(())
+        }
+    }
+
+    fn build(
+        extensions: Vec<Arc<dyn HarnessExtension>>,
+    ) -> (Arc<ExtensionHost>, Arc<EventBus>, Arc<Registrar>) {
+        let bus = Arc::new(EventBus::new(64));
+        let registry = Arc::new(ProviderRegistry::new());
+        let registrar = Arc::new(Registrar::new(registry.clone()));
+        let host = Arc::new(ExtensionHost::new(
+            extensions,
+            registry,
+            registrar.clone(),
+            bus.clone(),
+            CancellationToken::new(),
+            BTreeMap::new(),
+        ));
+        (host, bus, registrar)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_events_are_ordered_and_complete() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (host, bus, _) = build(vec![Arc::new(TestExt {
+            id: "one",
+            fail: false,
+            order: order.clone(),
+        })]);
+        let mut subscription = bus.subscribe(64);
+        host.start().await;
+
+        let mut stages = Vec::new();
+        while let Some(envelope) = subscription.try_recv() {
+            if let Some(event) = envelope.event.as_extension() {
+                stages.push(event.stage);
+            }
+        }
+        assert_eq!(
+            stages,
+            vec![
+                ExtensionStage::Discovered,
+                ExtensionStage::Loading,
+                ExtensionStage::Initializing,
+                ExtensionStage::Registered,
+                ExtensionStage::Active,
+            ]
+        );
+        assert_eq!(host.stage_of("one"), Some(ExtensionStage::Active));
+
+        host.shutdown().await;
+        assert_eq!(host.stage_of("one"), Some(ExtensionStage::Unloaded));
+        assert_eq!(*order.lock().unwrap(), vec!["init:one", "shutdown:one"]);
+    }
+
+    #[tokio::test]
+    async fn failing_extension_is_isolated() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (host, _, _) = build(vec![
+            Arc::new(TestExt {
+                id: "ok",
+                fail: false,
+                order: order.clone(),
+            }),
+            Arc::new(TestExt {
+                id: "bad",
+                fail: true,
+                order: order.clone(),
+            }),
+        ]);
+        host.start().await;
+        assert_eq!(host.stage_of("ok"), Some(ExtensionStage::Active));
+        assert_eq!(host.stage_of("bad"), Some(ExtensionStage::Failed));
+        assert!(
+            host.states()
+                .iter()
+                .find(|s| s.id == "bad")
+                .and_then(|s| s.error.clone())
+                .is_some_and(|error| error.contains("boom"))
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_extension_id_fails_the_second_one() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (host, _, _) = build(vec![
+            Arc::new(TestExt {
+                id: "same",
+                fail: false,
+                order: order.clone(),
+            }),
+            Arc::new(TestExt {
+                id: "same",
+                fail: false,
+                order: order.clone(),
+            }),
+        ]);
+        host.start().await;
+        let states = host.states();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].stage, ExtensionStage::Active);
+        assert_eq!(states[1].stage, ExtensionStage::Failed);
+        assert_eq!(*order.lock().unwrap(), vec!["init:same"]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_runs_in_reverse_order() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (host, _, _) = build(vec![
+            Arc::new(TestExt {
+                id: "first",
+                fail: false,
+                order: order.clone(),
+            }),
+            Arc::new(TestExt {
+                id: "second",
+                fail: false,
+                order: order.clone(),
+            }),
+        ]);
+        host.start().await;
+        host.shutdown().await;
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["init:first", "init:second", "shutdown:second", "shutdown:first"]
+        );
+    }
+
+    #[tokio::test]
+    async fn frontend_registration_is_deduplicated() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let registrar = Registrar::new(registry);
+        registrar.set_active(Some("test".into()));
+        registrar.register_frontend(Arc::new(TestFrontend)).expect("first");
+        let error = registrar
+            .register_frontend(Arc::new(TestFrontend))
+            .expect_err("duplicate");
+        assert!(matches!(error, ExtensionError::DuplicateFrontend { .. }));
+        assert_eq!(registrar.frontends().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_manifest_is_rejected_before_initialization() {
+        struct BadManifest;
+        #[async_trait::async_trait]
+        impl HarnessExtension for BadManifest {
+            fn manifest(&self) -> ExtensionManifest {
+                ExtensionManifest::new("Bad Id!", "bad", "1", "bad")
+            }
+            async fn initialize(&self, _context: &ExtensionContext) -> Result<(), ExtensionError> {
+                panic!("must not initialize an invalid extension");
+            }
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (host, _, _) = build(vec![Arc::new(BadManifest)]);
+        host.start().await;
+        assert_eq!(host.stage_of("Bad Id!"), Some(ExtensionStage::Failed));
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+}

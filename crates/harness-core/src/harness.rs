@@ -1,0 +1,525 @@
+//! Harness facade: builds the runtime, runs frontends, and exposes the public
+//! command surface.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_api::{
+    AccountCredits, AgentHooks, AgentSnapshot, CreditsCapability, ExtensionConfig,
+    ExtensionError, ExtensionState, Frontend, FrontendApi, FrontendError, HarnessError,
+    HarnessExtension, Message, ModelId, ModelInfo, QueueMode, RunId, Subscription,
+    ThinkingLevel, Tool, ToolExecutionMode,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent_loop::{Agent, RuntimeSettings};
+use crate::event_bus::EventBus;
+use crate::extension::{ExtensionHost, Registrar};
+use crate::registry::ProviderRegistry;
+use crate::state::AgentState;
+
+/// The default system prompt of a harness built without one.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+
+/// Configuration of one harness instance.
+#[derive(Clone)]
+pub struct HarnessConfig {
+    /// Base system prompt.
+    pub system_prompt: String,
+    /// Requested reasoning level.
+    pub thinking_level: ThinkingLevel,
+    /// Executable tools.
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// Tool execution strategy.
+    pub tool_execution: ToolExecutionMode,
+    /// Steering drain mode.
+    pub steering_mode: QueueMode,
+    /// Follow-up drain mode.
+    pub follow_up_mode: QueueMode,
+    /// Output token cap sent to providers.
+    pub max_output_tokens: Option<u32>,
+    /// Session id forwarded to providers.
+    pub session_id: Option<String>,
+    /// Pipeline hooks.
+    pub hooks: AgentHooks,
+    /// Per-extension configuration values.
+    pub extension_configs: BTreeMap<String, ExtensionConfig>,
+    /// Event channel capacity per subscriber.
+    pub event_capacity: usize,
+    /// Replay journal capacity.
+    pub journal_capacity: usize,
+}
+
+impl std::fmt::Debug for HarnessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessConfig")
+            .field("system_prompt", &self.system_prompt)
+            .field("thinking_level", &self.thinking_level)
+            .field("tools", &self.tools.len())
+            .field("tool_execution", &self.tool_execution)
+            .field("steering_mode", &self.steering_mode)
+            .field("follow_up_mode", &self.follow_up_mode)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("extension_configs", &self.extension_configs.keys())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            thinking_level: ThinkingLevel::Off,
+            tools: Vec::new(),
+            tool_execution: ToolExecutionMode::Parallel,
+            steering_mode: QueueMode::OneAtATime,
+            follow_up_mode: QueueMode::OneAtATime,
+            max_output_tokens: None,
+            session_id: None,
+            hooks: AgentHooks::default(),
+            extension_configs: BTreeMap::new(),
+            event_capacity: 256,
+            journal_capacity: 4096,
+        }
+    }
+}
+
+/// Builds a harness from a configuration and a list of extensions.
+pub struct HarnessBuilder {
+    config: HarnessConfig,
+    extensions: Vec<Arc<dyn HarnessExtension>>,
+}
+
+impl HarnessBuilder {
+    /// Creates a builder.
+    #[must_use]
+    pub fn new(config: HarnessConfig) -> Self {
+        Self {
+            config,
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Adds one extension, in initialization order.
+    #[must_use]
+    pub fn extension(mut self, extension: Arc<dyn HarnessExtension>) -> Self {
+        self.extensions.push(extension);
+        self
+    }
+
+    /// Adds extensions in one call.
+    #[must_use]
+    pub fn extensions(mut self, extensions: Vec<Arc<dyn HarnessExtension>>) -> Self {
+        self.extensions.extend(extensions);
+        self
+    }
+
+    /// Sets the configuration of one extension.
+    #[must_use]
+    pub fn extension_config(mut self, extension_id: &str, config: ExtensionConfig) -> Self {
+        self.config
+            .extension_configs
+            .insert(extension_id.to_string(), config);
+        self
+    }
+
+    /// Builds the harness and runs the extension lifecycle.
+    ///
+    /// A failing extension never fails the build: it is marked `Failed` and the
+    /// harness comes up without it, exactly as the extension contract promises.
+    pub async fn build(self) -> Result<Harness, HarnessError> {
+        let registry = Arc::new(ProviderRegistry::new());
+        let bus = Arc::new(EventBus::new(self.config.journal_capacity));
+        let registrar = Arc::new(Registrar::new(registry.clone()));
+        let cancel = CancellationToken::new();
+        let extensions = Arc::new(ExtensionHost::new(
+            self.extensions,
+            registry.clone(),
+            registrar,
+            bus.clone(),
+            cancel.clone(),
+            self.config.extension_configs.clone(),
+        ));
+
+        let settings = RuntimeSettings {
+            tool_execution: self.config.tool_execution,
+            max_output_tokens: self.config.max_output_tokens,
+            session_id: self.config.session_id.clone(),
+            event_capacity: self.config.event_capacity,
+            journal_capacity: self.config.journal_capacity,
+        };
+        let state = AgentState::new(
+            self.config.system_prompt.clone(),
+            self.config.tools.clone(),
+            self.config.thinking_level,
+        );
+        let agent = Agent::new(
+            state,
+            bus,
+            registry.clone(),
+            extensions.clone(),
+            self.config.hooks.clone(),
+            settings,
+            self.config.steering_mode,
+            self.config.follow_up_mode,
+        );
+
+        extensions.start().await;
+
+        if let Some(model) = registry.default_model().await {
+            tracing::info!(
+                provider = %model.id.provider,
+                model = %model.id.model,
+                cost_class = ?model.cost_class,
+                "default model selected"
+            );
+            agent.set_model(model);
+        } else {
+            tracing::warn!("no provider registered a model; the harness starts without a model");
+        }
+
+        let inner = Arc::new(Inner {
+            agent,
+            registry,
+            extensions,
+            cancel,
+        });
+        refresh_credits(&inner).await;
+        Ok(Harness { inner })
+    }
+}
+
+struct Inner {
+    agent: Arc<Agent>,
+    registry: Arc<ProviderRegistry>,
+    extensions: Arc<ExtensionHost>,
+    cancel: CancellationToken,
+}
+
+/// A running harness: the runtime plus its extensions.
+#[derive(Clone)]
+pub struct Harness {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Harness")
+            .field("snapshot", &self.inner.agent.snapshot())
+            .field("extensions", &self.inner.extensions.states())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Harness {
+    /// Starts building a harness.
+    #[must_use]
+    pub fn builder(config: HarnessConfig) -> HarnessBuilder {
+        HarnessBuilder::new(config)
+    }
+
+    /// Starts building with the default configuration.
+    #[must_use]
+    pub fn builder_default() -> HarnessBuilder {
+        HarnessBuilder::new(HarnessConfig::default())
+    }
+
+    /// A frontend-facing handle.
+    #[must_use]
+    pub fn handle(&self) -> AgentHandle {
+        AgentHandle {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// The runtime, for tests and for composition code that needs internals.
+    #[must_use]
+    pub fn agent(&self) -> &Arc<Agent> {
+        &self.inner.agent
+    }
+
+    /// Current state snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> AgentSnapshot {
+        self.inner.agent.snapshot()
+    }
+
+    /// Subscribes to future events.
+    #[must_use]
+    pub fn subscribe(&self) -> Subscription {
+        self.inner.agent.subscribe()
+    }
+
+    /// Subscribes to future events and replays the journal.
+    #[must_use]
+    pub fn subscribe_with_replay(&self) -> Subscription {
+        self.inner.agent.subscribe_with_replay()
+    }
+
+    /// Lifecycle state of every extension.
+    #[must_use]
+    pub fn extensions(&self) -> Vec<ExtensionState> {
+        self.inner.extensions.states()
+    }
+
+    /// Registered frontends.
+    #[must_use]
+    pub fn frontends(&self) -> Vec<Arc<dyn Frontend>> {
+        self.inner.extensions.registrar().frontends()
+    }
+
+    /// Provider registry, for composition-layer inspection.
+    #[must_use]
+    pub fn registry(&self) -> &Arc<ProviderRegistry> {
+        &self.inner.registry
+    }
+
+    /// Token that stops frontends and extensions.
+    #[must_use]
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.inner.cancel.clone()
+    }
+
+    /// Every model every registered provider offers.
+    pub async fn models(&self) -> Vec<ModelInfo> {
+        self.inner.registry.models().await
+    }
+
+    /// Selects a model by id.
+    pub async fn set_model(&self, id: ModelId) -> Result<ModelInfo, HarnessError> {
+        set_model(&self.inner, id).await
+    }
+
+    /// Selects the provider-chosen default model.
+    pub async fn select_default_model(&self) -> Option<ModelInfo> {
+        let model = self.inner.registry.default_model().await?;
+        self.inner.agent.set_model(model.clone());
+        refresh_credits(&self.inner).await;
+        Some(model)
+    }
+
+    /// Runs every registered frontend until it returns.
+    ///
+    /// With no frontend registered this returns immediately, which is how the
+    /// harness runs without any user interface at all.
+    pub async fn run(&self) -> Result<(), HarnessError> {
+        let frontends = self.frontends();
+        if frontends.is_empty() {
+            tracing::debug!("no frontend registered; nothing to run");
+            return Ok(());
+        }
+        let api: Arc<dyn FrontendApi> = Arc::new(self.handle());
+        let cancel = self.inner.cancel.clone();
+        let mut handles = Vec::with_capacity(frontends.len());
+        for frontend in frontends {
+            let api = api.clone();
+            let cancel = cancel.clone();
+            handles.push(tokio::spawn(async move { frontend.run(api, cancel).await }));
+        }
+
+        let mut first_error: Option<FrontendError> = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(join_error) => {
+                    first_error.get_or_insert(FrontendError::Other(format!(
+                        "frontend task failed: {join_error}"
+                    )));
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(HarnessError::Frontend(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops frontends and shuts extensions down in reverse order.
+    pub async fn shutdown(&self) {
+        self.inner.cancel.cancel();
+        self.inner.extensions.shutdown().await;
+    }
+
+    /// Convenience: start a prompt through the handle.
+    pub async fn prompt(&self, text: impl Into<String>) -> Result<RunId, HarnessError> {
+        self.handle().prompt(text.into()).await
+    }
+
+    /// Convenience: cancel the active run.
+    pub fn abort(&self) {
+        self.inner.agent.abort();
+    }
+
+    /// Convenience: wait until the active run settles.
+    pub async fn wait_for_idle(&self) {
+        self.inner.agent.wait_for_idle().await;
+    }
+}
+
+async fn set_model(inner: &Arc<Inner>, id: ModelId) -> Result<ModelInfo, HarnessError> {
+    let Some((_, model)) = inner.registry.find_model(&id).await else {
+        return Err(HarnessError::UnknownModel(id));
+    };
+    inner.agent.set_model(model.clone());
+    refresh_credits(inner).await;
+    Ok(model)
+}
+
+async fn refresh_credits(inner: &Arc<Inner>) {
+    let Some(model) = inner.agent.snapshot().model else {
+        return;
+    };
+    let Some(provider) = inner.registry.provider(model.id.provider.as_str()) else {
+        return;
+    };
+    if provider.credits_capability() == CreditsCapability::Available {
+        let credits = provider
+            .account_credits(CancellationToken::new())
+            .await;
+        inner.agent.set_credits(credits);
+    }
+}
+
+/// Frontend-facing handle over one harness.
+#[derive(Clone)]
+pub struct AgentHandle {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for AgentHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHandle")
+            .field("snapshot", &self.inner.agent.snapshot())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl FrontendApi for AgentHandle {
+    fn snapshot(&self) -> AgentSnapshot {
+        self.inner.agent.snapshot()
+    }
+
+    fn subscribe(&self) -> Subscription {
+        self.inner.agent.subscribe()
+    }
+
+    fn subscribe_with_replay(&self) -> Subscription {
+        self.inner.agent.subscribe_with_replay()
+    }
+
+    async fn prompt(&self, text: String) -> Result<RunId, HarnessError> {
+        self.inner.agent.start_prompt(text)
+    }
+
+    async fn continue_run(&self) -> Result<RunId, HarnessError> {
+        self.inner.agent.start_continue()
+    }
+
+    /// Queues a steering message.
+    ///
+    /// Queueing is allowed while idle, matching Pi: the message is held and
+    /// injected at the next run's initial steering poll.
+    fn steer(&self, text: String) -> Result<(), HarnessError> {
+        if text.trim().is_empty() {
+            return Err(HarnessError::Message("empty steering message".into()));
+        }
+        self.inner.agent.steer(Message::user_text(text));
+        Ok(())
+    }
+
+    fn follow_up(&self, text: String) {
+        self.inner.agent.follow_up(Message::user_text(text));
+    }
+
+    fn abort(&self) {
+        self.inner.agent.abort();
+    }
+
+    async fn wait_for_idle(&self) {
+        self.inner.agent.wait_for_idle().await;
+    }
+
+    fn clear_steering_queue(&self) {
+        self.inner.agent.clear_steering_queue();
+    }
+
+    fn clear_follow_up_queue(&self) {
+        self.inner.agent.clear_follow_up_queue();
+    }
+
+    fn clear_all_queues(&self) {
+        self.inner.agent.clear_all_queues();
+    }
+
+    fn set_steering_mode(&self, mode: QueueMode) {
+        self.inner.agent.set_steering_mode(mode);
+    }
+
+    fn set_follow_up_mode(&self, mode: QueueMode) {
+        self.inner.agent.set_follow_up_mode(mode);
+    }
+
+    async fn set_model(&self, id: ModelId) -> Result<ModelInfo, HarnessError> {
+        set_model(&self.inner, id).await
+    }
+
+    async fn models(&self) -> Vec<ModelInfo> {
+        self.inner.registry.models().await
+    }
+
+    fn set_thinking_level(&self, level: ThinkingLevel) {
+        self.inner.agent.set_thinking_level(level);
+    }
+
+    async fn credits(&self) -> Option<AccountCredits> {
+        refresh_credits(&self.inner).await;
+        self.inner.agent.snapshot().credits
+    }
+
+    fn extension_states(&self) -> Vec<ExtensionState> {
+        self.inner.extensions.states()
+    }
+}
+
+impl AgentHandle {
+    /// Every provider's metadata, for interfaces that label provider names.
+    pub fn provider_names(&self) -> Vec<(String, String)> {
+        self.inner
+            .registry
+            .metadata()
+            .into_iter()
+            .map(|meta| (meta.id.to_string(), meta.display_name))
+            .collect()
+    }
+
+    /// The harness-level runtime.
+    #[must_use]
+    pub fn agent(&self) -> &Arc<Agent> {
+        &self.inner.agent
+    }
+}
+
+impl From<Arc<Inner>> for AgentHandle {
+    fn from(inner: Arc<Inner>) -> Self {
+        Self { inner }
+    }
+}
+
+impl Harness {
+    /// Extension registration error of a specific extension, if it failed.
+    #[must_use]
+    pub fn extension_error(&self, extension_id: &str) -> Option<ExtensionError> {
+        self.inner
+            .extensions
+            .states()
+            .into_iter()
+            .find(|state| state.id == extension_id)
+            .and_then(|state| state.error)
+            .map(ExtensionError::Other)
+    }
+}

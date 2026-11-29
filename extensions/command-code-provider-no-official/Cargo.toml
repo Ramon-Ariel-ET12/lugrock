@@ -1,0 +1,29 @@
+[package]
+name = "command-code-provider-no-official"
+description = "Command Code provider extension for the Rust agent harness (unofficial)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harness-api.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+eventsource-stream.workspace = true
+futures.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true
