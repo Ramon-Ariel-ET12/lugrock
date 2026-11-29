@@ -1,16 +1,16 @@
 //! Rendering: a Claude-Code-style transcript, a single prompt line, and a
-//! compact metrics footer.
+//! metrics footer, drawn with the selected glyph pack.
 //!
-//! The transcript uses role markers instead of labels and frames: `>` for the
-//! user, `⏺` for the agent, `✻` for reasoning, `⎿` for tool output, `✗` for
-//! failures. Attachments render as one dim summary line, never as the pasted
-//! file. Below the prompt line sit the status and metrics the brief requires.
+//! The interface tries to use the whole screen: an empty transcript shows a
+//! landing panel instead of a void, the footer lays its pairs out in two columns
+//! when the terminal is wide enough, and the completion list grows with the
+//! number of candidates.
 
 use harness_api::{
     AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo, ToolResultMessage,
 };
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use crate::app::AppState;
 use crate::attach;
 use crate::format;
+use crate::icons::{Icon, IconPack};
 
 const USER_COLOR: Color = Color::Cyan;
 const AGENT_COLOR: Color = Color::Green;
@@ -26,20 +27,34 @@ const MUTED: Color = Color::DarkGray;
 const ERROR_COLOR: Color = Color::Red;
 const NOTE_COLOR: Color = Color::Blue;
 const HINT_COLOR: Color = Color::DarkGray;
+const ACCENT: Color = Color::Yellow;
 
-const USER_MARK: &str = ">";
-const AGENT_MARK: &str = "⏺";
-const THINKING_MARK: &str = "✻";
-const TOOL_RESULT_MARK: &str = "⎿";
-const ERROR_MARK: &str = "✗";
-const NOTE_MARK: &str = "·";
-const BANNER_MARK: &str = "✻";
+/// Below this width the footer stacks its pairs instead of using two columns.
+const WIDE_FOOTER: u16 = 96;
+/// Height the completion list may grow to.
+const COMPLETION_ROWS: usize = 14;
+
+/// One footer row: either full width or a left/right pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FooterRow {
+    /// A single line spanning the terminal.
+    Full(String),
+    /// A pair, shown side by side on a wide terminal.
+    Split {
+        /// Left column.
+        left: String,
+        /// Right column.
+        right: String,
+        /// Right-align the right column (used for key hints).
+        right_aligned: bool,
+    },
+}
 
 /// Draws the whole interface.
 pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     let area = frame.area();
-    let footer = footer_lines(app);
-    let footer_height = u16::try_from(footer.len()).unwrap_or(6);
+    let rows = footer_rows(app);
+    let footer_height = footer_height(&rows, area.width);
 
     let chunks = Layout::vertical([
         Constraint::Min(3),
@@ -54,7 +69,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     draw_rule(frame, chunks[1]);
     draw_input(frame, chunks[2], app);
     draw_rule(frame, chunks[3]);
-    draw_footer(frame, chunks[4], &footer);
+    draw_footer(frame, chunks[4], &rows);
     draw_completion(frame, chunks[2], app);
 }
 
@@ -68,27 +83,40 @@ fn draw_rule(frame: &mut Frame<'_>, area: Rect) {
 
 fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     let width = usize::from(area.width.saturating_sub(1).max(10));
-    let lines = transcript_lines(app, width);
+    let mut lines = transcript_lines(app, width);
     let height = usize::from(area.height);
-    let offset = if app.scroll == usize::MAX {
+
+    let offset = if landing(app) {
+        // Keep the banner pinned, and centre the panel in the rest of the area so
+        // the empty state uses the screen instead of stacking everything on top.
+        const BANNER: usize = 3;
+        if lines.len() > BANNER && height > BANNER {
+            let panel = lines.split_off(BANNER);
+            let pad = (height - BANNER).saturating_sub(panel.len()) / 2;
+            for _ in 0..pad {
+                lines.push(Line::from(""));
+            }
+            lines.extend(panel);
+        }
+        if lines.len() > height {
+            lines.truncate(height);
+        }
+        0
+    } else if app.scroll == usize::MAX {
         lines.len().saturating_sub(height)
     } else {
         app.scroll.min(lines.len().saturating_sub(1))
     };
+
     let paragraph = Paragraph::new(lines).scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0));
     frame.render_widget(paragraph, area);
 }
 
 fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let marker = if app.is_running() {
-        THINKING_MARK
+    let (marker, style) = if app.is_running() {
+        (app.icons.of(Icon::Thinking), Style::default().fg(ACCENT))
     } else {
-        USER_MARK
-    };
-    let style = if app.is_running() {
-        Style::default().fg(MUTED)
-    } else {
-        Style::default().fg(USER_COLOR)
+        ("❯", Style::default().fg(USER_COLOR))
     };
     let line = Line::from(vec![
         Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
@@ -112,9 +140,13 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
     if completion.candidates.is_empty() {
         return;
     }
-    let rows = completion.candidates.len().min(8);
+    let icons = app.icons;
+    let rows = completion.candidates.len().min(COMPLETION_ROWS);
     let height = u16::try_from(rows).unwrap_or(8) + 2;
-    let width = input.width.saturating_sub(2).clamp(20, 72);
+    // Half the terminal, so long paths fit; never wider than the screen allows.
+    let width = (input.width / 2)
+        .clamp(28, 72)
+        .min(input.width.saturating_sub(1).max(20));
     let y = input.y.saturating_sub(height);
     let area = Rect::new(input.x, y, width, height);
 
@@ -124,22 +156,30 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
         .take(rows)
         .map(|candidate| {
             let is_dir = candidate.ends_with('/');
+            let (glyph, color) = if is_dir {
+                (icons.of(Icon::Folder), USER_COLOR)
+            } else {
+                (icons.of(Icon::File), MUTED)
+            };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    if is_dir { "▸ " } else { "  " },
-                    Style::default().fg(if is_dir { USER_COLOR } else { MUTED }),
-                ),
+                Span::styled(format!("{glyph} "), Style::default().fg(color)),
                 Span::styled(candidate.clone(), Style::default()),
             ]))
         })
         .collect::<Vec<_>>();
 
+    let hidden = completion.candidates.len().saturating_sub(rows);
+    let title = if hidden > 0 {
+        format!(" @path · {hidden} more ")
+    } else {
+        format!(" @path · {} · ⇥ complete ", completion.candidates.len())
+    };
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(MUTED))
-                .title(Span::styled(" @path ", Style::default().fg(HINT_COLOR))),
+                .title(Span::styled(title, Style::default().fg(HINT_COLOR))),
         )
         .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Reset));
     let mut state = ListState::default();
@@ -148,28 +188,75 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, lines: &[String]) {
-    let styled = lines
+fn footer_height(rows: &[FooterRow], width: u16) -> u16 {
+    let wide = width >= WIDE_FOOTER;
+    let lines = rows
         .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let style = if index == 0 {
-                Style::default().fg(HINT_COLOR)
-            } else if line.starts_with("error:") || line.starts_with("extension failed:") {
-                Style::default().fg(ERROR_COLOR)
-            } else {
-                Style::default()
-            };
-            Line::from(Span::styled(line.clone(), style))
+        .map(|row| match row {
+            FooterRow::Full(_) => 1,
+            FooterRow::Split { .. } if wide => 1,
+            FooterRow::Split { .. } => 2,
         })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(styled), area);
+        .sum::<u16>();
+    lines.max(1)
 }
 
-/// The footer contents, as plain strings.
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, rows: &[FooterRow]) {
+    let wide = area.width >= WIDE_FOOTER;
+    let mut y = area.y;
+    for row in rows {
+        match row {
+            FooterRow::Full(text) => {
+                let rect = Rect::new(area.x, y, area.width, 1);
+                frame.render_widget(Paragraph::new(styled_line(text)), rect);
+                y = y.saturating_add(1);
+            }
+            FooterRow::Split {
+                left,
+                right,
+                right_aligned,
+            } if wide => {
+                let rect = Rect::new(area.x, y, area.width, 1);
+                let columns =
+                    Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(rect);
+                frame.render_widget(Paragraph::new(styled_line(left)), columns[0]);
+                let right = if *right_aligned {
+                    Paragraph::new(styled_line(right)).alignment(Alignment::Right)
+                } else {
+                    Paragraph::new(styled_line(right))
+                };
+                frame.render_widget(right, columns[1]);
+                y = y.saturating_add(1);
+            }
+            FooterRow::Split { left, right, .. } => {
+                let left_rect = Rect::new(area.x, y, area.width, 1);
+                frame.render_widget(Paragraph::new(styled_line(left)), left_rect);
+                y = y.saturating_add(1);
+                let right_rect = Rect::new(area.x, y, area.width, 1);
+                frame.render_widget(Paragraph::new(styled_line(right)), right_rect);
+                y = y.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn styled_line(text: &str) -> Line<'static> {
+    let style = if text.starts_with("error:") || text.contains("failed:") {
+        Style::default().fg(ERROR_COLOR)
+    } else if text.contains("Status:") {
+        Style::default().fg(HINT_COLOR)
+    } else {
+        Style::default()
+    };
+    Line::from(Span::styled(text.to_string(), style))
+}
+
+/// The footer rows, as plain strings.
 #[must_use]
-pub fn footer_lines(app: &AppState) -> Vec<String> {
+pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
     let snapshot = &app.snapshot;
+    let icons = app.icons;
     let provider = snapshot.model.as_ref().map_or_else(
         || "none".to_string(),
         |model| app.provider_name(model.id.provider.as_str()),
@@ -179,67 +266,150 @@ pub fn footer_lines(app: &AppState) -> Vec<String> {
         .as_ref()
         .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
 
-    let hints = if app.is_running() {
-        format!(
-            "Status: {}   esc interrupt · ⇥ complete · ctrl+q quit",
-            app.status_text()
-        )
-    } else {
-        format!(
-            "Status: {}   ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit",
-            app.status_text()
-        )
+    let status_icon = match snapshot.status {
+        harness_api::AgentStatus::Idle => Icon::StatusIdle,
+        harness_api::AgentStatus::Streaming => Icon::StatusStreaming,
+        harness_api::AgentStatus::ExecutingTools => Icon::StatusTools,
+        harness_api::AgentStatus::Error => Icon::StatusError,
     };
 
-    let mut lines = vec![
-        hints,
-        format!("Provider: {provider}   Model: {model}"),
-        format::usage_line(&snapshot.usage),
-        format!(
-            "Context: {}   Estimated cost: {}   Account credits: {}",
-            format::context(&snapshot.context),
-            format::cost(
-                snapshot.usage.cost.as_ref(),
-                snapshot
-                    .model
-                    .as_ref()
-                    .map_or(CostClass::Unknown, |model| { model.cost_class })
+    let mut rows = vec![
+        FooterRow::Split {
+            left: format!("{} Status: {}", icons.of(status_icon), app.status_text()),
+            right: hints(app).to_string(),
+            right_aligned: true,
+        },
+        FooterRow::Split {
+            left: format!("{} Provider: {provider}", icons.of(Icon::Provider)),
+            right: format!("{} Model: {model}", icons.of(Icon::Model)),
+            right_aligned: false,
+        },
+        FooterRow::Full(usage_line(icons, snapshot)),
+        FooterRow::Split {
+            left: format!(
+                "{} Context: {}",
+                icons.of(Icon::Context),
+                format::context(&snapshot.context)
             ),
-            format::credits(snapshot.credits.as_ref())
-        ),
+            right: format!(
+                "{} Estimated cost: {}",
+                icons.of(Icon::Cost),
+                format::cost(
+                    snapshot.usage.cost.as_ref(),
+                    snapshot
+                        .model
+                        .as_ref()
+                        .map_or(CostClass::Unknown, |model| model.cost_class)
+                )
+            ),
+            right_aligned: false,
+        },
+        FooterRow::Split {
+            left: format!(
+                "{} Account credits: {}",
+                icons.of(Icon::Credits),
+                format::credits(snapshot.credits.as_ref())
+            ),
+            right: if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
+                format!(
+                    "{} Queued {} steering / {} follow-up",
+                    icons.of(Icon::Queued),
+                    snapshot.queues.steering,
+                    snapshot.queues.follow_up
+                )
+            } else {
+                String::new()
+            },
+            right_aligned: false,
+        },
     ];
 
-    let mut extras = Vec::new();
-    if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
-        extras.push(format!(
-            "queued {} steering / {} follow-up",
-            snapshot.queues.steering, snapshot.queues.follow_up
-        ));
-    }
     if let Some((name, error)) = app.extension_failure() {
-        extras.push(format!("extension failed: {name} — {error}"));
+        rows.push(FooterRow::Full(format!(
+            "{} extension failed: {name} — {error}",
+            icons.of(Icon::Error)
+        )));
     }
     if let Some(error) = &app.error {
-        extras.push(format!("error: {error}"));
+        rows.push(FooterRow::Full(format!(
+            "{} error: {error}",
+            icons.of(Icon::Error)
+        )));
     }
-    if !extras.is_empty() {
-        lines.push(extras.join("   "));
+    rows
+}
+
+/// The footer flattened, one line per rendered row on a narrow terminal.
+#[must_use]
+pub fn footer_text(app: &AppState) -> Vec<String> {
+    let mut lines = Vec::new();
+    for row in footer_rows(app) {
+        match row {
+            FooterRow::Full(text) => lines.push(text),
+            FooterRow::Split { left, right, .. } => {
+                if right.is_empty() {
+                    lines.push(left);
+                } else {
+                    lines.push(format!("{left}   {right}"));
+                }
+            }
+        }
     }
     lines
+}
+
+fn usage_line(icons: IconPack, snapshot: &harness_api::AgentSnapshot) -> String {
+    let usage = &snapshot.usage;
+    format!(
+        "{} Input {}   {} Output {}   {} Cache read {}   {} Cache write {}   {} Total {}",
+        icons.of(Icon::Input),
+        format::tokens(usage.input),
+        icons.of(Icon::Output),
+        format::tokens(usage.output),
+        icons.of(Icon::CacheRead),
+        format::tokens(usage.cache_read),
+        icons.of(Icon::CacheWrite),
+        format::tokens(usage.cache_write),
+        icons.of(Icon::Total),
+        format::tokens(usage.total_tokens),
+    )
+}
+
+fn hints(app: &AppState) -> &'static str {
+    if app.is_running() {
+        "⇥ complete · esc interrupt · ctrl+q quit"
+    } else {
+        "⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit"
+    }
+}
+
+/// True when the transcript holds nothing worth scrolling: the landing panel is
+/// shown instead of blank space.
+#[must_use]
+pub fn landing(app: &AppState) -> bool {
+    app.snapshot.streaming_message.is_none()
+        && app.snapshot.messages.len() <= 1
+        && app.notices.is_empty()
 }
 
 /// The transcript, already wrapped to `width`.
 #[must_use]
 pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let snapshot = &app.snapshot;
+    let icons = app.icons;
     let mut lines = banner(app, width);
+
+    if landing(app) {
+        lines.extend(landing_lines(app, width));
+        return lines;
+    }
 
     for message in snapshot.messages.iter().skip(1) {
         match message {
             Message::System(system) => {
                 let text = system.text_content();
                 if !text.trim().is_empty() {
-                    push_marked(&mut lines, NOTE_MARK, MUTED, &text, width);
+                    push_marked(&mut lines, icons.of(Icon::Note), MUTED, &text, width);
                 }
             }
             Message::User(user) => {
@@ -250,37 +420,43 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let (visible, chips) = attach::split(&text);
-                push_marked(&mut lines, USER_MARK, USER_COLOR, &visible, width);
+                push_marked(
+                    &mut lines,
+                    icons.of(Icon::User),
+                    USER_COLOR,
+                    &visible,
+                    width,
+                );
                 for chip in chips {
-                    push_marked(&mut lines, TOOL_RESULT_MARK, MUTED, &chip, width);
+                    let glyph = if chip.dir {
+                        icons.of(Icon::Folder)
+                    } else {
+                        icons.of(Icon::File)
+                    };
+                    push_marked(&mut lines, glyph, MUTED, &chip.label, width);
                 }
             }
-            Message::Assistant(assistant) => push_assistant(&mut lines, assistant, width, None),
-            Message::ToolResult(result) => push_tool_result(&mut lines, result, width),
+            Message::Assistant(assistant) => {
+                push_assistant(&mut lines, assistant, width, None, icons);
+            }
+            Message::ToolResult(result) => {
+                push_tool_result(&mut lines, result, width, icons);
+            }
         }
     }
 
     if let Some(partial) = &snapshot.streaming_message {
-        push_assistant(&mut lines, partial, width, app.elapsed_secs());
+        push_assistant(&mut lines, partial, width, app.elapsed_secs(), icons);
     }
 
     for notice in &app.notices {
-        push_marked(&mut lines, NOTE_MARK, NOTE_COLOR, notice, width);
-    }
-
-    if lines.is_empty() {
-        push_marked(
-            &mut lines,
-            NOTE_MARK,
-            MUTED,
-            "type a prompt and press enter — /help lists commands",
-            width,
-        );
+        push_marked(&mut lines, icons.of(Icon::Note), NOTE_COLOR, notice, width);
     }
     lines
 }
 
 fn banner(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let icons = app.icons;
     let snapshot = &app.snapshot;
     let provider = snapshot.model.as_ref().map_or_else(
         || "no provider".to_string(),
@@ -295,19 +471,101 @@ fn banner(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     push_marked(
         &mut lines,
-        BANNER_MARK,
+        icons.of(Icon::App),
         AGENT_COLOR,
-        &format!("own-harness · {provider} · {model}"),
+        &format!(
+            "own-harness {} · {provider} · {model}",
+            env!("CARGO_PKG_VERSION")
+        ),
         width,
     );
     push_marked(
         &mut lines,
-        "",
+        icons.of(Icon::Cwd),
         MUTED,
-        &format!("cwd {cwd} · /help commands · @path attaches files"),
+        &format!("{cwd} · /help commands · @path attaches files"),
         width,
     );
     lines.push(Line::from(""));
+    lines
+}
+
+fn landing_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let icons = app.icons;
+    let snapshot = &app.snapshot;
+    let mut lines = Vec::new();
+
+    let section = |lines: &mut Vec<Line<'static>>, icon: Icon, title: &str| {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", icons.of(icon)),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                title.to_string(),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    };
+    let item = |lines: &mut Vec<Line<'static>>, text: &str| {
+        push_marked(lines, "", MUTED, text, width);
+    };
+
+    lines.push(Line::from(""));
+    section(&mut lines, Icon::Note, "getting started");
+    item(
+        &mut lines,
+        "type a prompt and press ⏎ — the answer streams in place",
+    );
+    item(
+        &mut lines,
+        "@path attaches a file or directory: @Cargo.toml · @app/ · @src/main.rs",
+    );
+    item(
+        &mut lines,
+        "/reload re-runs the extensions · /help lists commands",
+    );
+    lines.push(Line::from(""));
+
+    section(&mut lines, Icon::Keys, "keys");
+    item(
+        &mut lines,
+        "⇥ complete · ⏎ send · esc interrupt · ctrl+u clear · ctrl+e newest · ctrl+q quit",
+    );
+    lines.push(Line::from(""));
+
+    section(&mut lines, Icon::Context, "session");
+    let provider = snapshot.model.as_ref().map_or_else(
+        || "no provider".to_string(),
+        |model| app.provider_name(model.id.provider.as_str()),
+    );
+    let model = snapshot.model.as_ref().map_or_else(
+        || "no model registered — see the extension status below".to_string(),
+        |model| {
+            let cost = match model.cost_class {
+                CostClass::VerifiedFree => "verified free",
+                CostClass::Priced => "priced",
+                CostClass::Unknown => "price unknown",
+            };
+            format!(
+                "{} · {} · context {} tokens",
+                model.display_name,
+                cost,
+                format::tokens(model.context_window)
+            )
+        },
+    );
+    item(&mut lines, &format!("{provider} · {model}"));
+    item(
+        &mut lines,
+        &format!(
+            "cwd {} · transcript {} message(s)",
+            app.root.display(),
+            snapshot.messages.len().saturating_sub(1)
+        ),
+    );
     lines
 }
 
@@ -317,25 +575,26 @@ fn push_assistant(
     assistant: &AssistantMessage,
     width: usize,
     elapsed: Option<f64>,
+    icons: IconPack,
 ) {
     let thinking = assistant.thinking_content();
     if !thinking.is_empty() {
-        push_marked(lines, THINKING_MARK, MUTED, &thinking, width);
+        push_marked(lines, icons.of(Icon::Thinking), MUTED, &thinking, width);
     }
     for call in assistant.tool_calls() {
         let line = format!("{}({})", call.name, call.arguments);
-        push_marked(lines, AGENT_MARK, TOOL_COLOR, &line, width);
+        push_marked(lines, icons.of(Icon::Tool), TOOL_COLOR, &line, width);
     }
     let text = assistant.text_content();
     if !text.is_empty() {
-        push_marked(lines, AGENT_MARK, AGENT_COLOR, &text, width);
+        push_marked(lines, icons.of(Icon::Agent), AGENT_COLOR, &text, width);
     }
     if assistant.is_failure() {
         let message = assistant
             .error_message
             .clone()
             .unwrap_or_else(|| "request failed".to_string());
-        push_marked(lines, ERROR_MARK, ERROR_COLOR, &message, width);
+        push_marked(lines, icons.of(Icon::Error), ERROR_COLOR, &message, width);
     }
     if let Some(elapsed) = elapsed {
         let frame = elapsed.max(0.0).round() as usize;
@@ -350,7 +609,12 @@ fn push_assistant(
     }
 }
 
-fn push_tool_result(lines: &mut Vec<Line<'static>>, result: &ToolResultMessage, width: usize) {
+fn push_tool_result(
+    lines: &mut Vec<Line<'static>>,
+    result: &ToolResultMessage,
+    width: usize,
+    icons: IconPack,
+) {
     let text = result
         .content
         .iter()
@@ -362,10 +626,15 @@ fn push_tool_result(lines: &mut Vec<Line<'static>>, result: &ToolResultMessage, 
         .collect::<Vec<_>>()
         .join("\n");
     let color = if result.is_error { ERROR_COLOR } else { MUTED };
-    push_marked(lines, TOOL_RESULT_MARK, color, &text, width);
+    let glyph = if result.is_error {
+        icons.of(Icon::Error)
+    } else {
+        icons.of(Icon::Result)
+    };
+    push_marked(lines, glyph, color, &text, width);
 }
 
-/// Pushes one marked block: the marker on the first line, two spaces after.
+/// Pushes one marked block: marker on the first line, two spaces after.
 fn push_marked(
     lines: &mut Vec<Line<'static>>,
     marker: &str,
@@ -494,5 +763,19 @@ mod tests {
     #[test]
     fn empty_paragraphs_survive() {
         assert_eq!(wrap("a\n\nb", 20), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn the_footer_stacks_pairs_on_a_narrow_terminal() {
+        let rows = vec![
+            FooterRow::Split {
+                left: "a".into(),
+                right: "b".into(),
+                right_aligned: false,
+            },
+            FooterRow::Full("c".into()),
+        ];
+        assert_eq!(footer_height(&rows, 120), 2);
+        assert_eq!(footer_height(&rows, 60), 3);
     }
 }

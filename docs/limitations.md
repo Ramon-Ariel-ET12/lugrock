@@ -82,6 +82,10 @@ extension marketplaces, advanced TUI navigation, other concrete providers.
   and `CapabilityKind` already name tools, storage, context, middleware and
   observability, and `register_capability` rejects them with a precise error until
   they exist.
+* **The default glyphs need a Nerd Font.** Roles and metrics are drawn with Nerd
+  Font icons; on an unpatched terminal they render as boxes or blanks. Run with
+  `--icons ascii` (or `HARNESS_ICONS=ascii`) there — every slot has a single-width
+  character fallback, verified by a unit test.
 * **Attachments are prompt text, not a first-class type.** `@path` support lives
   in the TUI: references are resolved against the working directory and appended
   as delimited `<attached …>` blocks. There is no image/attachment content type in

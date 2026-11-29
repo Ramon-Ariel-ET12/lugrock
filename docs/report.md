@@ -82,8 +82,12 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 * Slash commands: `/reload` (re-run the extension lifecycle and report what
   changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
   to the model.
-* Interface: Claude-Code-style transcript with role markers (`>`, `⏺`, `✻`, `⎿`,
-  `✗`), a single prompt line between rules, and a metrics footer.
+* Interface: Claude-Code-style transcript with role markers (icon pack: Nerd Font
+  by default, ASCII fallback via `--icons ascii`), a single prompt line between
+  rules, and a metrics footer that lays its pairs out in two columns on a wide
+  terminal and stacks them below 96 columns.
+* A landing panel fills the empty screen with the key bindings, the `@path` and
+  slash-command hints, and the session facts instead of leaving a void.
 * `@path` references: files are attached with their content, directories as a
   bounded listing, both under hard caps (48 KiB/file, 192 KiB/prompt, 200 entries,
   depth 3); binary files are noted instead of pasted. A completion popup lists
@@ -99,13 +103,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   208 passed, 0 failed
+cargo test --workspace                                   213 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 6, `harness-core` 81 (16 unit + 65 integration
 across 10 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `agent-tui` 64.
+integration), `agent-tui` 69.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -158,7 +162,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-229745
+Temporary session: harness-e2e-272251
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -169,6 +173,7 @@ Streaming: PASS
 Prompt submission: PASS
 Token accounting: PASS
 Context metrics: PASS
+Landing panel: PASS
 Path completion: PASS
 File attachment: PASS
 Extension reload: PASS
@@ -185,19 +190,20 @@ Free model verified                        PASS recursive/flint-v1.0:free (catal
 TUI initialization                         PASS interface rendered
 Provider initialization                    PASS Command Code registered
 Provider and model displayed               PASS Flint
+Landing panel                              PASS empty state uses the space: guidance, keys and session facts
 Free model confirmed by the runtime        PASS cost_class=VerifiedFree
 Prompt submission                          PASS prompt reached the model
 Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 Token accounting                           PASS input=594 (attachment included)
-Context metrics                            PASS Context: 628 / 262,144 (0.24%)
+Context metrics                            PASS Context: 686 / 262,144 (0.26%)
 Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
 Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
-Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (172 ms)
+Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (141 ms)
 Reload keeps provider and model             PASS still on the verified-free model
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
@@ -222,6 +228,9 @@ Session isolation                          PASS every pre-existing session survi
   `Context: 39 / 262,144 (0.01%)`), i.e. produced by the runtime, not the UI.
 * **Unavailable metrics**: `Estimated cost: free (verified by provider)` and
   `Account credits: unavailable` — no zero is invented.
+* **Landing panel**: before the first prompt the screen shows the guidance panel
+  (getting started, keys, session) centred under the banner, with the footer's
+  metrics below — no dead space.
 * **Path completion**: typing `@Cargo.t` and pressing `Tab` completed the path in
   the prompt line; `Ctrl+U` then emptied it, proven by `Enter` sending nothing
   (status stayed idle, no request).
@@ -229,7 +238,7 @@ Session isolation                          PASS every pre-existing session survi
   model with the file's content (`input=594` tokens instead of 17) while the
   transcript showed only the typed line plus `⎿ @Cargo.toml · 70 lines`.
 * **Extension reload**: `/reload` re-ran both extensions' lifecycle (shutdown,
-  release, initialize, register) in 172 ms, re-fetched the 105-model catalog, kept
+  release, initialize, register) in 141 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
   intact; the prompts that follow prove the harness still runs requests afterwards.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while

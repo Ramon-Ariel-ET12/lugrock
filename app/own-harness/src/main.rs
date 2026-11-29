@@ -43,6 +43,10 @@ struct Args {
     #[arg(long)]
     log_file: Option<PathBuf>,
 
+    /// Glyph pack: `nerd` (default) or `ascii` for terminals without a patched font.
+    #[arg(long, value_name = "PACK")]
+    icons: Option<String>,
+
     /// Do not load a `.env` file from the working directory.
     #[arg(long)]
     no_dotenv: bool,
@@ -71,7 +75,14 @@ async fn main() -> Result<()> {
         .parse::<ThinkingLevel>()
         .map_err(|()| anyhow::anyhow!("unknown thinking level `{}`", args.thinking))?;
 
-    let harness = compose(config)
+    let icons = match args.icons.as_deref() {
+        Some(name) => Some(
+            agent_tui::icons::IconPack::from_name(name)
+                .with_context(|| format!("unknown icon pack `{name}` (use `nerd` or `ascii`)"))?,
+        ),
+        None => None,
+    };
+    let harness = compose(config, icons)
         .await
         .context("the harness could not start")?;
 
@@ -92,7 +103,10 @@ async fn main() -> Result<()> {
 }
 
 /// Builds a harness with the Provider and Frontend extensions registered.
-async fn compose(config: HarnessConfig) -> Result<Harness> {
+async fn compose(
+    config: HarnessConfig,
+    icons: Option<agent_tui::icons::IconPack>,
+) -> Result<Harness> {
     let builder: HarnessBuilder = Harness::builder(config);
 
     // The provider extension reads its own environment (CMD_API_KEY, CMD_ZDR,
@@ -110,9 +124,13 @@ async fn compose(config: HarnessConfig) -> Result<Harness> {
         }
     };
 
+    let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
+        icons,
+        ..agent_tui::TuiConfig::default()
+    });
     let harness = builder
         .extension(provider)
-        .extension(agent_tui::AgentTui::new())
+        .extension(frontend)
         .build()
         .await
         .context("building the harness")?;

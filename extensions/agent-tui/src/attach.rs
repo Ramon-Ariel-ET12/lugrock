@@ -283,13 +283,22 @@ pub fn compose(typed: &str, attachments: &[Attachment]) -> String {
     out
 }
 
+/// One attachment summary, as the transcript shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chip {
+    /// `@path · summary`.
+    pub label: String,
+    /// True for a directory, so the interface can draw the right icon.
+    pub dir: bool,
+}
+
 /// Splits a composed prompt back into the typed text and attachment summaries.
 ///
 /// Used by the interface so a user message renders as
 /// `> build fails with @Cargo.toml` plus `⎿ @Cargo.toml · 28 lines`, rather than
 /// printing the whole attached file again.
 #[must_use]
-pub fn split(composed: &str) -> (String, Vec<String>) {
+pub fn split(composed: &str) -> (String, Vec<Chip>) {
     let mut visible = Vec::new();
     let mut attached = Vec::new();
     let mut inside = false;
@@ -301,8 +310,8 @@ pub fn split(composed: &str) -> (String, Vec<String>) {
             }
             continue;
         }
-        if let Some(fields) = parse_header(line) {
-            attached.push(fields);
+        if let Some(chip) = parse_header(line) {
+            attached.push(chip);
             inside = true;
             continue;
         }
@@ -312,7 +321,7 @@ pub fn split(composed: &str) -> (String, Vec<String>) {
     (visible.join("\n").trim().to_string(), attached)
 }
 
-fn parse_header(line: &str) -> Option<String> {
+fn parse_header(line: &str) -> Option<Chip> {
     let rest = line.trim().strip_prefix("<attached ")?;
     let rest = rest.strip_suffix('>')?;
     if !rest.contains("path=\"") || !rest.contains("kind=\"") {
@@ -320,7 +329,10 @@ fn parse_header(line: &str) -> Option<String> {
     }
     let path = attribute(rest, "path")?;
     let summary = attribute(rest, "summary").unwrap_or_default();
-    Some(format!("@{path} · {summary}"))
+    Some(Chip {
+        label: format!("@{path} · {summary}"),
+        dir: attribute(rest, "kind").as_deref() == Some("dir"),
+    })
 }
 
 fn attribute(fields: &str, name: &str) -> Option<String> {
@@ -440,7 +452,20 @@ mod tests {
 
         let (visible, chips) = split(&composed);
         assert_eq!(visible, "what is this @Cargo.toml?");
-        assert_eq!(chips, vec!["@Cargo.toml · 3 lines".to_string()]);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].label, "@Cargo.toml · 3 lines");
+        assert!(!chips[0].dir);
+    }
+
+    #[test]
+    fn directory_chips_are_marked() {
+        let dir = temp_dir("chip-dir");
+        std::fs::create_dir_all(dir.join("app")).expect("mkdir");
+        let attachments = collect("@app/", &dir).expect("collected");
+        let composed = compose("see @app/", &attachments);
+        let (_, chips) = split(&composed);
+        assert!(chips[0].dir, "a directory chip is flagged for its icon");
+        assert!(chips[0].label.starts_with("@app/ ·"));
     }
 
     #[test]

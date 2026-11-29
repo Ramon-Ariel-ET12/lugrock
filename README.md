@@ -39,7 +39,7 @@ that ever changes.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 208 tests, no API key needed
+cargo test --workspace           # 213 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -99,21 +99,36 @@ refuses a model whose price the catalog does not publish unless
   cache, context, cost, credits) built purely from public snapshots and events.
   `@path` references attach files and directories (with bounded reads and a
   completion popup), and slash commands cover `/reload`, `/help` and `/quit`.
+  An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
+  and the empty screen is a landing panel rather than a void.
 
 ```text
-✻ own-harness · Command Code · Flint
-  cwd /home/me/project · /help commands · @path attaches files
+ own-harness 0.1.0 · Command Code · Flint
+  /home/me/project · /help commands · @path attaches files
 
-> fix the build, see @Cargo.toml
-  ⎿ @Cargo.toml · 24 lines
-⏺ HARNESS_OK
+  getting started          ← landing panel while the transcript is empty
+    type a prompt and press ⏎ — the answer streams in place
+    @path attaches a file or directory   @Cargo.toml · @app/ · @src/main.rs
+  keys
+    ⇥ complete · ⏎ send · esc interrupt · ctrl+u clear · ctrl+q quit
+  session
+    Command Code · Flint · verified free · context 262,144 tokens
 
-────────────────────────────────────────────────────────────────
-Status: Idle   ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit
-Provider: Command Code   Model: Flint
-Input 17   Output 19   Cache read 0   Cache write unavailable   Total 36
-Context: 40 / 262,144 (0.02%)   Estimated cost: free (verified by provider)   Account credits: unavailable
+ fix the build, see @Cargo.toml
+  @Cargo.toml · 70 lines
+ HARNESS_OK
+
+────────────────────────────────────────────────────────────────────────────
+ Status: Idle                          ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit
+ Provider: Command Code                                  Model: Flint
+ Input 594   Output 34   Cache read 0   Cache write 0   Total 628
+ Context: 628 / 262,144 (0.24%)      Estimated cost: free (verified by provider)
+ Account credits: unavailable
 ```
+
+Glyphs come from a Nerd Font by default; `--icons ascii` (or `HARNESS_ICONS=ascii`)
+switches to a single-width fallback on a terminal without one, and the footer
+stacks its pairs into one column below 96 columns.
 
 ## Documentation
 

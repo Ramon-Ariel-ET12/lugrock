@@ -164,6 +164,13 @@ else
     fail "Provider and model displayed" "expected the free model in the panel"
 fi
 
+if screen | grep -qF "getting started" && screen | grep -qF "own-harness"; then
+    pass "Landing panel" "empty state uses the space: guidance, keys and session facts"
+else
+    fail "Landing panel" "no landing panel before the first prompt"
+    fail_screen
+fi
+
 if grep -q "cost_class=VerifiedFree" "$WORK/harness.log" 2>/dev/null; then
     pass "Free model confirmed by the runtime" "cost_class=VerifiedFree"
 else
@@ -175,7 +182,7 @@ fi
 note "Completing a file reference"
 type_text "@Cargo.t"
 send_key "Tab"
-if wait_for "> @Cargo.toml" 10; then
+if wait_for "@Cargo.toml" 10; then
     pass "Path completion" "tab completed @Cargo.t to @Cargo.toml"
 else
     fail "Path completion" "the completion popup did not complete the path"
@@ -219,7 +226,7 @@ else
     fail_screen
 fi
 
-if screen | grep -qF "> Reply with exactly: HARNESS_OK @Cargo.toml"; then
+if screen | grep -qF "Reply with exactly: HARNESS_OK @Cargo.toml"; then
     pass "Prompt line shows the reference" "user text keeps @Cargo.toml"
 else
     fail "Prompt line shows the reference" "the typed text was not rendered"

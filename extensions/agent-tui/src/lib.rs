@@ -13,6 +13,7 @@ pub mod attach;
 pub mod command;
 pub mod completion;
 pub mod format;
+pub mod icons;
 pub mod keys;
 pub mod ui;
 
@@ -45,6 +46,8 @@ pub struct TuiConfig {
     pub tick: Duration,
     /// Root `@path` references are resolved against (default: the working directory).
     pub root: Option<std::path::PathBuf>,
+    /// Glyph pack; defaults to `HARNESS_ICONS` or the Nerd Font set.
+    pub icons: Option<icons::IconPack>,
 }
 
 impl Default for TuiConfig {
@@ -52,6 +55,7 @@ impl Default for TuiConfig {
         Self {
             tick: Duration::from_millis(200),
             root: None,
+            icons: None,
         }
     }
 }
@@ -85,6 +89,9 @@ impl AgentTui {
             Some(root) => bootstrap_at(api.as_ref(), root.clone()),
             None => bootstrap(api.as_ref()),
         };
+        if let Some(pack) = self.config.icons {
+            app.icons = pack;
+        }
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -533,6 +540,13 @@ mod tests {
         snapshot
     }
 
+    /// Renders with the ASCII pack, so assertions never depend on Nerd Font
+    /// glyphs being present in the build environment.
+    fn render_ascii(app: &mut AppState, width: u16, height: u16) -> String {
+        app.icons = icons::IconPack::Ascii;
+        render(app, width, height)
+    }
+
     fn render(app: &AppState, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
@@ -555,8 +569,8 @@ mod tests {
     #[tokio::test]
     async fn idle_screen_shows_provider_model_and_unavailable_metrics() {
         let runtime = MockRuntime::new(snapshot_with(true));
-        let app = bootstrap(runtime.as_ref());
-        let screen = render(&app, 100, 30);
+        let mut app = bootstrap(runtime.as_ref());
+        let screen = render_ascii(&mut app, 100, 30);
 
         assert!(screen.contains("Provider: Command Code"), "{screen}");
         assert!(screen.contains("Model: Flint"), "{screen}");
@@ -569,9 +583,16 @@ mod tests {
             "a verified-free model is labelled, not priced"
         );
         assert!(screen.contains("Account credits: unavailable"));
-        // Claude-Code-style chrome: banner, prompt marker, key hints.
-        assert!(screen.contains("✻ own-harness"), "{screen}");
-        assert!(screen.contains("cwd "), "the attach root is visible");
+        // Claude-Code-style chrome: banner, landing panel, prompt marker, hints.
+        assert!(
+            screen.contains("own-harness 0.1.0 · Command Code · Flint"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("getting started"),
+            "the landing panel fills the space"
+        );
+        assert!(screen.contains("@path attaches a file or directory"));
         assert!(screen.contains("> "), "the prompt marker");
         assert!(screen.contains("⏎ send"), "the key hints");
     }
@@ -597,11 +618,11 @@ mod tests {
 
         let mut app = bootstrap(runtime.as_ref());
         app.refresh(snapshot);
-        let screen = render(&app, 100, 30);
+        let screen = render_ascii(&mut app, 100, 30);
 
         assert!(screen.contains("HARNESS_OK"), "{screen}");
         assert!(screen.contains("> Reply with exactly"), "{screen}");
-        assert!(screen.contains("⏺ HARNESS_OK"), "{screen}");
+        assert!(screen.contains("* HARNESS_OK"), "{screen}");
         assert!(screen.contains("streaming…"));
         assert!(screen.contains("Status: Streaming"));
     }
@@ -627,9 +648,9 @@ mod tests {
         let mut app = bootstrap(runtime.as_ref());
         app.refresh(snapshot);
 
-        let screen = render(&app, 100, 30);
+        let screen = render_ascii(&mut app, 100, 30);
         assert!(screen.contains("Status: Error"));
-        assert!(screen.contains("✗ Operation aborted"), "{screen}");
+        assert!(screen.contains("x Operation aborted"), "{screen}");
     }
 
     #[tokio::test]
@@ -897,9 +918,9 @@ mod tests {
         assert!(notice.contains("model Flint"), "{notice}");
         assert!(notice.contains("42 ms"), "{notice}");
 
-        let screen = render(&app, 100, 30);
+        let screen = render_ascii(&mut app, 100, 30);
         assert!(
-            screen.contains("· reloaded"),
+            screen.contains("- reloaded"),
             "the notice is rendered: {screen}"
         );
         assert!(app.input.text().is_empty());
@@ -1052,11 +1073,11 @@ mod tests {
                 timestamp: 0,
             }),
         ]);
-        let app = AppState::with_root(snapshot, root);
-        let screen = render(&app, 100, 40);
+        let mut app = AppState::with_root(snapshot, root);
+        let screen = render_ascii(&mut app, 100, 40);
 
         assert!(screen.contains("> see @notes.txt"), "{screen}");
-        assert!(screen.contains("⎿ @notes.txt · 1 lines"), "{screen}");
+        assert!(screen.contains("f @notes.txt · 1 lines"), "{screen}");
         assert!(
             !screen.contains("hello from the file"),
             "the file body stays out of the transcript"
@@ -1138,6 +1159,35 @@ mod tests {
         assert!(!app.completion_open());
         assert_eq!(runtime.aborts(), 0, "esc closed the list, not the run");
         assert_eq!(app.input.text(), "@C");
+    }
+
+    #[tokio::test]
+    async fn submitting_closes_the_completion() {
+        let root = temp_project("submit-close");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+
+        type_text(&mut app, runtime.as_ref(), "read @notes.txt").await;
+        assert!(app.completion_open(), "typing the reference opens the list");
+
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("enter");
+
+        assert!(
+            !app.completion_open(),
+            "the popup must not outlive the line"
+        );
+        let prompts = runtime.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("hello from the file"));
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use std::time::Instant;
 use harness_api::{AgentSnapshot, AgentStatus, RunId};
 
 use crate::completion;
+use crate::icons::IconPack;
 use crate::keys::Action;
 
 /// Editable single-line input.
@@ -152,6 +153,8 @@ pub struct AppState {
     pub root: PathBuf,
     /// Open `@path` completion, if any.
     pub completion: Option<Completion>,
+    /// Glyph pack used for rendering.
+    pub icons: IconPack,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -178,6 +181,7 @@ impl AppState {
     pub fn with_root(snapshot: AgentSnapshot, root: PathBuf) -> Self {
         let run_id = snapshot.run_id.clone();
         Self {
+            icons: IconPack::from_env(),
             snapshot,
             input: Input::default(),
             scroll: usize::MAX,
@@ -276,6 +280,9 @@ impl AppState {
                 Outcome::None
             }
             Action::Submit => {
+                // Submitting always ends completion: the list belongs to the line
+                // being edited, and a stale popup would sit over the transcript.
+                self.completion = None;
                 if self.input.is_blank() {
                     return Outcome::None;
                 }
