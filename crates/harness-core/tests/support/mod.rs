@@ -72,6 +72,8 @@ pub struct TurnScript {
     pub fail_with: Option<ProviderError>,
     /// Wait for cancellation after the start event, then report an abort.
     pub hang: bool,
+    /// Wait for cancellation before returning a stream, like a slow connect.
+    pub slow_connect: bool,
 }
 
 impl Default for TurnScript {
@@ -84,11 +86,21 @@ impl Default for TurnScript {
             usage: Usage::new(10, 5, 15),
             fail_with: None,
             hang: false,
+            slow_connect: false,
         }
     }
 }
 
 impl TurnScript {
+    /// A request that waits for cancellation before the response headers.
+    #[must_use]
+    pub fn slow_connect() -> Self {
+        Self {
+            slow_connect: true,
+            ..Self::default()
+        }
+    }
+
     /// A response made of text chunks.
     #[must_use]
     pub fn text(chunks: &[&str]) -> Self {
@@ -260,6 +272,10 @@ impl Provider for MockProvider {
     ) -> Result<ProviderStream, ProviderError> {
         self.scripts_lock_requests().push(request.clone());
         let script = self.next_script();
+        if script.slow_connect {
+            cancel.cancelled().await;
+            return Err(ProviderError::Cancelled);
+        }
         if let Some(error) = script.fail_with {
             return Err(error);
         }

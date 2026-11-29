@@ -1,1 +1,291 @@
-fn main() {}
+//! Composition layer: the only crate that knows both the harness and the
+//! extensions. It wires them together; neither extension knows the other, and
+//! the harness knows neither of them.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use harness_api::{FrontendApi, ModelId, ThinkingLevel};
+use harness_core::{Harness, HarnessBuilder, HarnessConfig};
+
+/// Terminal agent harness with the Command Code provider and TUI extensions.
+#[derive(Debug, Parser)]
+#[command(name = "own-harness", version, about)]
+struct Args {
+    /// Model to select, as `provider/model` (default: the provider's verified-free model).
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Thinking level: off, minimal, low, medium, high, xhigh, max.
+    #[arg(long, default_value = "off")]
+    thinking: String,
+
+    /// Print the available models and exit.
+    #[arg(long)]
+    list_models: bool,
+
+    /// Run without the terminal interface: send one prompt and print the answer.
+    #[arg(long)]
+    no_tui: bool,
+
+    /// Prompt used with `--no-tui` (default: read one line from stdin).
+    #[arg(long)]
+    prompt: Option<String>,
+
+    /// System prompt override.
+    #[arg(long)]
+    system_prompt: Option<String>,
+
+    /// Write logs to this file instead of stderr (the TUI needs this).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+
+    /// Do not load a `.env` file from the working directory.
+    #[arg(long)]
+    no_dotenv: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if !args.no_dotenv {
+        let _ = dotenvy::dotenv();
+    }
+
+    // In TUI mode stdout/stderr belong to the interface, so logs go to a file.
+    let log_target = args
+        .log_file
+        .clone()
+        .or_else(|| (!args.no_tui && !args.list_models).then(|| PathBuf::from("own-harness.log")));
+    init_tracing(log_target.as_ref(), args.no_tui)?;
+
+    let mut config = HarnessConfig::default();
+    if let Some(prompt) = &args.system_prompt {
+        config.system_prompt.clone_from(prompt);
+    }
+    config.thinking_level = args
+        .thinking
+        .parse::<ThinkingLevel>()
+        .map_err(|()| anyhow::anyhow!("unknown thinking level `{}`", args.thinking))?;
+
+    let harness = compose(config)
+        .await
+        .context("the harness could not start")?;
+
+    if args.list_models {
+        return list_models(&harness).await;
+    }
+    select_model(&harness, args.model.as_deref()).await?;
+
+    if args.no_tui {
+        let prompt = match args.prompt {
+            Some(prompt) => prompt,
+            None => read_stdin_prompt()?,
+        };
+        run_headless(&harness, &prompt).await
+    } else {
+        run_tui(&harness).await
+    }
+}
+
+/// Builds a harness with the Provider and Frontend extensions registered.
+async fn compose(config: HarnessConfig) -> Result<Harness> {
+    let builder: HarnessBuilder = Harness::builder(config);
+
+    // The provider extension reads its own environment (CMD_API_KEY, CMD_ZDR,
+    // CMD_MODELS_URL, CMD_MODEL and the paid-model opt-in).
+    let provider = match command_code_provider_no_official::CommandCodeExtension::from_env() {
+        Ok(extension) => extension,
+        Err(error) => {
+            // A provider that cannot be configured is still an extension failure:
+            // the harness must come up and report it instead of exiting silently.
+            tracing::error!(%error, "Command Code provider is not configured");
+            bail!(
+                "Command Code provider is not configured: {error}. \
+                 Set CMD_API_KEY (and optional CMD_MODEL/CMD_ZDR) or skip it."
+            );
+        }
+    };
+
+    let harness = builder
+        .extension(provider)
+        .extension(agent_tui::AgentTui::new())
+        .build()
+        .await
+        .context("building the harness")?;
+
+    let failed = harness
+        .extensions()
+        .into_iter()
+        .filter(|state| state.stage == harness_api::ExtensionStage::Failed)
+        .collect::<Vec<_>>();
+    for extension in &failed {
+        eprintln!(
+            "extension `{}` failed to initialize: {}",
+            extension.name,
+            extension.error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    if !harness.extensions().is_empty() && failed.len() == harness.extensions().len() {
+        bail!("every extension failed to initialize");
+    }
+    Ok(harness)
+}
+
+async fn list_models(harness: &Harness) -> Result<()> {
+    let mut models = harness.models().await;
+    if models.is_empty() {
+        bail!("no provider registered a model");
+    }
+    models.sort_by_key(|model| model.id.to_string());
+    println!(
+        "{:<28} {:<34} {:>9}  {:<9} ROUTE",
+        "MODEL", "DISPLAY NAME", "CONTEXT", "COST"
+    );
+    for model in models {
+        println!(
+            "{:<28} {:<34} {:>9}  {:<9} {}",
+            model.id.model,
+            model.display_name,
+            model.context_window,
+            match model.cost_class {
+                harness_api::CostClass::VerifiedFree => "free",
+                harness_api::CostClass::Priced => "priced",
+                harness_api::CostClass::Unknown => "unknown",
+            },
+            model.api_format
+        );
+    }
+    Ok(())
+}
+
+async fn select_model(harness: &Harness, requested: Option<&str>) -> Result<()> {
+    let Some(requested) = requested else {
+        if harness.snapshot().model.is_none() {
+            bail!(
+                "no model is selected: the provider registered none. \
+                 Check CMD_MODEL or the catalog."
+            );
+        }
+        return Ok(());
+    };
+    let id = ModelId::parse(requested)
+        .with_context(|| format!("`{requested}` is not a `provider/model` id"))?;
+    let model = harness
+        .handle()
+        .set_model(id)
+        .await
+        .with_context(|| format!("selecting `{requested}`"))?;
+    tracing::info!(model = %model.id, "model selected from the command line");
+    Ok(())
+}
+
+async fn run_tui(harness: &Harness) -> Result<()> {
+    let result = harness.run().await;
+    harness.shutdown().await;
+    result.context("the terminal interface failed")?;
+    Ok(())
+}
+
+async fn run_headless(harness: &Harness, prompt: &str) -> Result<()> {
+    let handle = harness.handle();
+    let mut subscription = handle.subscribe();
+    handle.prompt(prompt.to_string()).await?;
+
+    let mut answer = String::new();
+    while let Some(envelope) = subscription.recv().await {
+        let harness_api::HarnessEvent::Agent(event) = &envelope.event else {
+            continue;
+        };
+        match event {
+            harness_api::AgentEvent::MessageEnd { message } => {
+                if let Some(assistant) = message.as_assistant() {
+                    answer.push_str(&assistant.text_content());
+                    if let Some(error) = &assistant.error_message {
+                        eprintln!("error: {error}");
+                    }
+                }
+            }
+            harness_api::AgentEvent::AgentEnd { .. } => break,
+            _ => {}
+        }
+    }
+    handle.wait_for_idle().await;
+    harness.shutdown().await;
+
+    let snapshot = handle.snapshot();
+    println!("{answer}");
+    println!(
+        "\nprovider={} model={} status={:?}",
+        snapshot
+            .model
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |model| model.id.provider.to_string()),
+        snapshot
+            .model
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |model| model.id.model.clone()),
+        snapshot.status
+    );
+    println!(
+        "input={} output={} cache_read={} cache_write={:?} total={} cost={:?} context={:?}",
+        snapshot.usage.input,
+        snapshot.usage.output,
+        snapshot.usage.cache_read,
+        snapshot.usage.cache_write,
+        snapshot.usage.total_tokens,
+        snapshot.usage.cost.map(|cost| cost.total),
+        snapshot.context.percent
+    );
+    if let Some(error) = snapshot.error_message {
+        bail!("run failed: {error}");
+    }
+    Ok(())
+}
+
+fn read_stdin_prompt() -> Result<String> {
+    eprint!("prompt> ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let line = line.trim().to_string();
+    if line.is_empty() {
+        bail!("empty prompt");
+    }
+    Ok(line)
+}
+
+fn init_tracing(file: Option<&PathBuf>, stderr: bool) -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("HARNESS_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    match file {
+        Some(path) => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("opening log file {}", path.display()))?;
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(Arc::new(file))
+                .init();
+        }
+        None if stderr => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
+        }
+        None => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::sink)
+                .init();
+        }
+    }
+    Ok(())
+}

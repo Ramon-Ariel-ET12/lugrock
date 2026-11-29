@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# End-to-end validation of the TUI extension in a real terminal (zellij).
+#
+# Creates one temporary session, sizes its pty, drives the real binary through
+# the real interface, dumps the rendered screen and asserts on what it shows.
+# It never attaches, never touches another session and removes only its own.
+#
+#   ./scripts/e2e-zellij.sh            # full run
+#   ./scripts/e2e-zellij.sh --keep     # keep the session alive for inspection
+#
+# Exit codes: 0 all rows passed, 1 a row failed, 2 skipped (no usable API key).
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SESSION="harness-e2e-$$"
+ROWS=44
+COLS=132
+BIN="$ROOT/target/debug/own-harness"
+WORK="$(mktemp -d -t harness-e2e-XXXXXX)"
+KEEP=0
+[[ "${1:-}" == "--keep" ]] && KEEP=1
+
+ROWS_OUT=()
+pass() { ROWS_OUT+=("$1|PASS|${2:-}"); printf '  \033[32mPASS\033[0m %s %s\n' "$1" "${2:-}"; }
+fail() { ROWS_OUT+=("$1|FAIL|${2:-}"); printf '  \033[31mFAIL\033[0m %s %s\n' "$1" "${2:-}"; }
+skip() { ROWS_OUT+=("$1|SKIP|${2:-}"); printf '  \033[33mSKIP\033[0m %s %s\n' "$1" "${2:-}"; }
+note() { printf '\n\033[1m%s\033[0m\n' "$1"; }
+
+cleanup() {
+    if [[ $KEEP -eq 0 ]]; then
+        zellij kill-session "$SESSION" >/dev/null 2>&1 || true
+        zellij delete-session "$SESSION" >/dev/null 2>&1 || true
+        rm -rf "$WORK"
+    elif zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$SESSION"; then
+        printf '\nSession %s left running (--keep); logs in %s\n' "$SESSION" "$WORK"
+    else
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup EXIT
+
+# ------------------------------------------------------------------ helpers
+
+screen() {
+    zellij --session "$SESSION" action dump-screen --path "$WORK/screen.txt" >/dev/null 2>&1 || return 1
+    sed -e 's/\x1b\][^\a]*\a//g' -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$WORK/screen.txt"
+}
+
+wait_for() { # pattern timeout_seconds
+    local pattern="$1" timeout="${2:-30}" start=$SECONDS
+    while (( SECONDS - start < timeout )); do
+        if screen | grep -qF -- "$pattern"; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_count() { # pattern minimum timeout_seconds
+    local pattern="$1" minimum="$2" timeout="${3:-30}" start=$SECONDS
+    while (( SECONDS - start < timeout )); do
+        local seen
+        seen="$(screen | grep -cF -- "$pattern" || true)"
+        (( seen >= minimum )) && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_gone() { # pattern timeout_seconds
+    local pattern="$1" timeout="${2:-30}" start=$SECONDS
+    while (( SECONDS - start < timeout )); do
+        if ! screen | grep -qF -- "$pattern"; then return 0; fi
+        sleep 0.5
+    done
+    return 1
+}
+
+type_text() { zellij --session "$SESSION" action write-chars "$1" >/dev/null 2>&1; }
+press_enter() { zellij --session "$SESSION" action write 13 >/dev/null 2>&1; }
+send_key() { zellij --session "$SESSION" action send-keys "$1" >/dev/null 2>&1; }
+fail_screen() { printf '\n----- rendered screen -----\n'; screen | sed -n '1,60p'; printf -- '---------------------------\n'; }
+
+# ------------------------------------------------------------------- checks
+
+note "Zellij end-to-end validation"
+
+if ! command -v zellij >/dev/null 2>&1; then
+    printf 'zellij is not installed\n' >&2
+    exit 2
+fi
+ZELLIJ_VERSION="$(zellij --version 2>/dev/null | head -1)"
+printf 'Zellij version: %s\n' "$ZELLIJ_VERSION"
+printf 'Temporary session: %s\n' "$SESSION"
+
+note "Building the binary"
+if ! cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p own-harness; then
+    printf 'build failed\n' >&2
+    exit 1
+fi
+[[ -x "$BIN" ]] || { printf 'binary missing: %s\n' "$BIN" >&2; exit 1; }
+
+# The provider extension reads .env itself; this only checks that a catalog and
+# a model are reachable, without printing the key.
+note "Checking provider access"
+if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.err" ); then
+    printf 'live validation skipped: no usable Command Code credentials\n'
+    sed -n '1,5p' "$WORK/models.err"
+    skip "Provider initialization" "no credentials"
+    skip "TUI initialization" "blocked"
+    skip "Streaming" "blocked"
+    skip "Prompt submission" "blocked"
+    skip "Token accounting" "blocked"
+    skip "Context metrics" "blocked"
+    skip "Abort behavior" "blocked"
+    skip "Post-abort recovery" "blocked"
+    skip "Terminal rendering" "blocked"
+    skip "Clean shutdown" "blocked"
+    printf '\nSummary (skipped): no verifiable live credentials\n'
+    exit 2
+fi
+FREE_MODEL="$(awk 'NR>1 && $4=="free" {print $1; exit}' "$WORK/models.txt")"
+printf 'Selected model: %s\n' "${FREE_MODEL:-<none>}"
+if [[ -z "$FREE_MODEL" ]]; then
+    fail "Free model verified" "the catalog offered no model marked free"
+    printf '\nRefusing to run live requests without a verifiably free model.\n'
+    exit 1
+fi
+pass "Free model verified" "$FREE_MODEL (catalog marks it free)"
+
+# --------------------------------------------------------------- the session
+
+note "Starting the temporary session"
+BEFORE_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | sort)"
+setsid script -qfc "stty rows $ROWS cols $COLS; exec zellij attach -c $SESSION" /dev/null \
+    >/dev/null 2>&1 &
+sleep 2
+if ! zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$SESSION"; then
+    printf 'could not create session %s\n' "$SESSION" >&2
+    exit 1
+fi
+
+note "Launching the harness"
+type_text "cd $ROOT && $BIN --log-file $WORK/harness.log; echo APP_EXITED"
+press_enter
+
+if wait_for "Provider:" 40; then
+    pass "TUI initialization" "interface rendered"
+else
+    fail "TUI initialization" "no status panel after 40s"
+    fail_screen
+fi
+
+if screen | grep -qF "Provider: Command Code"; then
+    pass "Provider initialization" "Command Code registered"
+else
+    fail "Provider initialization" "provider name missing from the panel"
+    fail_screen
+fi
+
+if screen | grep -qF "Model: Flint"; then
+    pass "Provider and model displayed" "Flint"
+else
+    fail "Provider and model displayed" "expected the free model in the panel"
+fi
+
+if grep -q "cost_class=VerifiedFree" "$WORK/harness.log" 2>/dev/null; then
+    pass "Free model confirmed by the runtime" "cost_class=VerifiedFree"
+else
+    fail "Free model confirmed by the runtime" "no VerifiedFree line in the log"
+fi
+
+# ------------------------------------------------------- prompt and stream
+
+note "Submitting a prompt"
+type_text "Reply with exactly: HARNESS_OK"
+press_enter
+
+SAW_STREAMING=0
+if wait_for "Status: Streaming" 15; then SAW_STREAMING=1; fi
+if wait_for "HARNESS_OK" 45; then
+    pass "Prompt submission" "prompt reached the model"
+    pass "Streaming" "$([[ $SAW_STREAMING -eq 1 ]] && echo 'observed the Streaming state' || echo 'completed (streaming state outran the 0.5s poll)')"
+else
+    fail "Prompt submission" "no answer within 45s"
+    fail_screen
+fi
+
+if wait_for "Status: Idle" 30; then
+    pass "Conversation rendering" "answer rendered and the run settled"
+else
+    fail "Conversation rendering" "status never returned to Idle"
+fi
+
+TOKENS_LINE="$(screen | grep -m1 'Input ' || true)"
+if [[ "$TOKENS_LINE" =~ Input\ ([0-9,]+) ]] && [[ "${BASH_REMATCH[1]//,/}" -gt 0 ]]; then
+    pass "Token accounting" "input=${BASH_REMATCH[1]}"
+else
+    fail "Token accounting" "no non-zero input count in: ${TOKENS_LINE:-<missing>}"
+fi
+
+if screen | grep -qE 'Context: [0-9,]+ / 262,144'; then
+    pass "Context metrics" "$(screen | grep -m1 -oE 'Context: [0-9,]+ / 262,144 \([0-9.]+%\)')"
+else
+    fail "Context metrics" "context window not shown"
+fi
+
+if screen | grep -qF "Estimated cost: free (verified by provider)"; then
+    pass "Unavailable metrics represented correctly" "cost labelled free-verified, credits unavailable"
+else
+    fail "Unavailable metrics represented correctly" "cost line unexpected"
+fi
+
+if screen | grep -qF "Account credits: unavailable"; then
+    pass "Account credits" "unavailable (not zero)"
+else
+    fail "Account credits" "credits must read unavailable"
+fi
+
+# -------------------------------------------------------------------- abort
+
+note "Aborting a running generation"
+# A longer answer keeps the stream open long enough to abort it deliberately.
+type_text "Count from 1 to 40, one number per line, nothing else."
+press_enter
+if wait_for "Status: Streaming" 20; then
+    send_key "Ctrl c"
+    if wait_for "Operation aborted" 25; then
+        pass "Abort behavior" "ctrl+c cancelled the stream"
+    else
+        fail "Abort behavior" "no abort reported"
+        fail_screen
+    fi
+else
+    fail "Abort behavior" "could not catch the Streaming state"
+fi
+
+if wait_for "Status: Error" 10; then
+    pass "Post-abort state" "Error status with the abort reason"
+else
+    fail "Post-abort state" "status did not report the abort"
+fi
+
+# --------------------------------------------------------- post-abort recovery
+
+note "Confirming the agent still works"
+ANSWERS_BEFORE="$(screen | grep -cF "HARNESS_OK" || true)"
+type_text "Reply with exactly: HARNESS_OK"
+press_enter
+if wait_for_count "HARNESS_OK" "$((ANSWERS_BEFORE + 1))" 60 && wait_for "Status: Idle" 30; then
+    pass "Post-abort recovery" "a second prompt completed after the abort"
+else
+    fail "Post-abort recovery" "the agent did not recover"
+    fail_screen
+fi
+
+if [[ -z "$(screen | grep -E '\[0m|\[38;|HARNESS_OKHARNESS')" ]]; then
+    pass "Terminal rendering" "no escape artefacts in the rendered screen"
+else
+    fail "Terminal rendering" "escape sequences leaked into the screen"
+fi
+
+# -------------------------------------------------------------------- exit
+
+note "Exiting"
+send_key "Ctrl q"
+sleep 2
+type_text "echo CLEAN_EXIT"
+press_enter
+if wait_for "CLEAN_EXIT" 10; then
+    pass "Clean shutdown" "terminal restored; the shell accepts input again"
+else
+    fail "Clean shutdown" "the pane did not return to a usable shell"
+    fail_screen
+fi
+
+# -------------------------------------------------------------- cleanup check
+
+note "Terminating only the temporary session"
+zellij kill-session "$SESSION" >/dev/null 2>&1
+zellij delete-session "$SESSION" >/dev/null 2>&1
+sleep 1
+AFTER_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | sort)"
+MISSING="$(comm -23 <(printf '%s\n' "$BEFORE_SESSIONS") <(printf '%s\n' "$AFTER_SESSIONS") | grep -v '^$' || true)"
+if [[ -z "$MISSING" ]]; then
+    pass "Session isolation" "every pre-existing session survived"
+else
+    fail "Session isolation" "lost sessions: $(printf '%s' "$MISSING" | tr '\n' ' ')"
+fi
+KEEP=1 # the session is already gone; never kill it twice
+
+# ------------------------------------------------------------------ summary
+
+note "Result"
+printf 'Zellij version: %s\n' "$ZELLIJ_VERSION"
+printf 'Temporary session: %s\n' "$SESSION"
+printf 'Selected provider: Command Code\n'
+printf 'Selected model: %s\n' "$FREE_MODEL"
+printf 'Free model verified: Yes\n\n'
+printf '%-42s %s\n' "CHECK" "RESULT"
+FAILED=0
+for row in "${ROWS_OUT[@]}"; do
+    IFS='|' read -r name status detail <<<"$row"
+    printf '%-42s %-4s %s\n' "$name" "$status" "$detail"
+    [[ "$status" == "FAIL" ]] && FAILED=1
+done
+if [[ $FAILED -eq 0 ]]; then
+    printf '\nAll checks passed.\n'
+    exit 0
+fi
+printf '\nSome checks failed.\n'
+exit 1

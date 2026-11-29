@@ -117,6 +117,26 @@ async fn agent_remains_usable_after_an_abort() {
 }
 
 #[tokio::test]
+async fn abort_during_connection_is_reported_as_an_abort() {
+    // A real provider can be cancelled before the first byte arrives; the run
+    // must still report an abort rather than the provider's own wording.
+    let ready = start_default(vec![TurnScript::slow_connect()]).await;
+    ready.prompt("go").await;
+    wait_until(&ready.handle, Duration::from_secs(2), |snapshot| {
+        snapshot.status == AgentStatus::Streaming
+    })
+    .await;
+    ready.handle.abort();
+    ready.finish().await;
+
+    let snapshot = ready.harness.snapshot();
+    assert_eq!(snapshot.status, AgentStatus::Error);
+    assert_eq!(snapshot.error_message.as_deref(), Some("Operation aborted"));
+    let assistant = ready.assistant_messages().pop().expect("assistant message");
+    assert_eq!(assistant.stop_reason, StopReason::Aborted);
+}
+
+#[tokio::test]
 async fn aborted_tool_calls_report_an_error_result() {
     let ready = start_default(vec![
         TurnScript::tools(vec![support::simple_call("call-1", "slow")]),

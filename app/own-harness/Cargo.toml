@@ -15,6 +15,7 @@ harness-api.workspace = true
 harness-core.workspace = true
 command-code-provider-no-official.workspace = true
 agent-tui.workspace = true
+anyhow.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
 tokio.workspace = true

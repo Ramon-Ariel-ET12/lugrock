@@ -966,7 +966,11 @@ impl Agent {
         } else {
             StopReason::Error
         };
-        message.error_message = Some(if error.is_empty() {
+        // An abort is reported as an abort, whatever the provider said: the
+        // token being cancelled is the authoritative reason.
+        message.error_message = Some(if run.cancel.is_cancelled() {
+            "Operation aborted".to_string()
+        } else if error.is_empty() {
             "request failed".to_string()
         } else {
             error

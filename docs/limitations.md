@@ -1,0 +1,79 @@
+# Limitations and deliberate deviations
+
+Honest boundaries of this MVP. Nothing here is an accident.
+
+## Out of scope (by the brief)
+
+GUI, web frontend, session persistence, databases, context compaction, skills,
+MCP, shell/filesystem coding tools, subagents, dynamic library loading/ABI,
+extension marketplaces, advanced TUI navigation, other concrete providers.
+
+## Deviations from Pi, and why
+
+| Area | Pi | Here | Why |
+|---|---|---|---|
+| Prompt completion | `await agent.prompt()` resolves after the run | `prompt()` returns a `RunId` immediately; completion via `agent_end`/`wait_for_idle()` | a frontend event loop must stay responsive while streaming |
+| Unreported usage fields | `cacheWrite`/`reasoning` are numbers, `0` when absent; `cost` is always a number | `Option<u64>` / `Option<Cost>` | "never represent unavailable pricing as zero" (brief §13); a `0` cache-write or cost would be a fabrication |
+| Provider dispatch | `pi-ai` keys adapters by `api` and owns the encoders | the provider extension owns its protocols; `ApiFormat` is metadata only | keeps HTTP and serialization out of the core |
+| Block events | nine variants (`text_start`, `thinking_delta`, `toolcall_end`, …) | six variants with a `BlockKind` | identical observable behaviour, less matching code |
+| `convertToLlm` | converts custom `AgentMessage` roles | not implemented | the transcript is always LLM-shaped; there are no custom roles |
+| `transformContext` | used for pruning/compaction | not implemented | compaction is out of scope |
+| `prepareRequest`/`prepareNextTurn` | may replace the context (messages, model, level) | may adjust model, thinking level and output cap, not the transcript | a hook must not be able to desynchronise state from the next request |
+| Tool argument validation | full JSON-Schema validation via TypeBox | must be a JSON object (plus provider-reported `arguments_error`) | `jsonschema` would be a new dependency for a capability no MVP tool needs; tools validate their own arguments |
+| Hooks | assignable fields on the agent | `AgentHooks` with trait objects | same extension points, typed |
+| Frontends | the application calls the agent directly | `FrontendApi` facade | a frontend must not get mutable runtime access |
+
+## Command Code specifics
+
+* **The live catalog publishes no prices and no free flag.** Free is claimed only
+  from a `:free` id suffix or a published zero price. At the time of writing the
+  catalog has exactly two such models: `recursive/flint-v1.0:free` and
+  `stealth/glyph-cluster:free` ("free while the tier lasts", up to 1000 requests
+  a day). Everything else is `Unknown` and is refused unless `CMD_ALLOW_PAID=1`.
+* **Cost is therefore `unavailable` for every model**, not `$0`. Account credits
+  are also `unavailable`: the provider API exposes no balance endpoint, and the
+  extension does not invent one. A paid model with published pricing would show a
+  computed estimate instead.
+* **The Anthropic `/messages` route is implemented and fixture-tested but not
+  validated live.** No free model advertises `/messages` (it is Claude-only), and
+  the free-model rule forbids paying for that one call. The decoder follows the
+  documented Anthropic SSE shape (`message_start`, `content_block_*`,
+  `message_delta`, `message_stop`) and the request encoder follows the documented
+  payload (`system`, `tools[].input_schema`, `tool_result` blocks).
+* **ZDR and the free tier are incompatible.** `CMD_ZDR=1` on the free models
+  answers `422 cmd_zdr_no_providers`, by design at the provider. The header and
+  the error path are implemented and unit-tested; the live end-to-end run leaves
+  ZDR off.
+* **Tool arguments are assembled, not streamed deltas.** Reasoning and text are
+  forwarded per delta; tool-call argument fragments are accumulated and emitted as
+  one `tool_call_end`. The event stream still carries the complete call.
+* **Reasoning is echoed back only as text.** Assistant reasoning is not replayed
+  into the request (no `reasoning_content` echo), which some providers use for
+  cache/quality. Chat Completions works without it; this is the first thing to add
+  if a model starts complaining.
+
+## Runtime specifics
+
+* **`abort()` during connect** is reported as `Operation aborted` even though the
+  provider returned a cancellation error: the run token is the authoritative
+  reason. A provider-internal cancellation that is not a run abort keeps its own
+  text.
+* **A provider that ignores the cancellation token** still cannot hang the run:
+  the streaming loop races the stream against the token and synthesizes the
+  aborted message. The HTTP connection is dropped when the stream is dropped.
+* **One transcript per harness.** No persistence, no branches, no compaction.
+  Restarting loses the conversation; a frontend cannot provide history.
+* **Tool results are not part of context accounting** in the way a compaction
+  aware app would do it: context tokens come from the last assistant usage, per
+  Pi's `calculateContextTokens`.
+* **Frontends run concurrently and all must finish.** `Harness::run()` awaits
+  every registered frontend; with none registered it returns immediately. There
+  is no "first frontend to exit wins" policy yet.
+* **Extension registration is compile-time.** No dynamic loading, no ABI. The
+  composition layer decides which extensions exist.
+* **Only `Provider` and `Frontend` capabilities are implemented.** `Capability`
+  and `CapabilityKind` already name tools, storage, context, middleware and
+  observability, and `register_capability` rejects them with a precise error until
+  they exist.
+* **Logging in TUI mode goes to a file** (`own-harness.log` by default) because
+  stdout/stderr belong to the interface. `HARNESS_LOG` selects the filter.

@@ -1,0 +1,161 @@
+# Architecture
+
+## Crates and the dependency rule
+
+| Crate | Role | May depend on |
+|---|---|---|
+| `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
+| `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host. | `harness-api`, tokio, futures, tracing, uuid, serde_json |
+| `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
+| `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel. | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
+| `own-harness` | Composition layer: wires the harness and both extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
+
+`harness-core` depends on no provider, no UI library and no extension. It also
+never names one: the only abstraction it knows is `dyn Provider`. That rule is
+enforced mechanically by `scripts/check.sh`:
+
+```text
+harness-core                        no reqwest eventsource-stream ratatui crossterm
+                                    command-code-provider-no-official agent-tui
+harness-api                         no harness-core reqwest ratatui crossterm
+agent-tui                           no harness-core reqwest command-code-provider-no-official
+command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
+no extension names in crates/       clean
+extensions never reference harness-core  clean
+```
+
+### Why there is no `harness-extension-api` crate
+
+The brief allows folding it in: the extension contract is part of the public
+contract, and a frontend must import `harness-api` anyway to see state and
+events. A separate crate would either re-export or duplicate it, and it would own
+no dependency rule of its own — the rule that matters ("extensions depend on the
+API, never on the core") is enforced by the tree assertions above instead.
+
+## Runtime structure
+
+```text
+Harness (facade)
+├── AgentHandle                      implements FrontendApi; the only mutable surface
+└── Arc<Inner>
+    ├── Agent                        loop + state + queues + cancellation
+    │   ├── Mutex<AgentState>        transcript (Arc<Vec<Message>>), usage, pending tools
+    │   ├── Arc<EventBus>            journal + ordered dispatch
+    │   ├── Arc<ProviderRegistry>    providers, their catalogs, model resolution
+    │   ├── Mutex<PendingQueue>      steering, follow-up
+    │   └── watch::Sender<bool>      idleness signal for wait_for_idle
+    └── Arc<ExtensionHost>           lifecycle + Registrar (the capability sink)
+```
+
+Data flow of one run:
+
+```text
+FrontendApi::prompt(text)
+  └─ Agent::start_prompt      sets is_streaming, spawns the run task, returns RunId
+       └─ run_messages        emits agent_start, turn_start, prompt messages
+            └─ run_loop       Pi's inner/outer loop
+                 ├─ stream_assistant_response
+                 │    ├─ ProviderRegistry::stream → dyn Provider (extension)
+                 │    ├─ provider events → AgentEvent::message_* → EventBus
+                 │    └─ final AssistantMessage appended to the transcript
+                 ├─ execute_tool_calls (sequential / parallel)
+                 │    └─ tool_execution_* events + tool result messages
+                 ├─ finish_turn hook → turn_end
+                 └─ steering / follow-up polling
+            └─ agent_end
+       └─ finish_run         is_streaming=false, idle notification
+```
+
+`AgentEvent` delivery is: reduce into `AgentState` first, then publish. A
+subscriber that takes a snapshot on `message_end` therefore already sees the
+message in the transcript.
+
+## Public state and commands
+
+`AgentSnapshot` is the complete observable state, produced by the runtime and
+immutable for callers. Cloning it is cheap: the transcript is `Arc<Vec<Message>>`
+and is only copied when it changes (`Arc::make_mut`), so a frontend can refresh
+it on every event.
+
+`FrontendApi` is the only surface a frontend gets:
+
+```text
+snapshot()            subscribe()            subscribe_with_replay()
+prompt()              continue_run()         abort()             wait_for_idle()
+steer()               follow_up()            clear_steering_queue()
+clear_follow_up_queue()  clear_all_queues()  set_steering_mode()  set_follow_up_mode()
+set_model()           models()               providers()          set_thinking_level()
+credits()             extension_states()
+```
+
+There is deliberately no accessor for runtime internals, no way to mutate the
+transcript, and no handle to tasks or queues.
+
+## Events: ordering, concurrency, backpressure, cleanup
+
+* **One total order.** Emission is serialised by an async lock; sequence numbers
+  are assigned under the state lock. A run always emits `agent_start` before any
+  `turn_start`, `message_start` before `message_update`/`message_end` for the
+  same message, and `agent_end` last.
+* **Awaited dispatch.** Subscribers are served in registration order and the
+  emitter awaits each send, exactly like Pi's awaited listeners. A frontend can
+  never observe an event out of order.
+* **Backpressure that never drops.** Each subscriber has a bounded channel
+  (default 256). A slow subscriber slows the run instead of losing lifecycle
+  events. `subscribers.rs` proves this with a capacity of one.
+* **Replay.** The bus keeps a bounded journal (default 4096) with sequence
+  numbers. `subscribe_with_replay()` writes the journal into the new channel
+  before registering the subscriber, so a frontend started after extension
+  initialization still sees `Discovered … Active`.
+* **Cleanup.** Dropping a `Subscription` removes the subscriber on the next
+  emit; a send to a dropped receiver is detected and cleaned up the same way.
+
+## Extension lifecycle
+
+```text
+Discovered → Loading → Initializing → Registered → Active → ShuttingDown → Unloaded
+                 └────────────────────────────────→ Failed (isolated, rolled back)
+```
+
+* Initialization runs in registration order, one extension at a time, so a
+  single "current extension" slot attributes every registration.
+* A failing extension is marked `Failed` with its error, its registered
+  capabilities are rolled back, and the remaining extensions still initialize.
+  The harness keeps running.
+* A duplicate extension id is rejected **before** initialization; a duplicate
+  provider or frontend id fails registration and therefore that extension.
+* Shutdown runs in reverse order; failures there are recorded as `Failed`.
+* Lifecycle events are published on the same bus, so a frontend can show why a
+  provider is missing.
+
+The registry stores `Capability` values. Adding a category later (tools, storage,
+context providers, middleware, observability) means adding a variant and a slot;
+the agent loop does not change. `CapabilityKind` already names those categories
+and `register_capability` rejects the unimplemented ones with a precise error.
+
+## Design decisions
+
+1. **Providers own their protocol.** The core sees `CompletionRequest`,
+   `ProviderEvent` and `ModelInfo`. It never serializes a request, never parses
+   SSE, and has no endpoint knowledge.
+2. **Partial messages are shared, not recomputed.** Provider events carry
+   `Arc<AssistantMessage>` snapshots, mirroring Pi's `partial` field. Forwarding a
+   delta costs one refcount bump, and the core never accumulates provider
+   protocol details.
+3. **Model policy lives with the provider.** The provider decides its default
+   model (Command Code picks a verified-free one); the composition layer only
+   overrides it when the user asks. The TUI therefore works with any provider.
+4. **Prompt returns a `RunId`, not the final message.** A frontend's event loop
+   must stay responsive while a run streams, so the run executes in its own task
+   and completion is observed through `agent_end` / `wait_for_idle()`.
+5. **Unavailable is not zero.** `cache_write`, `reasoning`, `cost` and credits are
+   optional values end to end, so a provider that publishes no pricing can never
+   be displayed as free or as `$0`.
+6. **Transcript is the source of truth for the prompt and tools.** The leading
+   system message carries the prompt and the tool declarations; a changed tool
+   loadout is announced in a system message before the next request, as Pi does.
+7. **Hooks are optional trait objects.** `prepare_request`, `prepare_next_turn`,
+   `finish_turn`, `before_tool_call`, `after_tool_call` are implemented, because
+   they are part of Pi's loop control flow. `convert_to_llm` and
+   `transform_context` are documented as not applicable (our transcript is always
+   LLM-shaped, and compaction is out of scope).

@@ -1,0 +1,119 @@
+# own-harness
+
+A native Rust AI agent harness: a provider-agnostic runtime with a first-class
+extension system. Providers and user interfaces are **external extensions**, not
+part of the core. The runtime is a structural port of Pi's
+`@earendil-works/pi-agent-core`, reduced to the essential agent runtime — loop,
+observable state, events, tools, queues, cancellation — with the provider and
+frontend contracts moved out into the extension API.
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ app/own-harness          composition layer (the only crate that knows    │
+│                          both extensions)                                │
+└───────────────┬───────────────────────────────┬──────────────────────────┘
+                │                               │
+   ┌────────────▼─────────────┐     ┌───────────▼──────────────┐
+   │ extensions/              │     │ extensions/agent-tui     │
+   │ command-code-provider-   │     │ ratatui + crossterm      │
+   │ no-official (reqwest)    │     │ frontend only            │
+   └────────────┬─────────────┘     └───────────┬──────────────┘
+                │  both depend only on          │
+                └───────────────┬───────────────┘
+                     ┌──────────▼──────────┐
+                     │ crates/harness-api  │  public contract: state, events,
+                     │ (no I/O, no runtime)│  messages, provider + extension traits
+                     └──────────┬──────────┘
+                     ┌──────────▼──────────┐
+                     │ crates/harness-core │  agent loop, state, events, tools,
+                     │ (no providers, no   │  queues, cancellation, extension host
+                     │  TUI, no HTTP)      │
+                     └─────────────────────┘
+```
+
+The core has no dependency on `reqwest`, `eventsource-stream`, `ratatui` or
+`crossterm`, and never names an extension. `scripts/check.sh` fails the build if
+that ever changes.
+
+## Quick start
+
+```bash
+cargo build --workspace          # build everything
+cargo test --workspace           # 167 tests, no API key needed
+./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
+```
+
+Live use needs a Command Code key in the environment or in `.env` (which is
+gitignored):
+
+```env
+CMD_API_KEY=...
+# optional:
+# CMD_MODEL=recursive/flint-v1.0:free
+# CMD_ZDR=1
+# CMD_API_BASE=https://api.commandcode.ai
+# CMD_MODELS_URL=https://api.commandcode.ai/provider/v1/models
+# CMD_ALLOW_PAID=1
+```
+
+```bash
+./target/debug/own-harness --list-models           # catalog, with the cost class per model
+./target/debug/own-harness                        # terminal interface
+./target/debug/own-harness --no-tui --prompt "Reply with exactly: HARNESS_OK"
+./target/debug/own-harness --model command-code/recursive/flint-v1.0:free
+```
+
+The provider extension selects a **verified-free** model automatically. It
+refuses a model whose price the catalog does not publish unless
+`CMD_ALLOW_PAID=1` is set, and never falls back to a paid model silently.
+
+## What is implemented
+
+* **Agent core** — Pi's execution loop: prompt/continue, turns, streaming,
+  tool batches (sequential and parallel), steering and follow-up queues
+  (`all` / `one-at-a-time`), cancellation, five pipeline hooks, tool-loadout
+  announcements, truncated-output handling, and Pi's observable state model
+  (`systemPrompt`, `model`, `thinkingLevel`, `tools`, `messages`,
+  `isStreaming`, `streamingMessage`, `pendingToolCalls`, `errorMessage`) plus
+  usage, context metrics, credits, queues, and extension states.
+* **Event model** — `agent_start`, `agent_end`, `turn_start`, `turn_end`,
+  `message_start`, `message_update`, `message_end`, `tool_execution_start`,
+  `tool_execution_update`, `tool_execution_end`, and extension lifecycle events,
+  with one total order, awaited delivery, bounded backpressure that never drops
+  an event, a replay journal for late subscribers, and unsubscription.
+* **Extension system** — manifests, discovery, loading, initialization,
+  registration, active, shutdown in reverse order, unload, failure isolation,
+  rollback of a failed extension's registrations, duplicate detection, and a
+  capability registry that new categories can extend without touching the loop.
+* **Command Code provider** — live catalog discovery (no hardcoded models),
+  route selection per advertised endpoint for all three wire formats
+  (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
+  reasoning, tool calls, usage, errors and cancellation, ZDR header, and
+  free-model cost safety.
+* **Terminal frontend** — conversation, prompt line, and a status/metrics panel
+  (provider, model, status, tokens, cache, context, cost, credits) built purely
+  from public snapshots and events.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | crates, dependency rule, data flow, design decisions |
+| [docs/pi-mapping.md](docs/pi-mapping.md) | how Pi's states, events, loop, queues and hooks map to Rust |
+| [docs/extensions.md](docs/extensions.md) | writing an extension: contracts, lifecycle, worked example |
+| [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
+| [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
+| [docs/report.md](docs/report.md) | final report, including the zellij validation table |
+
+## Repository layout
+
+```text
+crates/harness-api/                        public contract
+crates/harness-core/                       runtime + extension host
+extensions/command-code-provider-no-official/   provider extension
+extensions/agent-tui/                      frontend extension
+app/own-harness/                           composition binary
+docs/                                      architecture, mapping, testing, report
+scripts/check.sh                           verification gate + boundary assertions
+scripts/e2e-zellij.sh                      real-terminal end-to-end validation
+```

@@ -1,0 +1,160 @@
+# Writing an extension
+
+An extension is a crate that depends on `harness-api` (and its own libraries) and
+is registered by the composition layer. It never depends on `harness-core` and
+the core never imports it.
+
+## 1. Implement the contract
+
+```rust
+use std::sync::Arc;
+use async_trait::async_trait;
+use harness_api::{
+    CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest,
+    HarnessExtension,
+};
+
+pub struct MyProvider;
+
+#[async_trait]
+impl HarnessExtension for MyProvider {
+    fn manifest(&self) -> ExtensionManifest {
+        ExtensionManifest::new(
+            "my-provider",              // id: lowercase, `-`/`_`/`.`
+            "My Provider",              // display name
+            "0.1.0",                    // version
+            "One sentence about it",
+        )
+        .with_capability(CapabilityKind::Provider)
+    }
+
+    async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+        // Build the client, read configuration, fetch the catalog…
+        context.register_provider(Arc::new(MyProviderImpl::new()?))?;
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+```
+
+`initialize` receives an `ExtensionContext` exposing only what an extension is
+allowed to do:
+
+```text
+context.extension_id      the id it registered under
+context.config            composition-supplied ExtensionConfig (typed getters)
+context.cancel            cancelled when the harness shuts down
+context.register_provider(Arc<dyn Provider>)
+context.register_frontend(Arc<dyn Frontend>)
+context.register_capability(Capability)   // forward-compatible slot
+```
+
+## 2. Register it
+
+Only the composition layer knows the extensions:
+
+```rust
+let harness = Harness::builder(HarnessConfig::default())
+    .extension(Arc::new(MyProvider::default()))
+    .extension(agent_tui::AgentTui::new())
+    .build()
+    .await?;
+harness.run().await?;      // runs the registered frontends
+harness.shutdown().await;  // reverse order, then drop
+```
+
+A failing `initialize` does not take the harness down: the extension is marked
+`Failed`, its registrations are rolled back, and the rest keep working. The TUI
+shows the failure and its message.
+
+## 3. Providers
+
+```rust
+#[async_trait]
+trait Provider: Send + Sync {
+    fn metadata(&self) -> ProviderMetadata;
+    async fn discover_models(&self, cancel: CancellationToken) -> Result<Vec<ModelInfo>, ProviderError>;
+    fn default_model(&self) -> Option<ModelId> { None }
+    async fn stream(&self, request: CompletionRequest, cancel: CancellationToken)
+        -> Result<ProviderStream, ProviderError>;
+    async fn account_credits(&self, cancel: CancellationToken) -> Option<AccountCredits> { None }
+    fn credits_capability(&self) -> CreditsCapability { CreditsCapability::Unavailable }
+}
+```
+
+Rules that matter:
+
+* `stream()` returns `Err` only for failures **before** generation starts (auth,
+  unknown model, HTTP 4xx). Everything after `Start` is encoded in the stream and
+  must end with exactly one `Done` or `Error`.
+* Honour `cancel`: race the request against it, and report an abort as
+  `StopReason::Aborted`. A provider that ignores the token entirely is still
+  cancelled by the runtime, but its HTTP request lingers until the connection
+  drops.
+* Fill `ModelInfo` honestly. If the catalog publishes no price, set
+  `pricing: None` and `cost_class: CostClass::Unknown`; leaving those out (rather
+  than claiming zero) is what keeps the UI from inventing a free model.
+* Emit `Arc<AssistantMessage>` partials that reflect the message so far. The
+  runtime forwards them; it never reconstructs provider output.
+* Model policy belongs here: `default_model()` is how a provider expresses "use
+  the verified-free model unless told otherwise".
+
+The Command Code extension is a full worked example, including three wire
+formats and SSE decoding (`extensions/command-code-provider-no-official/src`).
+
+## 4. Frontends
+
+```rust
+#[async_trait]
+trait Frontend: Send + Sync {
+    fn manifest(&self) -> FrontendManifest;
+    async fn run(&self, api: Arc<dyn FrontendApi>, cancel: CancellationToken)
+        -> Result<(), FrontendError>;
+}
+```
+
+`FrontendApi` is the whole surface: `snapshot()`, `subscribe()`,
+`subscribe_with_replay()`, `prompt()`, `continue_run()`, `steer()`,
+`follow_up()`, `abort()`, `wait_for_idle()`, the queue clears and modes,
+`set_model()`, `models()`, `providers()`, `set_thinking_level()`, `credits()`,
+`extension_states()`.
+
+Things a frontend must not do, and cannot:
+
+* mutate the transcript or the runtime's state (it only gets snapshots);
+* recompute token usage, context, cost or credits (they are in the snapshot);
+* reach into another extension (there is no path).
+
+`prompt()` returns as soon as the run is accepted; completion is observed through
+`agent_end` or `wait_for_idle()`. That is what keeps a UI responsive while the
+model streams.
+
+The `agent-tui` crate shows the pattern: bootstrap from `snapshot()` +
+`providers()`, subscribe with replay, `select!` over `crossterm`'s event stream,
+the subscription, and a tick, and re-read the snapshot after every event.
+
+## 5. Testing an extension
+
+Do not test it through the core. Test the extension's own contracts:
+
+* provider: encode requests against fixtures, decode SSE fixtures, assert usage,
+  errors and cancellation — `wiremock` is enough and needs no key;
+* frontend: implement `FrontendApi` as a mock runtime, feed snapshots and events,
+  and render into `ratatui::backend::TestBackend`;
+* extension lifecycle: implement `ExtensionRegistrar` yourself and assert what
+  `initialize` registers.
+
+`extensions/command-code-provider-no-official/tests/provider_integration.rs` and
+the `#[cfg(test)]` module in `extensions/agent-tui/src/lib.rs` are the reference
+implementations of those three patterns.
+
+## 6. Adding a new capability category later
+
+The registry stores a `Capability` enum (`#[non_exhaustive]`). Tools, storage
+backends, context providers, middleware and observability are already named in
+`CapabilityKind`; implementing one means adding a variant, a slot in the
+registry, and the consuming code — the agent loop keeps working against the same
+`dyn Provider` boundary it uses today.
