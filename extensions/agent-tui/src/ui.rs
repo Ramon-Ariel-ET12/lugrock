@@ -241,37 +241,80 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
     let rows = completion.candidates.len().min(COMPLETION_ROWS);
     let framed = look.design.surfaces().completion == Border::Rounded;
     let height = u16::try_from(rows).unwrap_or(8) + if framed { 2 } else { 1 };
-    // Half the terminal, so long paths fit; never wider than the screen allows.
-    let width = (input.width / 2)
-        .clamp(28, 72)
+    // Paths need half the terminal; commands carry a description, so they get
+    // more room. Neither is ever wider than the screen allows.
+    let commands = completion.kind == crate::app::CompletionKind::Command;
+    let preferred = if commands {
+        input.width * 2 / 3
+    } else {
+        input.width / 2
+    };
+    let width = preferred
+        .clamp(
+            if commands { 40 } else { 28 },
+            if commands { 96 } else { 72 },
+        )
         .min(input.width.saturating_sub(1).max(20));
     let y = input.y.saturating_sub(height);
     let area = Rect::new(input.x, y, width, height);
 
+    let popup_columns = usize::from(width);
+    // Descriptions line up in one column, sized to the longest visible command.
+    let value_column = completion
+        .candidates
+        .iter()
+        .take(rows)
+        .map(|candidate| candidate.value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let hint_start = 3 + value_column + 2;
     let items = completion
         .candidates
         .iter()
         .take(rows)
         .map(|candidate| {
-            let is_dir = candidate.ends_with('/');
-            let (glyph, role): (&str, Role) = if is_dir {
+            let is_command = candidate.value.starts_with('/');
+            let is_dir = candidate.value.ends_with('/');
+            let (glyph, role): (&str, Role) = if is_command {
+                (look.icons.of(Icon::Command), palette::role::PRIMARY)
+            } else if is_dir {
                 (look.icons.of(Icon::Folder), palette::role::PRIMARY)
             } else {
                 (look.icons.of(Icon::File), palette::role::MUTED)
             };
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(" ", look.style(palette::role::MUTED)),
                 Span::styled(format!("{glyph} "), look.style(role)),
-                Span::styled(candidate.clone(), look.style(palette::role::TEXT)),
-            ]))
+                Span::styled(candidate.value.clone(), look.style(palette::role::TEXT)),
+            ];
+            if let Some(hint) = &candidate.hint {
+                // The description starts at a stable column so the list reads as
+                // a table, and is clipped to the popup rather than overflowing.
+                let label = 1 + 2 + candidate.value.chars().count();
+                let column = hint_start.min(popup_columns.saturating_sub(4));
+                let room = popup_columns.saturating_sub(column + 1);
+                if room > 0 && column > label {
+                    spans.push(Span::raw(" ".repeat(column - label)));
+                    spans.push(Span::styled(
+                        hint.chars().take(room).collect::<String>(),
+                        look.style(palette::role::MUTED),
+                    ));
+                }
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect::<Vec<_>>();
 
     let hidden = completion.candidates.len().saturating_sub(rows);
-    let title = if hidden > 0 {
-        format!(" @path · {hidden} more ")
+    let label = if completion.kind == crate::app::CompletionKind::Command {
+        "/command"
     } else {
-        format!(" @path · {} · ⇥ complete ", completion.candidates.len())
+        "@path"
+    };
+    let title = if hidden > 0 {
+        format!(" {label} · {hidden} more ")
+    } else {
+        format!(" {label} · {} · ⇥ complete ", completion.candidates.len())
     };
     let mut list = List::new(items).highlight_style(
         Style::default()

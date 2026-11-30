@@ -24,6 +24,8 @@ pub enum Icon {
     Result,
     /// A failure.
     Error,
+    /// A slash command.
+    Command,
     /// A success.
     Check,
     /// A directory.
@@ -127,6 +129,7 @@ fn nerd(icon: Icon) -> &'static str {
         Icon::Tool => "\u{f0ad}",            // wrench
         Icon::Result => "\u{f105}",          // angle-right
         Icon::Error => "\u{f00d}",           // times
+        Icon::Command => "\u{f054}",         // chevron-right
         Icon::Check => "\u{f00c}",           // check
         Icon::Folder => "\u{f07b}",          // folder
         Icon::File => "\u{f15b}",            // file
@@ -161,6 +164,7 @@ fn ascii(icon: Icon) -> &'static str {
         Icon::Tool => "+",
         Icon::Result => "|",
         Icon::Error => "x",
+        Icon::Command => ">",
         Icon::Check => "v",
         Icon::Folder => "d",
         Icon::File => "f",
@@ -230,6 +234,7 @@ mod tests {
             Icon::Queued,
             Icon::Cwd,
             Icon::Keys,
+            Icon::Command,
         ] {
             let glyph = IconPack::Ascii.of(icon);
             assert_eq!(glyph.chars().count(), 1, "{icon:?} should be one character");

@@ -1259,10 +1259,13 @@ mod tests {
 
         assert_eq!(app.input.text(), "@src/");
         assert!(app.completion_open(), "the next level is offered");
-        assert_eq!(
-            app.completion.as_ref().map(|open| open.candidates.clone()),
-            Some(vec!["src/main.rs".to_string()])
-        );
+        let values = app.completion.as_ref().map(|open| {
+            open.candidates
+                .iter()
+                .map(|candidate| candidate.value.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(values, Some(vec!["src/main.rs".to_string()]));
     }
 
     #[tokio::test]
@@ -1378,6 +1381,93 @@ mod tests {
         let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
         let screen = render_ascii(&mut app, 100, 40);
         assert!(screen.contains("no tools registered"));
+    }
+
+    #[tokio::test]
+    async fn a_slash_opens_the_command_menu() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        type_text(&mut app, runtime.as_ref(), "/").await;
+
+        let open = app.completion.as_ref().expect("the menu is open");
+        assert_eq!(open.kind, app::CompletionKind::Command);
+        assert_eq!(
+            open.candidates
+                .iter()
+                .map(|candidate| candidate.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/help", "/quit", "/reload", "/tools"],
+        );
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(
+            screen.contains("/command · 4"),
+            "the menu has a header:\n{screen}"
+        );
+        assert!(screen.contains("re-run the extension lifecycle"));
+    }
+
+    #[tokio::test]
+    async fn tab_completes_a_command_and_enter_runs_it() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        type_text(&mut app, runtime.as_ref(), "/re").await;
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Tab,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("tab");
+        assert_eq!(app.input.text(), "/reload");
+        assert!(!app.completion_open(), "accepting closes the menu");
+
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("enter");
+        assert_eq!(runtime.reloads(), 1, "the completed command ran");
+    }
+
+    #[tokio::test]
+    async fn enter_runs_the_highlighted_command_without_tab() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+
+        type_text(&mut app, runtime.as_ref(), "/too").await;
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        )
+        .await
+        .expect("enter");
+
+        assert_eq!(app.input.text(), "", "the line is consumed");
+        let notice = app.notices.last().expect("a notice");
+        assert!(notice.contains("tool"), "the command ran: {notice}");
+        assert!(runtime.prompts().is_empty(), "a command is not a prompt");
+    }
+
+    #[tokio::test]
+    async fn a_command_menu_does_not_fire_on_plain_text() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        type_text(&mut app, runtime.as_ref(), "what /reload does").await;
+        assert!(!app.completion_open(), "a command is only at the start");
     }
 
     // ------------------------------------------------------------- design

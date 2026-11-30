@@ -382,6 +382,41 @@ else
     fail_screen
 fi
 
+# ------------------------------------------------------- command completion
+
+note "Opening the command menu"
+wait_idle 30
+type_text "/"
+if wait_for "/command" 10; then
+    if screen | grep -qF "/reload" && screen | grep -qF "re-run the extension lifecycle"; then
+        pass "Command menu" "a bare slash lists the commands with their descriptions"
+    else
+        fail "Command menu" "the list is there but the commands or descriptions are not"
+        fail_screen
+    fi
+else
+    fail "Command menu" "typing / did not open the command list"
+    fail_screen
+fi
+
+note "Completing and running a command"
+send_key "Ctrl u"
+type_text "/re"
+send_key "Tab"
+if screen | grep -qF "/reload"; then
+    pass "Command completion" "tab completed /re to /reload"
+else
+    fail "Command completion" "the command was not completed"
+    fail_screen
+fi
+press_enter
+if wait_for "reloaded" 30; then
+    pass "Command runs from the menu" "enter ran the completed command"
+else
+    fail "Command runs from the menu" "the command did not run"
+    fail_screen
+fi
+
 # -------------------------------------------------------------------- abort
 
 note "Aborting a running generation"

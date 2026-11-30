@@ -1,21 +1,78 @@
-//! `@path` completion for the prompt line.
+//! Completion for the prompt line: `@path` references and slash commands.
 //!
-//! Lists one directory level at a time, bounded and filtered: directories first,
-//! hidden entries only when the user already typed a dot, and build/vendor
-//! directories never.
+//! Paths list one directory level at a time, bounded and filtered: directories
+//! first, hidden entries only when the user already typed a dot, and
+//! build/vendor directories never. Commands list every command whose name
+//! matches what was typed after the slash, with its description as a hint.
 
 use std::path::Path;
 
 use crate::attach::SKIP_DIRS;
+use crate::command;
 
 /// Maximum number of candidates offered at once.
 pub const LIMIT: usize = 20;
+
+/// One completion candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// Text inserted when accepted (`app/`, `Cargo.toml`, `/reload`).
+    pub value: String,
+    /// Dimmed help text shown beside the value, when there is one.
+    pub hint: Option<String>,
+}
+
+impl Candidate {
+    /// A path candidate: no hint.
+    #[must_use]
+    pub fn path(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            hint: None,
+        }
+    }
+
+    /// A command candidate with its description.
+    #[must_use]
+    pub fn command(value: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            hint: Some(hint.into()),
+        }
+    }
+}
+
+/// Command candidates for the text typed after `/`.
+///
+/// Every command is offered when nothing is typed yet, so a lone `/` opens the
+/// list; matching is case-insensitive and prefers a name that starts with the
+/// typed prefix.
+#[must_use]
+pub fn command_candidates(typed: &str) -> Vec<Candidate> {
+    let needle = typed.to_lowercase();
+    let mut matches = command::COMMANDS
+        .iter()
+        .filter_map(|(name, description)| {
+            let lower = name.to_lowercase();
+            let body = lower.trim_start_matches('/');
+            if !needle.is_empty() && !body.starts_with(&needle) && !lower.contains(&needle) {
+                return None;
+            }
+            Some((!body.starts_with(&needle), lower, (*name, *description)))
+        })
+        .collect::<Vec<_>>();
+    matches.sort();
+    matches
+        .into_iter()
+        .map(|(_, _, (name, description))| Candidate::command(name, description))
+        .collect()
+}
 
 /// Completion candidates for the text typed after `@`.
 ///
 /// `typed` is what follows the `@`, for example `""`, `"app/"` or `"src/ma"`.
 #[must_use]
-pub fn candidates(root: &Path, typed: &str) -> Vec<String> {
+pub fn candidates(root: &Path, typed: &str) -> Vec<Candidate> {
     let (parent, prefix) = match typed.rfind('/') {
         Some(index) => typed.split_at(index + 1),
         None => ("", typed),
@@ -58,7 +115,7 @@ pub fn candidates(root: &Path, typed: &str) -> Vec<String> {
     matches.sort();
     matches
         .into_iter()
-        .map(|(_, _, path)| path)
+        .map(|(_, _, path)| Candidate::path(path))
         .take(LIMIT)
         .collect()
 }
@@ -84,37 +141,44 @@ mod tests {
         dir
     }
 
+    /// The candidate values, for concise assertions.
+    fn values(items: &[Candidate]) -> Vec<&str> {
+        items.iter().map(|item| item.value.as_str()).collect()
+    }
+
     #[test]
     fn top_level_lists_directories_first() {
         let dir = temp_dir("top");
         let items = candidates(&dir, "");
         assert_eq!(
-            items,
-            vec![
-                "app/".to_string(),
-                "Cargo.toml".to_string(),
-                "README.md".to_string()
-            ],
+            values(&items),
+            vec!["app/", "Cargo.toml", "README.md"],
             "directories first, ignored dirs skipped, hidden files hidden"
+        );
+        assert!(
+            items.iter().all(|item| item.hint.is_none()),
+            "paths carry no hint"
         );
     }
 
     #[test]
     fn prefix_filters_case_insensitively() {
         let dir = temp_dir("prefix");
-        assert_eq!(candidates(&dir, "cargo"), vec!["Cargo.toml".to_string()]);
-        assert_eq!(candidates(&dir, "CaR"), vec!["Cargo.toml".to_string()]);
+        assert_eq!(values(&candidates(&dir, "cargo")), vec!["Cargo.toml"]);
+        assert_eq!(values(&candidates(&dir, "CaR")), vec!["Cargo.toml"]);
     }
 
     #[test]
     fn a_trailing_slash_lists_the_next_level() {
         let dir = temp_dir("nested");
-        let items = candidates(&dir, "app/");
         assert_eq!(
-            items,
-            vec!["app/src/".to_string(), "app/Cargo.toml".to_string()]
+            values(&candidates(&dir, "app/")),
+            vec!["app/src/", "app/Cargo.toml"]
         );
-        assert_eq!(candidates(&dir, "app/src/"), vec!["app/src/main.rs"]);
+        assert_eq!(
+            values(&candidates(&dir, "app/src/")),
+            vec!["app/src/main.rs"]
+        );
     }
 
     #[test]
@@ -129,9 +193,45 @@ mod tests {
         assert!(
             candidates(&dir, "")
                 .iter()
-                .all(|item| !item.starts_with('.'))
+                .all(|item| !item.value.starts_with('.'))
         );
-        assert_eq!(candidates(&dir, ".h"), vec![".hidden".to_string()]);
+        assert_eq!(values(&candidates(&dir, ".h")), vec![".hidden"]);
+    }
+
+    #[test]
+    fn a_bare_slash_offers_every_command_with_its_description() {
+        let items = command_candidates("");
+        assert_eq!(
+            values(&items),
+            vec!["/help", "/quit", "/reload", "/tools"],
+            "every command, in name order"
+        );
+        let reload = items
+            .iter()
+            .find(|item| item.value == "/reload")
+            .expect("reload");
+        assert!(
+            reload
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("lifecycle")),
+            "the description is the hint: {reload:?}"
+        );
+    }
+
+    #[test]
+    fn command_prefixes_filter_and_prefer_a_prefix_match() {
+        assert_eq!(
+            values(&command_candidates("re")),
+            vec!["/reload"],
+            "prefix match"
+        );
+        assert_eq!(
+            values(&command_candidates("o")),
+            vec!["/reload", "/tools"],
+            "a substring match still shows, after prefix matches"
+        );
+        assert!(command_candidates("zzz").is_empty());
     }
 
     #[test]

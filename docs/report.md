@@ -137,13 +137,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   292 passed, 0 failed
+cargo test --workspace                                   298 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 6, `harness-core` 97 (18 unit + 79 integration
 across 11 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 109.
+integration), `tool-bash` 18, `agent-tui` 115.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -196,7 +196,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-760315
+Temporary session: harness-e2e-791919
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -242,17 +242,20 @@ Conversation rendering                     PASS answer rendered and the run sett
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Token accounting                           PASS input=1,021
-Context metrics                            PASS Context: 1,054 / 262,144 (0.40%)
+Context metrics                            PASS Context: 1,053 / 262,144 (0.40%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-lJd6dB/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-bCKOBu/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (244 ms)
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (103 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
 Reloaded tool result rendered              PASS the fresh result reached the screen
+Command menu                               PASS a bare slash lists the commands with their descriptions
+Command completion                         PASS tab completed /re to /reload
+Command runs from the menu                 PASS enter ran the completed command
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt streamed and settled after the abort
@@ -266,6 +269,9 @@ Session isolation                          PASS every pre-existing session survi
 * **TUI initialization / rendering**: the real binary in a 132×44 pty inside
   zellij; assertions are made on the dumped screen buffer. The landing panel
   also shows the registered tool (`tools bash`) and the active design.
+* **Command menu / completion**: a bare `/` opens the list with descriptions,
+  `⇥` fills `/re` → `/reload`, and enter runs the completed command (the reload
+  notice is the proof).
 * **Designs**: `claude` is what the E2E drives; `cards` and `/tools` are covered
   by render tests and by a manual live probe (framed transcript, "Yes, I have a
   bash tool available", `/tools` → `1 tool: bash (Bash)`, `--design bogus`

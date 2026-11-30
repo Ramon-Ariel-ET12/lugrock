@@ -47,8 +47,11 @@ providers.
 * **The prompt box takes three rows** in both designs; a terminal shorter than
   that falls back to the single-line prompt.
 * **The completion list is borderless in `claude`** (a header line over a
-  highlighted list) and framed in `cards`. It is one directory level deep, as
-  before; the design only changes how it looks.
+  highlighted list) and framed in `cards`. Paths stay one directory level deep;
+  commands complete only at the start of the line (a slash mid-sentence is plain
+  text). The design only changes how the list looks.
+* **A command menu turns enter into "run the highlighted command".** With `/re`
+  typed, enter runs `/reload`; the line is not sent as a prompt.
 * **No diff block yet.** The design supports any open block name, but no tool
   produces a diff, so nothing asks for a `diff` style.
 

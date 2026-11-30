@@ -109,20 +109,33 @@ impl Input {
     }
 }
 
-/// Open completion list for an `@path` token.
+/// What a completion list is completing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    /// An `@path` reference.
+    Path,
+    /// A slash command at the start of the line.
+    Command,
+}
+
+/// Open completion list: `@path` entries or slash commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
-    /// Candidate paths, directories with a trailing slash.
-    pub candidates: Vec<String>,
+    /// What is being completed.
+    pub kind: CompletionKind,
+    /// Candidates, in offer order.
+    pub candidates: Vec<completion::Candidate>,
     /// Index of the highlighted candidate.
     pub selected: usize,
 }
 
 impl Completion {
-    /// The highlighted candidate.
+    /// The highlighted candidate's value.
     #[must_use]
-    pub fn selected_path(&self) -> Option<&str> {
-        self.candidates.get(self.selected).map(String::as_str)
+    pub fn selected_value(&self) -> Option<&str> {
+        self.candidates
+            .get(self.selected)
+            .map(|candidate| candidate.value.as_str())
     }
 }
 
@@ -303,6 +316,16 @@ impl AppState {
                 Outcome::None
             }
             Action::Submit => {
+                // A command menu turns enter into "run the highlighted command";
+                // a path menu does not, because the attachment already works
+                // from the typed reference.
+                if self
+                    .completion
+                    .as_ref()
+                    .is_some_and(|open| open.kind == CompletionKind::Command)
+                {
+                    self.accept_completion();
+                }
                 // Submitting always ends completion: the list belongs to the line
                 // being edited, and a stale popup would sit over the transcript.
                 self.completion = None;
@@ -402,12 +425,24 @@ impl AppState {
     }
 
     /// Recomputes the completion list for the token under the cursor.
+    ///
+    /// A line that starts with `/` and holds no space yet completes commands; an
+    /// `@token` under the cursor completes paths.
     pub fn refresh_completion(&mut self) {
-        let Some((_, typed)) = self.reference_token() else {
+        let (kind, candidates) = if let Some(typed) = self.command_token() {
+            (
+                CompletionKind::Command,
+                completion::command_candidates(&typed),
+            )
+        } else if let Some((_, typed)) = self.reference_token() {
+            (
+                CompletionKind::Path,
+                completion::candidates(&self.root, &typed),
+            )
+        } else {
             self.completion = None;
             return;
         };
-        let candidates = completion::candidates(&self.root, &typed);
         if candidates.is_empty() {
             self.completion = None;
             return;
@@ -417,9 +452,23 @@ impl AppState {
             .as_ref()
             .map_or(0, |open| open.selected.min(candidates.len() - 1));
         self.completion = Some(Completion {
+            kind,
             candidates,
             selected,
         });
+    }
+
+    /// What was typed after `/` when the line is still a bare command name.
+    fn command_token(&self) -> Option<String> {
+        let text = self.input.text();
+        if !text.starts_with('/') || self.input.cursor() != text.chars().count() {
+            return None;
+        }
+        let rest = text.trim_start_matches('/');
+        if rest.contains(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.to_string())
     }
 
     /// True when a completion list is open.
@@ -445,22 +494,32 @@ impl AppState {
         true
     }
 
-    /// Inserts the highlighted candidate, replacing the typed token.
+    /// Inserts the highlighted candidate, replacing what was typed.
     ///
     /// Returns true when something was inserted. A directory keeps the list open
-    /// for the next level; a file closes it and adds a space.
+    /// for the next level; a file closes it and adds a space. A command replaces
+    /// the whole line.
     pub fn accept_completion(&mut self) -> bool {
+        let Some(kind) = self.completion.as_ref().map(|completion| completion.kind) else {
+            return false;
+        };
+        let Some(value) = self
+            .completion
+            .as_ref()
+            .and_then(|completion| completion.selected_value().map(str::to_string))
+        else {
+            return false;
+        };
+        if kind == CompletionKind::Command {
+            self.input.set(&value);
+            self.completion = None;
+            return true;
+        }
         let Some((start, _)) = self.reference_token() else {
             self.completion = None;
             return false;
         };
-        let Some(path) = self
-            .completion
-            .as_ref()
-            .and_then(|completion| completion.selected_path().map(str::to_string))
-        else {
-            return false;
-        };
+        let path = value;
         let end = self.input.cursor();
         let is_dir = path.ends_with('/');
         let replacement = if is_dir {

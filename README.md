@@ -145,7 +145,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 292 tests, no API key needed
+cargo test --workspace           # 298 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -210,9 +210,9 @@ refuses a model whose price the catalog does not publish unless
   frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
   single prompt line, and a metrics footer (provider, model, status, tokens,
   cache, context, cost, credits) built purely from public snapshots and events.
-  `@path` references attach files and directories (with bounded reads and a
-  completion popup), and slash commands cover `/reload`, `/tools`, `/help` and
-  `/quit`. The transcript is rendered through a design (`claude` markers by
+  `@path` references attach files and directories, and typing `/` opens a
+  command menu — both with completion (`⇥` fills, enter runs the highlighted
+  command); slash commands cover `/reload`, `/tools`, `/help` and `/quit`. The transcript is rendered through a design (`claude` markers by
   default, `cards` for framed blocks), selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.

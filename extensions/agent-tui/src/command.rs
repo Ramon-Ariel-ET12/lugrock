@@ -18,6 +18,18 @@ pub enum Command {
     Unknown(String),
 }
 
+/// Every command, with the one-line description shown in `/help` and in the
+/// completion list. The name is what the user types, including the slash.
+pub const COMMANDS: [(&str, &str); 4] = [
+    (
+        "/reload",
+        "re-run the extension lifecycle (shutdown, initialize, register)",
+    ),
+    ("/tools", "list the tools the model can call"),
+    ("/help", "show this list"),
+    ("/quit", "leave the interface"),
+];
+
 /// Lines of the `/help` output.
 pub const HELP_LINES: [&str; 5] = [
     "/reload   re-run the extension lifecycle (shutdown, initialize, register)",
