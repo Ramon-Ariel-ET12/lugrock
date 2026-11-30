@@ -113,6 +113,12 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   commands", and still did after a `/reload`. Sections merge by name (last wins,
   empty removes) across the transcript, so a reload replaces the guidance instead
   of stacking a second copy.
+* **Instructions and its own config directory**: `AGENTS.md` is discovered from
+  the config directory (`~/.config/own-harness`, `HARNESS_CONFIG_DIR` overrides)
+  and the working directory's ancestors, then delivered as a named prompt section
+  (32 KiB per file, 96 KiB total). Verified live: asked for the verification gate,
+  the model answered `./scripts/check.sh`, a line that exists only in this
+  repository's `AGENTS.md`.
 * **Pluggable designs**: the terminal frontend asks a `design::Design` trait to
   render each block and to own the prompt/completion chrome; `claude` (the
   default) keeps the icon-pack glyphs but reads like Claude Code — neutral
@@ -137,13 +143,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   298 passed, 0 failed
+cargo test --workspace                                   312 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 6, `harness-core` 97 (18 unit + 79 integration
-across 11 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 115.
+Test distribution: `harness-api` 6, `harness-core` 101 (18 unit + 83 integration
+across 12 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
+integration), `tool-bash` 18, `agent-tui` 117, `own-harness` 8.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -196,7 +202,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-791919
+Temporary session: harness-e2e-849288
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -227,6 +233,8 @@ Clean shutdown: PASS
 Full row list from that run:
 
 ```text
+Instructions listed                        PASS project  /home/ramon-ariel-et12/Projects/own-harness/AGENTS.md · 1904 
+Config directory                           PASS /home/ramon-ariel-et12/.config/own-harness
 Free model verified                        PASS recursive/flint-v1.0:free (catalog marks it free)
 TUI initialization                         PASS interface rendered
 Provider initialization                    PASS Command Code registered
@@ -241,22 +249,23 @@ Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
-Token accounting                           PASS input=1,021
-Context metrics                            PASS Context: 1,053 / 262,144 (0.40%)
+Token accounting                           PASS input=1,542
+Context metrics                            PASS Context: 1,601 / 262,144 (0.61%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
+Instructions reach the model               PASS it answered from AGENTS.md
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-bCKOBu/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-1gGnUN/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (103 ms)
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (248 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
 Reloaded tool result rendered              PASS the fresh result reached the screen
 Command menu                               PASS a bare slash lists the commands with their descriptions
-Command completion                         PASS tab completed /re to /reload
+Command completion                         PASS tab completed /too to /tools
 Command runs from the menu                 PASS enter ran the completed command
-Abort behavior                             PASS ctrl+c cancelled the stream
+Abort behavior                             PASS ctrl+c cancelled the run
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt streamed and settled after the abort
 Terminal rendering                         PASS no escape artefacts in the rendered screen
@@ -269,6 +278,10 @@ Session isolation                          PASS every pre-existing session survi
 * **TUI initialization / rendering**: the real binary in a 132×44 pty inside
   zellij; assertions are made on the dumped screen buffer. The landing panel
   also shows the registered tool (`tools bash`) and the active design.
+* **Instructions listed / reach the model**: `--list-instructions` names the
+  config directory and the project file (`AGENTS.md` · 1904 bytes), and a prompt
+  asking for the verification gate is answered `./scripts/check.sh` — a string
+  that exists only in this repository's `AGENTS.md`.
 * **Command menu / completion**: a bare `/` opens the list with descriptions,
   `⇥` fills `/re` → `/reload`, and enter runs the completed command (the reload
   notice is the proof).
@@ -317,13 +330,14 @@ Session isolation                          PASS every pre-existing session survi
   intact; the prompts that follow prove the harness still runs requests afterwards.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while
   `Status: Streaming`, then `error  Operation aborted` and `Status: Error`.
-* **Post-abort recovery**: a second prompt streamed and settled afterwards. The
-  check asserts state transitions rather than a count of a marker: the aborted
-  turn's output can scroll an earlier answer off the screen, and a stale match
-  would pass the row without a new turn. The interface also hands a message
-  typed while an aborted run is still settling to `prompt` first (falling back to
-  steering only when the run refuses), because a steer posted into a dead run
-  would sit in a queue nothing drains.
+* **Abort / post-abort recovery**: Ctrl+C is sent one second after the prompt,
+  not while polling for `Status: Streaming` — a fast model can finish a short
+  answer between the poll and the key, and aborting during connect is supported
+  anyway. The recovery row asserts state transitions rather than a count of a
+  marker, because the aborted turn's output can scroll an earlier answer off the
+  screen. The interface also hands a message typed while an aborted run is still
+  settling back to the line with a notice, instead of steering it into a run with
+  no drain point left.
 * **Clean shutdown**: after `Ctrl+Q` the pane returned to a usable shell that
   accepted and ran `echo CLEAN_EXIT`.
 * **Session isolation**: every session that existed before the run still existed

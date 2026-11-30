@@ -175,6 +175,8 @@ pub struct AppState {
     pub palette: ColorPalette,
     /// Presentation design the interface renders through.
     pub design: Arc<dyn Design>,
+    /// Instruction files loaded into the prompt, shown in the landing panel.
+    pub instructions: Vec<String>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -204,6 +206,7 @@ impl AppState {
             icons: IconPack::from_env(),
             palette: ColorPalette::from_env(),
             design: design::from_env(),
+            instructions: Vec::new(),
             snapshot,
             input: Input::default(),
             scroll: usize::MAX,

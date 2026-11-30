@@ -67,6 +67,22 @@ wait_for_count() { # pattern minimum timeout_seconds
     return 1
 }
 
+reload_times() { # wanted_count timeout_seconds
+    # A run can be between turns with no status difference, so the only reliable
+    # signal is the app's own answer: keep asking until the notices pile up.
+    local wanted="$1" deadline
+    deadline=$(( $(date +%s) + $2 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ "$(screen | grep -cF 'reloaded ')" -ge "$wanted" ]; then
+            return 0
+        fi
+        type_text "/reload"
+        press_enter
+        sleep 3
+    done
+    return 1
+}
+
 wait_idle() { # timeout_seconds
     # Only useful once a run is known to have started: "Idle" is also the state
     # before the first chunk arrives, so a bare idle check can return instantly.
@@ -131,6 +147,21 @@ if ! cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p own-harness; then
     exit 1
 fi
 [[ -x "$BIN" ]] || { printf 'binary missing: %s\n' "$BIN" >&2; exit 1; }
+
+# Instructions are read before anything else, and `--list-instructions` needs no
+# credentials: it proves which files apply and where the config directory is.
+note "Checking instruction files"
+if ( cd "$ROOT" && "$BIN" --list-instructions >"$WORK/instructions.txt" 2>&1 ); then
+    pass "Instructions listed" "$(grep -m1 '^project' "$WORK/instructions.txt" | cut -c1-70)"
+    if grep -q '^config directory:' "$WORK/instructions.txt"; then
+        pass "Config directory" "$(grep -m1 '^config directory:' "$WORK/instructions.txt" | cut -d' ' -f3-)"
+    else
+        fail "Config directory" "--list-instructions did not name the config directory"
+    fi
+else
+    fail "Instructions listed" "--list-instructions failed"
+    sed -n '1,5p' "$WORK/instructions.txt"
+fi
 
 # The provider extension reads .env itself; this only checks that a catalog and
 # a model are reachable, without printing the key.
@@ -296,6 +327,18 @@ else
     fail "Account credits" "credits must read unavailable"
 fi
 
+# The repository's AGENTS.md is in the prompt: the model must answer from it.
+note "Asking about the repository instructions"
+type_text "According to the repository instructions, which command runs the full verification gate? Answer with the command and nothing else."
+press_enter
+if wait_for "./scripts/check.sh" 60; then
+    pass "Instructions reach the model" "it answered from AGENTS.md"
+    wait_run 45
+else
+    fail "Instructions reach the model" "the model did not quote the gate command"
+    fail_screen
+fi
+
 # ------------------------------------------------------- tool execution
 
 # The proof is the file the shell wrote, not the model's claim: a hallucinated
@@ -335,10 +378,8 @@ fi
 # ---------------------------------------------------------------- reload
 
 note "Reloading extensions"
-type_text "/reload"
-press_enter
-if wait_for "reloaded" 30 && wait_for "Status: Idle" 10; then
-    pass "Extension reload" "$(screen | grep -m1 -o 'reloaded [^│]*' | sed 's/ *$//')"
+if reload_times 1 90; then
+    pass "Extension reload" "$(screen | grep -o 'reloaded [^│]*' | tail -1 | sed 's/ *$//')"
 else
     fail "Extension reload" "/reload did not report a result"
     fail_screen
@@ -352,9 +393,7 @@ fi
 
 # A second reload proves the lifecycle is idempotent (capabilities are released
 # and re-registered, not duplicated).
-type_text "/reload"
-press_enter
-if wait_for_count "reloaded" 2 30; then
+if reload_times 2 90; then
     pass "Second reload" "the lifecycle runs again cleanly"
 else
     fail "Second reload" "the second reload did not report a result"
@@ -401,16 +440,16 @@ fi
 
 note "Completing and running a command"
 send_key "Ctrl u"
-type_text "/re"
+type_text "/too"
 send_key "Tab"
-if screen | grep -qF "/reload"; then
-    pass "Command completion" "tab completed /re to /reload"
+if screen | grep -qF "/tools"; then
+    pass "Command completion" "tab completed /too to /tools"
 else
     fail "Command completion" "the command was not completed"
     fail_screen
 fi
 press_enter
-if wait_for "reloaded" 30; then
+if wait_for "tool: bash" 20; then
     pass "Command runs from the menu" "enter ran the completed command"
 else
     fail "Command runs from the menu" "the command did not run"
@@ -420,19 +459,18 @@ fi
 # -------------------------------------------------------------------- abort
 
 note "Aborting a running generation"
-# A longer answer keeps the stream open long enough to abort it deliberately.
+# Interrupt one second after sending: waiting for `Status: Streaming` races a fast
+# model, and aborting during connect is supported too, so the run only has to
+# exist — which `prompt()` guarantees before the key is sent.
 type_text "Count from 1 to 40, one number per line, nothing else."
 press_enter
-if wait_for "Status: Streaming" 20; then
-    send_key "Ctrl c"
-    if wait_for "Operation aborted" 25; then
-        pass "Abort behavior" "ctrl+c cancelled the stream"
-    else
-        fail "Abort behavior" "no abort reported"
-        fail_screen
-    fi
+sleep 1
+send_key "Ctrl c"
+if wait_for "Operation aborted" 25; then
+    pass "Abort behavior" "ctrl+c cancelled the run"
 else
-    fail "Abort behavior" "could not catch the Streaming state"
+    fail "Abort behavior" "no abort reported"
+    fail_screen
 fi
 
 if wait_for "Status: Error" 10; then

@@ -102,6 +102,18 @@ impl AgentState {
         Arc::make_mut(&mut self.messages).push(message);
     }
 
+    /// Adds or replaces a named prompt section on the leading system message.
+    ///
+    /// Sections are how a composition layer contributes instructions without
+    /// editing the user's system prompt: the model reads them as part of the
+    /// prompt, and a later message can replace one by name.
+    pub fn set_prompt_section(&mut self, name: impl Into<String>, text: impl Into<String>) {
+        let messages = Arc::make_mut(&mut self.messages);
+        if let Some(Message::System(leading)) = messages.first_mut() {
+            leading.sections.insert(name.into(), text.into());
+        }
+    }
+
     /// Replaces the last message, copying the transcript only when it is shared.
     pub fn replace_last_message(&mut self, message: Message) {
         let messages = Arc::make_mut(&mut self.messages);

@@ -55,6 +55,18 @@ providers.
 * **No diff block yet.** The design supports any open block name, but no tool
   produces a diff, so nothing asks for a `diff` style.
 
+## Instructions
+
+* **`AGENTS.md` is read at startup**, from the harness config directory and the
+  working directory's ancestors, capped at 32 KiB per file and 96 KiB total. A
+  `/reload` re-runs extensions, not the instruction scan; edit the files and
+  restart to change them.
+* **No per-subdirectory instructions mid-session.** The chain is computed once for
+  the working directory; a file in a directory the agent later visits is not
+  pulled in automatically.
+* **The config directory holds only `AGENTS.md` for now**; the theme/palette
+  loader that will live beside it is not built yet.
+
 ## Input timing
 
 * **A prompt typed while a run is genuinely working becomes a steering message**

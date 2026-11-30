@@ -4,6 +4,8 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+
+mod instructions;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +16,9 @@ use harness_core::{Harness, HarnessBuilder, HarnessConfig};
 /// Terminal agent harness with the Command Code provider and TUI extensions.
 #[derive(Debug, Parser)]
 #[command(name = "own-harness", version, about)]
+// The flags are independent switches a CLI is expected to have; a state machine
+// would be worse for the caller.
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     /// Model to select, as `provider/model` (default: the provider's verified-free model).
     #[arg(long)]
@@ -51,6 +56,14 @@ struct Args {
     #[arg(long, value_name = "DESIGN")]
     design: Option<String>,
 
+    /// Do not load `AGENTS.md` instructions into the prompt.
+    #[arg(long)]
+    no_instructions: bool,
+
+    /// Print the instruction files that apply here and exit.
+    #[arg(long)]
+    list_instructions: bool,
+
     /// Do not load a `.env` file from the working directory.
     #[arg(long)]
     no_dotenv: bool,
@@ -74,6 +87,53 @@ async fn main() -> Result<()> {
     if let Some(prompt) = &args.system_prompt {
         config.system_prompt.clone_from(prompt);
     }
+
+    // Instructions are the composition layer's job: the core takes named prompt
+    // sections and does no file I/O of its own.
+    let working_dir = std::env::current_dir().context("reading the working directory")?;
+    let config_dir = instructions::config_dir();
+    let instruction_files = if args.no_instructions {
+        Vec::new()
+    } else {
+        instructions::discover(&working_dir, &config_dir)
+    };
+    if args.list_instructions {
+        println!("config directory: {}", config_dir.display());
+        if instruction_files.is_empty() {
+            println!("no AGENTS.md applies to {}", working_dir.display());
+        }
+        for file in &instruction_files {
+            let scope = if file.global { "global" } else { "project" };
+            let truncated = if file.truncated_bytes > 0 {
+                format!(" ({} bytes left out)", file.truncated_bytes)
+            } else {
+                String::new()
+            };
+            println!(
+                "{scope:<8} {} · {} bytes{truncated}",
+                file.path.display(),
+                file.content.len()
+            );
+        }
+        return Ok(());
+    }
+    let instruction_names = instruction_files
+        .iter()
+        .map(|file| instructions::display_path(&file.path, &working_dir))
+        .collect::<Vec<_>>();
+    if let Some(section) = instructions::section(&instruction_files) {
+        tracing::info!(
+            files = ?instruction_files
+                .iter()
+                .map(|file| file.path.display().to_string())
+                .collect::<Vec<_>>(),
+            config_dir = %config_dir.display(),
+            "instruction files loaded"
+        );
+        config
+            .prompt_sections
+            .insert(instructions::SECTION.to_string(), section);
+    }
     config.thinking_level = args
         .thinking
         .parse::<ThinkingLevel>()
@@ -95,7 +155,7 @@ async fn main() -> Result<()> {
         })?),
         None => None,
     };
-    let harness = compose(config, icons, design)
+    let harness = compose(config, icons, design, instruction_names)
         .await
         .context("the harness could not start")?;
 
@@ -120,6 +180,7 @@ async fn compose(
     config: HarnessConfig,
     icons: Option<agent_tui::icons::IconPack>,
     design: Option<Arc<dyn agent_tui::design::Design>>,
+    instructions: Vec<String>,
 ) -> Result<Harness> {
     let builder: HarnessBuilder = Harness::builder(config);
 
@@ -145,6 +206,7 @@ async fn compose(
     let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
         icons,
         design,
+        instructions,
         ..agent_tui::TuiConfig::default()
     });
     let harness = builder

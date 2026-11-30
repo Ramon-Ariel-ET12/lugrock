@@ -172,6 +172,19 @@ composition layer's own list first, then whatever the live extensions registered
 deduplicated by name. A tool's identity is its name — the loop looks tools up by
 the name the model called and never learns which extension supplied it.
 
+### Instructions and the config directory
+
+The core does no file I/O, so `AGENTS.md` belongs to the composition layer. It
+discovers the files (global first from the harness config directory
+`~/.config/own-harness`, then the working directory's ancestors, outermost to
+nearest), caps each at 32 KiB and the total at 96 KiB, and hands the result to
+the runtime as a named prompt section through `HarnessConfig::prompt_sections`.
+`AgentState::set_prompt_section` writes it onto the leading system message, where
+it sits beside the runtime's own `tools` section; a later system message can
+replace a section by name, which is how the tool guidance stays current. Because
+the instructions are part of the transcript, a `/reload` keeps them (the files are
+read at startup; edit and restart to change them).
+
 ### Presentation designs
 
 The frontend layer is split from presentation on purpose. `agent-tui` owns state,

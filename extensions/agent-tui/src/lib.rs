@@ -55,6 +55,9 @@ pub struct TuiConfig {
     pub palette: Option<palette::ColorPalette>,
     /// Presentation design; defaults to `HARNESS_DESIGN` or `claude`.
     pub design: Option<std::sync::Arc<dyn design::Design>>,
+    /// Instruction files the composition layer loaded into the prompt, for the
+    /// landing panel. The interface never reads them itself.
+    pub instructions: Vec<String>,
 }
 
 impl Default for TuiConfig {
@@ -65,6 +68,7 @@ impl Default for TuiConfig {
             icons: None,
             palette: None,
             design: None,
+            instructions: Vec::new(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl AgentTui {
         if let Some(design) = self.config.design.clone() {
             app.design = design;
         }
+        app.instructions = self.config.instructions.clone();
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -1373,6 +1378,26 @@ mod tests {
             screen.contains("design claude"),
             "the active design is visible before the first prompt:\n{screen}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_landing_panel_lists_the_instruction_files() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        app.instructions = vec!["AGENTS.md".to_string(), "~/crate/AGENTS.md".to_string()];
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(
+            screen.contains("instructions AGENTS.md, ~/crate/AGENTS.md"),
+            "the loaded files are visible before the first prompt:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_instruction_line_when_nothing_was_loaded() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(!screen.contains("instructions "), "{screen}");
     }
 
     #[tokio::test]

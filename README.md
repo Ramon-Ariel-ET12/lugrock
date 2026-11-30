@@ -64,6 +64,28 @@ One call is one `bash -c` invocation with stdin closed, `PAGER=cat` and
 head-and-tail (the middle is elided with a byte count), the child is killed on
 timeout or abort, and a non-zero exit code is reported in the result.
 
+## Instructions and configuration
+
+The harness reads `AGENTS.md` the way an agent should: global rules from its own
+config directory, then every `AGENTS.md` from the outermost ancestor of the
+working directory down to it, so a repository file applies from any subdirectory.
+
+```bash
+~/.config/own-harness/AGENTS.md     # global rules (XDG; HARNESS_CONFIG_DIR overrides)
+<repo>/AGENTS.md                    # project rules; nearer files win
+```
+
+```bash
+./target/debug/own-harness --list-instructions   # what applies here, and where the config dir is
+./target/debug/own-harness --no-instructions     # start without them
+```
+
+The files become one `instructions` prompt section (the same named-section
+mechanism that carries the tool list), capped at 32 KiB per file and 96 KiB in
+total, so a huge file cannot crowd out the conversation. The config directory is
+the harness's own (`~/.config/own-harness` by default); themes and other user
+settings will live there next to the global `AGENTS.md`.
+
 ## Designs
 
 The frontend is **design-agnostic**: it hands one block of conversation (a user
@@ -145,7 +167,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 298 tests, no API key needed
+cargo test --workspace           # 312 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 

@@ -813,6 +813,12 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
                 .join(", ")
         )
     };
+    if !app.instructions.is_empty() {
+        item(
+            &mut lines,
+            &format!("instructions {}", app.instructions.join(", ")),
+        );
+    }
     item(
         &mut lines,
         &format!(

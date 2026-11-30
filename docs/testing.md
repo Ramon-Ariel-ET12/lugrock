@@ -1,6 +1,6 @@
 # Testing
 
-298 tests, no API key required. Live validation is separate and explicit.
+312 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -30,7 +30,7 @@ appears anywhere.
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers.
 
-### `harness-core` (97)
+### `harness-core` (101)
 
 | File | What it proves |
 |---|---|
@@ -47,8 +47,15 @@ cost availability, model ids, content helpers.
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
 | `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
+| `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
+
+### `own-harness` (8)
+
+| File | What it proves |
+|---|---|
+| `src/instructions.rs` (8) | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
 
 ### `command-code-provider-no-official` (62)
 
@@ -64,7 +71,7 @@ cost availability, model ids, content helpers.
 | `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
 | `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
 
-### `agent-tui` (115)
+### `agent-tui` (117)
 
 | Module | What it proves |
 |---|---|
@@ -79,7 +86,7 @@ cost availability, model ids, content helpers.
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (8) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound; a bare slash offers every command with its description, and command prefixes filter with prefix matches first |
 | `command.rs` (3) | `/reload`, `/tools`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (42) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing |
+| `lib.rs` (44) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing |
 
 ## Live smoke (needs credentials)
 
@@ -128,11 +135,19 @@ What it does:
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
 
+The reload rows retry `/reload` until the app reports success: a run can be
+between turns with the status line reading `Idle`, so the script trusts the
+app's own answer (a growing notice count) instead of the status text.
+
 `--design cards` and `/tools` are covered by render tests (`agent-tui`) and by a
 manual live probe on a real terminal: the framed transcript, "Yes, I have a bash
 tool available for running shell commands", `/tools` → `1 tool: bash (Bash)`, a
 working tool call, `--design bogus` refused at startup, and the same tool
 knowledge after `/reload`.
+
+Instruction rows: `--list-instructions` names the config directory and the
+project file, and a prompt asking for the verification gate is answered from
+`AGENTS.md` (`./scripts/check.sh`) — proof the instructions reached the model.
 
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing

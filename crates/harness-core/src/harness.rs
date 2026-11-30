@@ -42,6 +42,11 @@ pub struct HarnessConfig {
     pub session_id: Option<String>,
     /// Pipeline hooks.
     pub hooks: AgentHooks,
+    /// Named prompt sections supplied by the composition layer, such as project
+    /// instructions read from `AGENTS.md`. They are merged into the leading
+    /// system message; the core does no file I/O, so where they come from is the
+    /// composition layer's decision.
+    pub prompt_sections: BTreeMap<String, String>,
     /// Per-extension configuration values.
     pub extension_configs: BTreeMap<String, ExtensionConfig>,
     /// Event channel capacity per subscriber.
@@ -77,6 +82,7 @@ impl Default for HarnessConfig {
             max_output_tokens: None,
             session_id: None,
             hooks: AgentHooks::default(),
+            prompt_sections: BTreeMap::new(),
             extension_configs: BTreeMap::new(),
             event_capacity: 256,
             journal_capacity: 4096,
@@ -154,11 +160,14 @@ impl HarnessBuilder {
         extensions.start().await;
         let tools = merged_tools(&self.config.tools, &extensions.tools());
 
-        let state = AgentState::new(
+        let mut state = AgentState::new(
             self.config.system_prompt.clone(),
             tools.clone(),
             self.config.thinking_level,
         );
+        for (name, text) in &self.config.prompt_sections {
+            state.set_prompt_section(name.clone(), text.clone());
+        }
         let agent = Agent::new(
             state,
             bus,
