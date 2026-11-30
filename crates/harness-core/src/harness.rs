@@ -148,9 +148,15 @@ impl HarnessBuilder {
             event_capacity: self.config.event_capacity,
             journal_capacity: self.config.journal_capacity,
         };
+        // Extensions register tools during initialize, so start them before the
+        // state is built: the leading system message then declares the full set
+        // instead of announcing it as a delta on the first request.
+        extensions.start().await;
+        let tools = merged_tools(&self.config.tools, &extensions.tools());
+
         let state = AgentState::new(
             self.config.system_prompt.clone(),
-            self.config.tools.clone(),
+            tools.clone(),
             self.config.thinking_level,
         );
         let agent = Agent::new(
@@ -163,8 +169,6 @@ impl HarnessBuilder {
             self.config.steering_mode,
             self.config.follow_up_mode,
         );
-
-        extensions.start().await;
 
         if let Some(model) = registry.default_model().await {
             tracing::info!(
@@ -182,6 +186,7 @@ impl HarnessBuilder {
             agent,
             registry,
             extensions,
+            base_tools: self.config.tools,
             cancel,
         });
         refresh_credits(&inner).await;
@@ -193,7 +198,29 @@ struct Inner {
     agent: Arc<Agent>,
     registry: Arc<ProviderRegistry>,
     extensions: Arc<ExtensionHost>,
+    /// Tools supplied by the composition layer, kept across reloads.
+    base_tools: Vec<Arc<dyn Tool>>,
     cancel: CancellationToken,
+}
+
+/// Composition tools first, then extension tools, deduplicated by name.
+///
+/// Registration already rejects a duplicate name between extensions; a
+/// composition tool and an extension tool can still collide, and there the
+/// composition layer wins because it is the more specific choice.
+fn merged_tools(base: &[Arc<dyn Tool>], extensions: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
+    let mut tools = base.to_vec();
+    for tool in extensions {
+        let name = tool.descriptor().name;
+        if tools
+            .iter()
+            .any(|existing| existing.descriptor().name == name)
+        {
+            continue;
+        }
+        tools.push(tool.clone());
+    }
+    tools
 }
 
 /// A running harness: the runtime plus its extensions.
@@ -367,6 +394,21 @@ impl Harness {
     }
 }
 
+/// Re-applies the tool set after the extensions were reloaded.
+///
+/// The state diffs the new set against what the transcript declared, so the next
+/// request carries a delta system message; nothing is wasted when the set is
+/// unchanged.
+fn refresh_tools(inner: &Arc<Inner>) {
+    let tools = merged_tools(&inner.base_tools, &inner.extensions.tools());
+    let names = tools
+        .iter()
+        .map(|tool| tool.descriptor().name)
+        .collect::<Vec<_>>();
+    inner.agent.set_tools(tools);
+    tracing::info!(tools = ?names, "tool set after reload");
+}
+
 /// Re-runs the extension lifecycle and re-resolves the model.
 ///
 /// Refused while a run is active: swapping providers mid-stream would break the
@@ -380,6 +422,7 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     let previous = inner.agent.snapshot().model;
 
     inner.extensions.reload().await;
+    refresh_tools(inner);
 
     let model = match previous {
         Some(previous) => match inner.registry.find_model(&previous.id).await {
@@ -399,6 +442,7 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     let report = harness_api::ReloadReport {
         extensions: inner.extensions.states(),
         models: inner.registry.models().await,
+        tools: inner.agent.snapshot().tools,
         model,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
@@ -406,6 +450,7 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
         active = report.active_count(),
         failed = report.failures().len(),
         models = report.models.len(),
+        tools = report.tools.len(),
         model = report
             .model
             .as_ref()

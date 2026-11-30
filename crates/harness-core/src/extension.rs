@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use harness_api::{
     Capability, ExtensionConfig, ExtensionContext, ExtensionError, ExtensionEvent,
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend,
-    FrontendManifest, HarnessEvent, HarnessExtension, Provider,
+    FrontendManifest, HarnessEvent, HarnessExtension, Provider, Tool,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +38,7 @@ struct CapabilityRecord {
 pub struct Registrar {
     registry: Arc<ProviderRegistry>,
     frontends: Mutex<Vec<Arc<dyn Frontend>>>,
+    tools: Mutex<Vec<Arc<dyn Tool>>>,
     capabilities: Mutex<Vec<CapabilityRecord>>,
     active: Mutex<Option<String>>,
 }
@@ -57,6 +58,7 @@ impl Registrar {
         Self {
             registry,
             frontends: Mutex::new(Vec::new()),
+            tools: Mutex::new(Vec::new()),
             capabilities: Mutex::new(Vec::new()),
             active: Mutex::new(None),
         }
@@ -105,6 +107,11 @@ impl Registrar {
                     self.lock_frontends()
                         .retain(|existing| existing.manifest().id != id);
                 }
+                Capability::Tool(tool) => {
+                    let name = tool.descriptor().name;
+                    self.lock_tools()
+                        .retain(|existing| existing.descriptor().name != name);
+                }
                 _ => {}
             }
         }
@@ -115,6 +122,12 @@ impl Registrar {
     #[must_use]
     pub fn frontends(&self) -> Vec<Arc<dyn Frontend>> {
         self.lock_frontends().clone()
+    }
+
+    /// Every registered tool, in registration order.
+    #[must_use]
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.lock_tools().clone()
     }
 
     /// Capabilities registered by one extension.
@@ -135,6 +148,12 @@ impl Registrar {
 
     fn lock_frontends(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Frontend>>> {
         self.frontends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_tools(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Tool>>> {
+        self.tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -169,10 +188,31 @@ impl ExtensionRegistrar for Registrar {
         Ok(())
     }
 
+    fn register_tool(&self, tool: Arc<dyn Tool>) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let name = tool.descriptor().name;
+        if name.trim().is_empty() {
+            return Err(ExtensionError::InvalidManifest(
+                "a tool needs a non-empty name".into(),
+            ));
+        }
+        if self
+            .lock_tools()
+            .iter()
+            .any(|existing| existing.descriptor().name == name)
+        {
+            return Err(ExtensionError::DuplicateTool { name });
+        }
+        self.lock_tools().push(tool.clone());
+        self.record(extension_id, Capability::Tool(tool));
+        Ok(())
+    }
+
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         match capability {
             Capability::Provider(provider) => self.register_provider(provider),
             Capability::Frontend(frontend) => self.register_frontend(frontend),
+            Capability::Tool(tool) => self.register_tool(tool),
             other => Err(ExtensionError::Registration(format!(
                 "capability kind `{}` is not supported yet",
                 other.kind()
@@ -236,6 +276,12 @@ impl ExtensionHost {
     #[must_use]
     pub fn states(&self) -> Vec<ExtensionState> {
         self.lock_states().clone()
+    }
+
+    /// Every tool registered by a live extension.
+    #[must_use]
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.registrar.tools()
     }
 
     /// The registrar extensions registered through.

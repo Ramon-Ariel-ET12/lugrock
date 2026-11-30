@@ -124,12 +124,17 @@ async fn compose(
         }
     };
 
+    // Tools are extensions too: this one contributes `bash`, and another
+    // extension could contribute `web_search` or `ask_user` the same way.
+    let tools = tool_bash::BashToolsExtension::from_env();
+
     let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
         icons,
         ..agent_tui::TuiConfig::default()
     });
     let harness = builder
         .extension(provider)
+        .extension(tools)
         .extension(frontend)
         .build()
         .await

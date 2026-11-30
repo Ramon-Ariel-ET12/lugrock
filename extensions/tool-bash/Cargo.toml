@@ -1,0 +1,18 @@
+[package]
+name = "tool-bash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bash tool extension: a shell the model can run commands in"
+
+[dependencies]
+async-trait.workspace = true
+harness-api.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "rt"] }
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread", "time"] }

@@ -48,9 +48,10 @@ assert_absent() { # crate forbidden...
 assert_absent harness-core reqwest eventsource-stream ratatui crossterm command-code-provider-no-official agent-tui
 assert_absent harness-api harness-core reqwest ratatui crossterm
 assert_absent agent-tui harness-core reqwest command-code-provider-no-official
-assert_absent command-code-provider-no-official harness-core ratatui crossterm agent-tui
+assert_absent command-code-provider-no-official harness-core ratatui crossterm agent-tui tool-bash
+assert_absent tool-bash harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui
 
-if grep -rInE "command_code_provider_no_official|agent_tui" crates/ >/dev/null 2>&1; then
+if grep -rInE "command_code_provider_no_official|tool_bash|agent_tui" crates/ >/dev/null 2>&1; then
     fail "the harness sources must not name an extension"
 fi
 printf '  %-42s clean\n' "no extension names in crates/"

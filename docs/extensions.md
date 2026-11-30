@@ -49,6 +49,7 @@ context.config            composition-supplied ExtensionConfig (typed getters)
 context.cancel            cancelled when the harness shuts down
 context.register_provider(Arc<dyn Provider>)
 context.register_frontend(Arc<dyn Frontend>)
+context.register_tool(Arc<dyn Tool>)
 context.register_capability(Capability)   // forward-compatible slot
 ```
 
@@ -122,6 +123,65 @@ For the Command Code extension that is exactly the useful behaviour: the catalog
 is re-fetched, so new models appear and a changed `CMD_MODEL`/`CMD_API_KEY` takes
 effect, all without restarting the process.
 
+## 3b. Tools
+
+A tool is one executable the model can call. It declares a name, a human label,
+a description, a JSON Schema for its arguments and an optional execution mode,
+and it executes one call at a time:
+
+```rust
+#[async_trait]
+impl Tool for MyTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "web_search".into(),
+            label: "Web search".into(),
+            description: "Search the web and return the top results.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+            execution_mode: None, // parallel by default
+        }
+    }
+
+    async fn execute(&self, ctx: ToolCallContext) -> ToolResult {
+        // ctx.args is validated and always a JSON object,
+        // ctx.cancel fires when the run is aborted,
+        // ctx.on_update publishes partial results.
+        ToolResult::text("…")
+    }
+}
+
+async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+    context.register_tool(Arc::new(MyTool::default()))
+}
+```
+
+The contract is deliberately small, because the runtime owns the hard parts:
+
+* **names are one namespace.** A duplicate tool name fails the second extension
+  with `DuplicateTool` and rolls its registrations back; nothing is shadowed
+  silently. A composition-level tool wins a name collision with an extension.
+* **abort is enforced.** The loop checks cancellation before and after every call
+  and replaces a completed result with `Operation aborted`; a long-running tool
+  must still observe `ctx.cancel` itself to stop early (the `bash` tool kills its
+  child that way).
+* **panics are errors.** A panicking tool becomes an error result for the model;
+  it never takes the run down.
+* **results are structured.** `details` is for interfaces and logs and never
+  reaches the model; `terminate` stops the run when every result in the batch
+  asks for it; `usage` reports a model call made by the tool itself.
+* **reload recomposes the set.** Whatever an extension registers during
+  `initialize` is what exists after a reload; the transcript keeps the
+  declarations the model already saw and the next request carries the delta.
+
+`extensions/tool-bash/src/bash.rs` is the reference implementation: argument
+validation, a bounded head-and-tail output window, a timeout that kills the
+child, cancellation, and structured `details` (`exit_code`, `duration_ms`,
+`truncated`, `stdout_bytes`, `stderr_bytes`).
+
 ## 4. Frontends
 
 ```rust
@@ -169,7 +229,9 @@ Do not test it through the core. Test the extension's own contracts:
 * frontend: implement `FrontendApi` as a mock runtime, feed snapshots and events,
   and render into `ratatui::backend::TestBackend`;
 * extension lifecycle: implement `ExtensionRegistrar` yourself and assert what
-  `initialize` registers.
+  `initialize` registers (`extensions/tool-bash/src/lib.rs` does exactly this);
+* tool: call `execute` with a `ToolCallContext` and assert the result, including
+  cancellation, timeouts, and malformed arguments.
 
 `extensions/command-code-provider-no-official/tests/provider_integration.rs` and
 the `#[cfg(test)]` module in `extensions/agent-tui/src/lib.rs` are the reference
@@ -177,8 +239,9 @@ implementations of those three patterns.
 
 ## 6. Adding a new capability category later
 
-The registry stores a `Capability` enum (`#[non_exhaustive]`). Tools, storage
-backends, context providers, middleware and observability are already named in
-`CapabilityKind`; implementing one means adding a variant, a slot in the
-registry, and the consuming code — the agent loop keeps working against the same
-`dyn Provider` boundary it uses today.
+The registry stores a `Capability` enum (`#[non_exhaustive]`). Providers,
+frontends and tools are implementable today; storage backends, context
+providers, middleware and observability are named in `CapabilityKind` but not
+wired. Adding one means adding a variant, a slot in the registry, and the
+consuming code — the agent loop keeps working against the same boundaries it uses
+today.

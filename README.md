@@ -1,8 +1,8 @@
 # own-harness
 
 A native Rust AI agent harness: a provider-agnostic runtime with a first-class
-extension system. Providers and user interfaces are **external extensions**, not
-part of the core. The runtime is a structural port of Pi's
+extension system. Providers, user interfaces and **tools** are external
+extensions, not part of the core. The runtime is a structural port of Pi's
 `@earendil-works/pi-agent-core`, reduced to the essential agent runtime — loop,
 observable state, events, tools, queues, cancellation — with the provider and
 frontend contracts moved out into the extension API.
@@ -10,15 +10,18 @@ frontend contracts moved out into the extension API.
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ app/own-harness          composition layer (the only crate that knows    │
-│                          both extensions)                                │
+│                          the extensions)                                 │
 └───────────────┬───────────────────────────────┬──────────────────────────┘
                 │                               │
    ┌────────────▼─────────────┐     ┌───────────▼──────────────┐
    │ extensions/              │     │ extensions/agent-tui     │
    │ command-code-provider-   │     │ ratatui + crossterm      │
    │ no-official (reqwest)    │     │ frontend only            │
+   ├──────────────────────────┤     ├──────────────────────────┤
+   │ extensions/tool-bash     │     │                          │
+   │ the `bash` tool          │     │                          │
    └────────────┬─────────────┘     └───────────┬──────────────┘
-                │  both depend only on          │
+                │  all depend only on           │
                 └───────────────┬───────────────┘
                      ┌──────────▼──────────┐
                      │ crates/harness-api  │  public contract: state, events,
@@ -34,6 +37,32 @@ frontend contracts moved out into the extension API.
 The core has no dependency on `reqwest`, `eventsource-stream`, `ratatui` or
 `crossterm`, and never names an extension. `scripts/check.sh` fails the build if
 that ever changes.
+
+## Tools
+
+Tools are extensions, exactly like providers and frontends: an extension calls
+`context.register_tool(Arc<dyn Tool>)`, and the agent loop never learns where a
+tool came from. Tool names share one namespace, so two extensions cannot
+silently shadow each other, and a reload recomposes the set (the transcript keeps
+what the model was told, and the next request carries a delta system message).
+
+This build ships **one tool, `bash`**, because a shell is the tool models reach
+for most: reading and searching files, editing, running builds and tests all go
+through it. Another extension can add `web_search`, `ask_user`, `write_plan`, or
+anything else without touching the core.
+
+```bash
+# the bash tool reads its own tuning from the environment
+HARNESS_BASH_SHELL=bash            # shell to run (default: bash)
+HARNESS_BASH_TIMEOUT_MS=120000     # per-command timeout (max 600000)
+HARNESS_BASH_MAX_OUTPUT=32768      # bytes of output kept (max 262144)
+HARNESS_BASH_CWD=/path/to/project  # default working directory
+```
+
+One call is one `bash -c` invocation with stdin closed, `PAGER=cat` and
+`GIT_TERMINAL_PROMPT=0` so nothing hangs waiting for input. Output is captured
+head-and-tail (the middle is elided with a byte count), the child is killed on
+timeout or abort, and a non-zero exit code is reported in the result.
 
 ## Colors
 
@@ -56,7 +85,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 226 tests, no API key needed
+cargo test --workspace           # 256 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -110,6 +139,11 @@ refuses a model whose price the catalog does not publish unless
   (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
   reasoning, tool calls, usage, errors and cancellation, ZDR header, and
   free-model cost safety.
+* **Tools as a capability** — an extension registers a `Tool`; the registry
+  rejects duplicate names, rolls a failed extension's tools back, and recomposes
+  the set on `/reload`. This build registers `bash`: one `bash -c` per call,
+  bounded head-and-tail output, a per-call timeout, kill on abort, and an exit
+  code in the result.
 * **Terminal frontend** — Claude-Code-style transcript (role markers instead of
   frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
   single prompt line, and a metrics footer (provider, model, status, tokens,
@@ -171,6 +205,7 @@ stacks its pairs into one column below 96 columns.
 crates/harness-api/                        public contract
 crates/harness-core/                       runtime + extension host
 extensions/command-code-provider-no-official/   provider extension
+extensions/tool-bash/                      tool extension (bash)
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary
 docs/                                      architecture, mapping, testing, report

@@ -4,6 +4,7 @@ members = [
     "crates/harness-api",
     "crates/harness-core",
     "extensions/command-code-provider-no-official",
+    "extensions/tool-bash",
     "extensions/agent-tui",
     "app/own-harness",
 ]
@@ -19,6 +20,7 @@ harness-api = { path = "crates/harness-api" }
 harness-core = { path = "crates/harness-core" }
 command-code-provider-no-official = { path = "extensions/command-code-provider-no-official" }
 agent-tui = { path = "extensions/agent-tui" }
+tool-bash = { path = "extensions/tool-bash" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -50,6 +52,8 @@ tokio = { version = "1", features = [
     "sync",
     "time",
     "signal",
+    "process",
+    "io-util",
 ] }
 tokio-util = "0.7"
 tracing = "0.1"

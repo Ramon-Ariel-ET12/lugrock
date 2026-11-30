@@ -3,20 +3,22 @@
 ## 1. What was built
 
 A Rust workspace with a strictly independent agent core, a first-class extension
-system, and two external extensions — a Command Code provider and a terminal
-frontend. The core owns execution, state, events and runtime behaviour;
-providers and user interfaces arrive as extensions through the public API.
+system, and three external extensions — a Command Code provider, a terminal
+frontend, and the `bash` tool. The core owns execution, state, events and runtime
+behaviour; providers, user interfaces and tools arrive as extensions through the
+public API.
 
 ### Workspace
 
 ```text
-crates/harness-api/                             1.3k LOC   public contract, no I/O
-crates/harness-core/                            3.2k LOC   runtime + extension host + tests
+crates/harness-api/                             1.4k LOC   public contract, no I/O
+crates/harness-core/                            3.4k LOC   runtime + extension host + tests
 extensions/command-code-provider-no-official/   3.7k LOC   provider extension + tests
-extensions/agent-tui/                           2.1k LOC   frontend extension + tests
+extensions/tool-bash/                           0.9k LOC   tool extension + tests
+extensions/agent-tui/                           2.7k LOC   frontend extension + tests
 app/own-harness/                                0.4k LOC   composition binary
-docs/ + scripts/                                2.6k lines architecture, mapping, gates, E2E
-                                                15,374 lines of Rust
+docs/ + scripts/                                2.9k lines architecture, mapping, gates, E2E
+                                                20,462 lines of Rust
 ```
 
 ### Implemented features
@@ -46,7 +48,7 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 * Manifest, seven lifecycle stages plus `Failed`, deterministic ordering.
 * Failure isolation with rollback of a failed extension's registrations.
 * Duplicate extension/provider/frontend detection.
-* Capability registry (`Provider`, `Frontend` implemented; tools, storage,
+* Capability registry (`Provider`, `Frontend`, `Tool` implemented; storage,
   context, middleware, observability reserved) that new categories extend without
   touching the loop.
 * Zero-extension operation is a tested, first-class configuration.
@@ -100,6 +102,16 @@ docs/ + scripts/                                2.6k lines architecture, mapping
   missing path is reported without sending anything, with the line given back.
 * Renders only from public snapshots and events; terminal state restored on quit
   and on panic.
+* **Tools as a capability**: an extension registers a `Tool` through the same
+  contract it uses for providers; the registry rejects duplicate names, rolls a
+  failed extension's tools back, and recomposes the set on `/reload` (the
+  transcript keeps what the model saw and the next request carries the delta).
+* **The `bash` tool**: one `bash -c` per call with stdin closed, `PAGER=cat` and
+  `GIT_TERMINAL_PROMPT=0`; bounded head-and-tail output (32 KiB default, middle
+  elided with a byte count), a per-call timeout that kills and reaps the child,
+  cancellation on abort, and a non-zero exit reported with its code. Live-verified:
+  the model called `bash({"command":"echo HARNESS_BASH_TOOL_OK && uname -s"})` and
+  returned the shell's real output, before and after a `/reload`.
 
 ## 2. Verification
 
@@ -108,13 +120,13 @@ docs/ + scripts/                                2.6k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   226 passed, 0 failed
+cargo test --workspace                                   256 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 6, `harness-core` 81 (16 unit + 65 integration
-across 10 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `agent-tui` 82.
+Test distribution: `harness-api` 6, `harness-core` 91 (16 unit + 75 integration
+across 11 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
+integration), `tool-bash` 18, `agent-tui` 84.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -167,13 +179,17 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-310499
+Temporary session: harness-e2e-561787
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
 
 Provider initialization: PASS
 TUI initialization: PASS
+Tool registered: PASS
+Tool call rendered: PASS
+Tool executed: PASS
+Tool result in transcript: PASS
 Streaming: PASS
 Prompt submission: PASS
 Token accounting: PASS
@@ -183,6 +199,8 @@ Path completion: PASS
 File attachment: PASS
 Extension reload: PASS
 Second reload: PASS
+Tool survives reload: PASS
+Reloaded tool result rendered: PASS
 Abort behavior: PASS
 Post-abort recovery: PASS
 Terminal rendering: PASS
@@ -197,21 +215,27 @@ TUI initialization                         PASS interface rendered
 Provider initialization                    PASS Command Code registered
 Provider and model displayed               PASS Flint
 Landing panel                              PASS empty state uses the space: guidance, keys and session facts
+Tool registered                            PASS the tool extension contributed bash before the first prompt
 Free model confirmed by the runtime        PASS cost_class=VerifiedFree
+Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
+Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
 Prompt submission                          PASS prompt reached the model
 Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
-Token accounting                           PASS input=594 (attachment included)
-Context metrics                            PASS Context: 670 / 262,144 (0.26%)
-Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
-Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
+Token accounting                           PASS input=919
+Context metrics                            PASS Context: 965 / 262,144 (0.37%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
-Extension reload                           PASS reloaded 2 extension(s), 105 model(s), model Flint (166 ms)
+Tool call rendered                         PASS the model called bash in the transcript
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-HhPkPT/tool-proof.txt
+Tool result in transcript                  PASS the computed result reached the screen
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (151 ms)
 Reload keeps provider and model             PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
+Tool survives reload                       PASS the recomposed tool set still runs commands
+Reloaded tool result rendered              PASS the fresh result reached the screen
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt completed after the abort
@@ -231,8 +255,8 @@ Session isolation                          PASS every pre-existing session survi
   continue without one.
 * **Streaming**: the `Status: Streaming` state was observed on screen before the
   answer completed; the answer text then appeared incrementally.
-* **Token accounting / context metrics**: read from the panel (`input=17`,
-  `Context: 39 / 262,144 (0.01%)`), i.e. produced by the runtime, not the UI.
+* **Token accounting / context metrics**: read from the panel (`input=919`,
+  `Context: 965 / 262,144 (0.37%)`), i.e. produced by the runtime, not the UI.
 * **Unavailable metrics**: `Estimated cost: free (verified by provider)` and
   `Account credits: unavailable` — no zero is invented.
 * **Landing panel**: before the first prompt the screen shows the guidance panel
@@ -244,11 +268,22 @@ Session isolation                          PASS every pre-existing session survi
 * **File attachment**: `Reply with exactly: HARNESS_OK @Cargo.toml` reached the
   model with the file's content (`input=594` tokens instead of 17) while the
   transcript showed only the typed line plus `⎿ @Cargo.toml · 70 lines`.
-* **Reload, twice**: `/reload` re-ran both extensions' lifecycle once and then
-  again in the same session (`reloaded 2 extension(s), 105 model(s)`, 166 ms),
+* **Tools registered**: the landing panel lists `tools bash` before the first
+  prompt, from the snapshot the tool extension populated during `initialize`.
+* **Tool call rendered / executed / result**: the prompt asked for
+  `echo bash-tool-wrote-this > <file>; echo $((123456+1))`. The transcript showed
+  `bash({"command": …})`, the proof file existed on disk with the expected content
+  (a hallucinated answer cannot create a file), and the screen showed `123457` —
+  a value that only exists if the shell evaluated the arithmetic and the result
+  reached the model and back.
+* **Tool survives reload**: after two `/reload`s the same kind of command was run
+  again (`$((765432+1))` → `765433`, a fresh proof file), proving the reload
+  recomposed the tool set rather than dropping it.
+* **Reload, twice**: `/reload` re-ran all three extensions' lifecycle once and then
+  again in the same session (`reloaded 3 extension(s), 105 model(s)`, 151 ms),
   proving capabilities are released and re-registered rather than duplicated, and
   that the palette, transcript and input state survive.
-* **Extension reload**: `/reload` re-ran both extensions' lifecycle (shutdown,
+* **Extension reload**: `/reload` re-ran every extension's lifecycle (shutdown,
   release, initialize, register) in 141 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
   intact; the prompts that follow prove the harness still runs requests afterwards.

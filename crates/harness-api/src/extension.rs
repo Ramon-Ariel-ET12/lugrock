@@ -22,7 +22,7 @@ use crate::model::ModelId;
 use crate::model::ModelInfo;
 use crate::provider::Provider;
 use crate::thinking::ThinkingLevel;
-use crate::tools::QueueMode;
+use crate::tools::{QueueMode, Tool};
 use crate::usage::AccountCredits;
 
 /// Kinds of capability an extension can contribute.
@@ -34,7 +34,7 @@ pub enum CapabilityKind {
     Provider,
     /// A user interface that drives the runtime.
     Frontend,
-    /// Tools callable by the model (reserved).
+    /// Tools callable by the model.
     Tools,
     /// Persistence backends (reserved).
     Storage,
@@ -218,6 +218,8 @@ pub enum Capability {
     Provider(Arc<dyn Provider>),
     /// A user interface.
     Frontend(Arc<dyn Frontend>),
+    /// A tool the model can call.
+    Tool(Arc<dyn Tool>),
 }
 
 impl fmt::Debug for Capability {
@@ -231,6 +233,10 @@ impl fmt::Debug for Capability {
                 .debug_tuple("Frontend")
                 .field(&frontend.manifest().id)
                 .finish(),
+            Self::Tool(tool) => f
+                .debug_tuple("Tool")
+                .field(&tool.descriptor().name)
+                .finish(),
         }
     }
 }
@@ -242,6 +248,7 @@ impl Capability {
         match self {
             Self::Provider(_) => CapabilityKind::Provider,
             Self::Frontend(_) => CapabilityKind::Frontend,
+            Self::Tool(_) => CapabilityKind::Tools,
         }
     }
 }
@@ -255,6 +262,18 @@ pub trait ExtensionRegistrar: Send + Sync {
     fn register_provider(&self, provider: Arc<dyn Provider>) -> Result<(), ExtensionError>;
     /// Registers a frontend.
     fn register_frontend(&self, frontend: Arc<dyn Frontend>) -> Result<(), ExtensionError>;
+    /// Registers a tool the model can call.
+    ///
+    /// Tool names share one namespace across extensions, so two extensions
+    /// cannot contribute a tool with the same name. The default implementation
+    /// rejects tools, so a registrar that only cares about providers does not
+    /// have to mention them.
+    fn register_tool(&self, tool: Arc<dyn Tool>) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Registration(format!(
+            "this registrar does not accept tools (`{}`)",
+            tool.descriptor().name
+        )))
+    }
     /// Registers any capability.
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError>;
 }
@@ -308,6 +327,11 @@ impl ExtensionContext {
     /// Registers a frontend.
     pub fn register_frontend(&self, frontend: Arc<dyn Frontend>) -> Result<(), ExtensionError> {
         self.registrar.register_frontend(frontend)
+    }
+
+    /// Registers a tool the model can call.
+    pub fn register_tool(&self, tool: Arc<dyn Tool>) -> Result<(), ExtensionError> {
+        self.registrar.register_tool(tool)
     }
 
     /// Registers any other capability.
@@ -442,6 +466,8 @@ pub struct ReloadReport {
     pub extensions: Vec<ExtensionState>,
     /// The provider catalogs after the reload.
     pub models: Vec<ModelInfo>,
+    /// Tools available after the reload, in composition order.
+    pub tools: Vec<crate::tools::ToolDescriptor>,
     /// The model selected after the reload, `None` when no provider offers one.
     pub model: Option<ModelInfo>,
     /// How long the reload took.
@@ -491,6 +517,12 @@ pub enum ExtensionError {
     DuplicateFrontend {
         /// The duplicated frontend id.
         id: String,
+    },
+    /// A tool name is already registered.
+    #[error("duplicate tool name: {name}")]
+    DuplicateTool {
+        /// The duplicated tool name.
+        name: String,
     },
     /// The manifest is unusable.
     #[error("invalid manifest: {0}")]

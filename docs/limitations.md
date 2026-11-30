@@ -5,8 +5,31 @@ Honest boundaries of this MVP. Nothing here is an accident.
 ## Out of scope (by the brief)
 
 GUI, web frontend, session persistence, databases, context compaction, skills,
-MCP, shell/filesystem coding tools, subagents, dynamic library loading/ABI,
-extension marketplaces, advanced TUI navigation, other concrete providers.
+MCP, dedicated read/write/edit/grep tools, subagents, dynamic library
+loading/ABI, extension marketplaces, advanced TUI navigation, other concrete
+providers.
+
+## Tools
+
+* **One tool: `bash`.** Deliberate. A shell covers reading, searching, editing,
+  building and testing, and models reach for it more reliably than for a set of
+  narrow tools. Nothing in the runtime is bash-specific: the tool is an extension
+  (`extensions/tool-bash`), and `web_search`, `ask_user` or `write_plan` can be
+  added as sibling extensions without a core change.
+* **No permission prompt and no sandbox.** The tool runs with the harness's own
+  privileges. There is no allow/deny list, no per-command approval, no container.
+  Do not run it as a user whose shell you would not hand to the model.
+* **Each call is a fresh shell.** `cd` and exported variables do not persist
+  between calls; chain them (`cd x && make`) instead. A persistent session is a
+  possible future extension, not a current feature.
+* **Sequential by design.** Shell commands have side effects, so `bash` declares
+  `ToolExecutionMode::Sequential` and the batch runs one call at a time.
+* **Output is bounded, not streamed.** The tool returns text the model reads, not
+  live output: head and tail of each stream are kept (32 KiB by default) and the
+  middle is elided with a byte count. There are no `tool_execution_update`
+  progress events for a running command.
+* **A non-zero exit is an error result** with the code in the text and in
+  `details.exit_code`; the model sees the failure rather than a silent success.
 
 ## Deviations from Pi, and why
 

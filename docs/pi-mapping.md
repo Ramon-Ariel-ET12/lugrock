@@ -13,7 +13,7 @@ inferred from documentation. Files: `dist/agent.js`, `dist/agent-loop.js`,
 | `systemPrompt` (read-only, replayed) | `system_prompt: String` | replayed from the transcript's system messages |
 | `model` | `model: Option<ModelInfo>` | `None` until a provider registers a model |
 | `thinkingLevel` | `thinking_level: ThinkingLevel` | same seven levels, `xhigh`/`max` included |
-| `tools` (get/set, copied on assign) | `tools: Vec<ToolDescriptor>` in snapshots, `set_tools` on the runtime | assigning copies the array |
+| `tools` (get/set, copied on assign) | `tools: Vec<ToolDescriptor>` in snapshots, `set_tools` on the runtime | assigning copies the array; extensions compose the set and a reload recomposes it |
 | `messages` (get/set, copied on assign) | `messages: Arc<Vec<Message>>` | `Arc::make_mut` copies only on write |
 | `isStreaming` | `status` + internal `is_streaming` | stays true until the run settles |
 | `streamingMessage` | `streaming_message: Option<Arc<AssistantMessage>>` | set on `message_start`, cleared on `message_end` |
@@ -89,6 +89,7 @@ matching code is smaller.
 | thrown tool ⇒ error result | panic caught ⇒ error result |
 | `shouldTerminateToolBatch` (all results) | same |
 | updates awaited before `tool_execution_end` | forwarder task awaited before the end event |
+| tools are plain objects in `tools: [...]` at construction | tools are an extension capability (`register_tool`), composed with the composition layer's own list at build and after every reload, deduplicated by name |
 
 ## Queues
 

@@ -508,6 +508,7 @@ mod tests {
             Ok(harness_api::ReloadReport {
                 extensions: snapshot.extensions.clone(),
                 models: vec![model_info("recursive/flint-v1.0:free".into())],
+                tools: snapshot.tools.clone(),
                 model: snapshot.model,
                 duration_ms: 42,
             })
@@ -1239,6 +1240,41 @@ mod tests {
 
         assert!(app.input.text().is_empty());
         assert!(!app.completion_open());
+    }
+
+    fn tool_descriptor(name: &str, label: &str) -> harness_api::ToolDescriptor {
+        harness_api::ToolDescriptor {
+            name: name.into(),
+            label: label.into(),
+            description: format!("{name} tool"),
+            parameters: serde_json::json!({"type": "object"}),
+            execution_mode: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_landing_panel_lists_the_registered_tools() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut snapshot = runtime.snapshot();
+        snapshot.tools = vec![
+            tool_descriptor("bash", "Bash"),
+            tool_descriptor("web_search", "Web search"),
+        ];
+
+        let mut app = AppState::with_root(snapshot, std::env::temp_dir());
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(
+            screen.contains("tools bash, web_search"),
+            "the empty screen names what the model can call:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_landing_panel_says_when_no_tool_is_registered() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(screen.contains("no tools registered"));
     }
 
     // ------------------------------------------------------------- palette

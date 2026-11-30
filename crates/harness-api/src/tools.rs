@@ -195,9 +195,10 @@ impl std::fmt::Debug for ToolCallContext {
 
 /// An executable tool.
 ///
-/// Tools are not an extension capability yet (MVP scope), but the contract is
-/// public so tools can be added to a harness configuration by the composition
-/// layer and become a capability later without a breaking change.
+/// Tools are an extension capability: an extension registers them through
+/// [`crate::ExtensionContext::register_tool`], and the composition layer can also
+/// add them directly to a harness configuration. The agent loop never learns
+/// which extension a tool came from.
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Name, label, schema and mode of this tool.

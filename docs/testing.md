@@ -1,6 +1,6 @@
 # Testing
 
-226 tests, no API key required. Live validation is separate and explicit.
+256 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -30,7 +30,7 @@ appears anywhere.
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers.
 
-### `harness-core` (81)
+### `harness-core` (91)
 
 | File | What it proves |
 |---|---|
@@ -46,6 +46,7 @@ cost availability, model ids, content helpers.
 | `tests/tools.rs` (14) | sequential/parallel ordering, sequential override, unknown tool, bad arguments, blocked calls, after-hook rewrite, terminate rules, truncation, panic handling, ids and args |
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
 | `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
+| `tests/tool_capability.rs` (10) | an extension's tool is declared to the model and executes, a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
@@ -56,7 +57,14 @@ cost availability, model ids, content helpers.
 | `src/*` unit tests (38) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (82)
+### `tool-bash` (18)
+
+| File | What it proves |
+|---|---|
+| `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
+| `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
+
+### `agent-tui` (84)
 
 | Module | What it proves |
 |---|---|
@@ -69,7 +77,7 @@ cost availability, model ids, content helpers.
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (6) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound |
 | `command.rs` (3) | `/reload`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (26) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), and `/reload` keeping the palette |
+| `lib.rs` (28) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, and the landing panel listing the registered tools (and saying so when there are none) |
 
 ## Live smoke (needs credentials)
 
@@ -118,14 +126,20 @@ What it does:
 
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing
-panel that fills the empty screen, extension reload and a second reload (the
-lifecycle is idempotent). The rows
+panel that fills the empty screen, the registered tool being listed, a real tool
+call whose proof is the file the shell wrote (a hallucinated answer cannot create
+it) with the arithmetic result rendered on screen, extension reload and a second
+reload (the lifecycle is idempotent), and a second command after the reload that
+proves the recomposed tool set still runs. The rows
 it reports also include the ones in the brief (provider and TUI initialization,
 free-model verification, provider/model display, prompt submission, streaming,
 conversation rendering, token accounting, context metrics, unavailable
 cost/credits, abort, post-abort recovery, terminal rendering, clean shutdown and
-session isolation) plus two it needs for this build: **extension reload** and
-**reload keeps provider and model**. `docs/report.md` records the result of an actual run.
+session isolation) plus the ones it needs for this build: **extension reload**,
+**reload keeps provider and model**, **second reload**, **tool registered**,
+**tool call rendered**, **tool executed**, **tool result in transcript**,
+**tool survives reload** and **reloaded tool result rendered**. `docs/report.md`
+records the result of an actual run.
 
 ### Manual fallback
 

@@ -7,8 +7,9 @@
 | `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host. | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
+| `tool-bash` | A tool extension: the `bash` tool — one shell command per call, bounded output, timeout and abort handling. | `harness-api`, tokio (process), tokio-util, serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel. | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
-| `own-harness` | Composition layer: wires the harness and both extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
+| `own-harness` | Composition layer: wires the harness and the extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
 
 `harness-core` depends on no provider, no UI library and no extension. It also
 never names one: the only abstraction it knows is `dyn Provider`. That rule is
@@ -19,7 +20,9 @@ harness-core                        no reqwest eventsource-stream ratatui crosst
                                     command-code-provider-no-official agent-tui
 harness-api                         no harness-core reqwest ratatui crossterm
 agent-tui                           no harness-core reqwest command-code-provider-no-official
-command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
+command-code-provider-no-official   no harness-core ratatui crossterm agent-tui tool-bash
+tool-bash                           no harness-core reqwest ratatui crossterm
+                                    command-code-provider-no-official agent-tui
 no extension names in crates/       clean
 extensions never reference harness-core  clean
 ```
@@ -158,10 +161,16 @@ idempotent — see `docs/extensions.md`.
 selected model and the duration, so a frontend can report what happened without
 re-deriving anything.
 
-The registry stores `Capability` values. Adding a category later (tools, storage,
-context providers, middleware, observability) means adding a variant and a slot;
-the agent loop does not change. `CapabilityKind` already names those categories
-and `register_capability` rejects the unimplemented ones with a precise error.
+The registry stores `Capability` values: providers, frontends and tools today.
+Adding a category later (storage, context providers, middleware, observability)
+means adding a variant and a slot; the agent loop does not change.
+`CapabilityKind` already names those categories and `register_capability` rejects
+the unimplemented ones with a precise error.
+
+Tools are composed from both sources at build and after every reload: the
+composition layer's own list first, then whatever the live extensions registered,
+deduplicated by name. A tool's identity is its name — the loop looks tools up by
+the name the model called and never learns which extension supplied it.
 
 ## Design decisions
 

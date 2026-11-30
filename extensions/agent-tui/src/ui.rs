@@ -658,11 +658,24 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
         },
     );
     item(&mut lines, &format!("{provider} · {model}"));
+    item(&mut lines, &format!("cwd {}", app.root.display()));
+    let tools = if snapshot.tools.is_empty() {
+        "no tools registered".to_string()
+    } else {
+        format!(
+            "tools {}",
+            snapshot
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     item(
         &mut lines,
         &format!(
-            "cwd {} · transcript {} message(s)",
-            app.root.display(),
+            "{tools} · transcript {} message(s)",
             snapshot.messages.len().saturating_sub(1)
         ),
     );

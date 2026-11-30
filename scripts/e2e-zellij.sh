@@ -67,6 +67,16 @@ wait_for_count() { # pattern minimum timeout_seconds
     return 1
 }
 
+wait_for_file() { # path timeout_seconds
+    local path="$1" deadline
+    deadline=$(( $(date +%s) + $2 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        [ -f "$path" ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
 wait_for_gone() { # pattern timeout_seconds
     local pattern="$1" timeout="${2:-30}" start=$SECONDS
     while (( SECONDS - start < timeout )); do
@@ -171,6 +181,13 @@ else
     fail_screen
 fi
 
+if screen | grep -qF "tools bash"; then
+    pass "Tool registered" "the tool extension contributed bash before the first prompt"
+else
+    fail "Tool registered" "the landing panel does not list the bash tool"
+    fail_screen
+fi
+
 if grep -q "cost_class=VerifiedFree" "$WORK/harness.log" 2>/dev/null; then
     pass "Free model confirmed by the runtime" "cost_class=VerifiedFree"
 else
@@ -257,6 +274,42 @@ else
     fail "Account credits" "credits must read unavailable"
 fi
 
+# ------------------------------------------------------- tool execution
+
+# The proof is the file the shell wrote, not the model's claim: a hallucinated
+# answer cannot create it.
+note "Asking the model to run a command"
+TOOL_PROOF="$WORK/tool-proof.txt"
+rm -f "$TOOL_PROOF"
+# 123457 can only appear if the shell actually evaluated the arithmetic: the
+# prompt carries "123456+1", so the sum proves the result reached the screen.
+type_text "You must call the bash tool, not answer from memory. Run exactly: echo bash-tool-wrote-this > $TOOL_PROOF; echo \$((123456+1))"
+press_enter
+
+if wait_for "bash(" 30; then
+    pass "Tool call rendered" "the model called bash in the transcript"
+else
+    fail "Tool call rendered" "the model never called the bash tool"
+    fail_screen
+fi
+
+# The file is the proof, and waiting for it does not race the run: unlike a
+# screen match it cannot already exist and cannot be produced by the model.
+if wait_for_file "$TOOL_PROOF" 60 && grep -q "bash-tool-wrote-this" "$TOOL_PROOF"; then
+    pass "Tool executed" "the command ran and wrote $TOOL_PROOF"
+else
+    fail "Tool executed" "no proof file: the tool did not run"
+    fail_screen
+fi
+wait_for "Status: Idle" 20 >/dev/null || true
+
+if wait_for "123457" 15; then
+    pass "Tool result in transcript" "the computed result reached the screen"
+else
+    fail "Tool result in transcript" "the tool result is not rendered"
+    fail_screen
+fi
+
 # ---------------------------------------------------------------- reload
 
 note "Reloading extensions"
@@ -283,6 +336,25 @@ if wait_for_count "reloaded" 2 30; then
     pass "Second reload" "the lifecycle runs again cleanly"
 else
     fail "Second reload" "the second reload did not report a result"
+    fail_screen
+fi
+
+# The reload recomposes the tool set; a second command proves it still runs.
+note "Running a command after the reload"
+RELOAD_PROOF="$WORK/reload-proof.txt"
+rm -f "$RELOAD_PROOF"
+type_text "You must call the bash tool, not answer from memory. Run exactly: echo survived-the-reload > $RELOAD_PROOF; echo \$((765432+1))"
+press_enter
+if wait_for_file "$RELOAD_PROOF" 60 && grep -q "survived-the-reload" "$RELOAD_PROOF"; then
+    pass "Tool survives reload" "the recomposed tool set still runs commands"
+    if wait_for "765433" 15; then
+        pass "Reloaded tool result rendered" "the fresh result reached the screen"
+    else
+        fail "Reloaded tool result rendered" "the result is not on screen"
+        fail_screen
+    fi
+else
+    fail "Tool survives reload" "the tool did not run after the reload"
     fail_screen
 fi
 

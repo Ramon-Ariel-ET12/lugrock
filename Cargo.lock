@@ -1313,6 +1313,7 @@ dependencies = [
  "harness-core",
  "tokio",
  "tokio-util",
+ "tool-bash",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2181,6 +2182,18 @@ dependencies = [
  "libc",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tool-bash"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-api",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
