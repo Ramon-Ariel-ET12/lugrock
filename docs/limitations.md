@@ -44,6 +44,11 @@ providers.
   carries the block's color and the walls use the palette's `border` role.
 * **Below 12 columns, or when a caption does not fit, a framed block degrades to a
   marker line** rather than drawing a broken frame.
+* **The prompt box takes three rows** in both designs; a terminal shorter than
+  that falls back to the single-line prompt.
+* **The completion list is borderless in `claude`** (a header line over a
+  highlighted list) and framed in `cards`. It is one directory level deep, as
+  before; the design only changes how it looks.
 * **No diff block yet.** The design supports any open block name, but no tool
   produces a diff, so nothing asks for a `diff` style.
 

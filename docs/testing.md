@@ -1,6 +1,6 @@
 # Testing
 
-289 tests, no API key required. Live validation is separate and explicit.
+292 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -64,7 +64,7 @@ cost availability, model ids, content helpers.
 | `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
 | `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
 
-### `agent-tui` (106)
+### `agent-tui` (109)
 
 | Module | What it proves |
 |---|---|
@@ -73,13 +73,13 @@ cost availability, model ids, content helpers.
 | `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
 | `ui.rs` (1) | footer height stacking |
 | `layout.rs` (8) | word wrapping (width, hard breaks, unicode, empty paragraphs), padding and wrapping in terminal columns (CJK and emoji stay inside the budget) |
-| `design.rs` (8) | the default design is markers, `cards` frames the conversation blocks, unknown blocks fall back, a block can be restyled like a theme would, names and aliases, every design styles every block the interface asks for, a custom `Design` owns its layout, card rows are exactly the card width at wide and narrow widths |
+| `design.rs` (8) | the default design is marker lines with neutral bodies, dimmed reasoning, nested results and a borderless completion list; `cards` frames the conversation blocks; unknown blocks fall back; a block can be restyled like a theme would; names and aliases; every design styles every block the interface asks for; a custom `Design` owns its layout; card rows are exactly the card width at wide and narrow widths |
 | `palette.rs` (9) | color parsing (hex/name/index) and round-trip, dotted fallback chain, open roles, overrides that accept new roles and reject bad colors without dropping good ones, the default palette defines every role the interface asks for, per-tool roles, override-spec parsing |
 | `icons.rs` (2) | pack name parsing and default, every slot has a single-width ASCII fallback |
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (6) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound |
 | `command.rs` (3) | `/reload`, `/tools`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (35) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, and a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost) |
+| `lib.rs` (38) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed) |
 
 ## Live smoke (needs credentials)
 

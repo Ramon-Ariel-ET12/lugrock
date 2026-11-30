@@ -1471,9 +1471,20 @@ mod tests {
         let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
         app.design = design::claude();
         let screen = render_ascii(&mut app, 100, 40);
+        // The prompt box is the only frame; the transcript itself has none.
+        assert_eq!(
+            screen.matches('╭').count(),
+            1,
+            "only the input box is framed:\n{screen}"
+        );
+        let transcript = screen
+            .lines()
+            .take_while(|line| !line.starts_with('╭'))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !screen.contains('╭') && !screen.contains('│'),
-            "no frame characters in the marker design:\n{screen}"
+            !transcript.contains('│') && !transcript.contains('╰'),
+            "no frame characters in the transcript:\n{transcript}"
         );
         assert!(
             screen.contains("weighing the options"),
@@ -1528,6 +1539,12 @@ mod tests {
             fn style(&self, _kind: &str) -> Option<&design::BlockStyle> {
                 None
             }
+            fn surfaces(&self) -> design::Surfaces {
+                design::Surfaces {
+                    input: design::Border::None,
+                    completion: design::Border::None,
+                }
+            }
             fn render(
                 &self,
                 view: &design::BlockView<'_>,
@@ -1558,6 +1575,75 @@ mod tests {
         assert!(
             !screen.contains('╭'),
             "no built-in chrome leaked into a custom design"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_claude_design_keeps_icons_and_nests_tool_output() {
+        let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
+        app.design = design::claude();
+        let screen = render_ascii(&mut app, 100, 40);
+
+        let user = screen
+            .lines()
+            .find(|line| line.contains("do the thing"))
+            .expect("the prompt line");
+        assert!(
+            user.trim_start().starts_with('>'),
+            "the icon pack still draws the role glyph: {user:?}"
+        );
+        let tool = screen
+            .lines()
+            .find(|line| line.contains("bash("))
+            .expect("the tool call");
+        assert!(
+            tool.trim_start().starts_with('+'),
+            "the tool keeps its icon: {tool:?}"
+        );
+        let result = screen
+            .lines()
+            .find(|line| line.contains("file-a"))
+            .expect("the tool result");
+        assert!(
+            result.starts_with("  | "),
+            "a result is indented under its call: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_is_a_framed_box_in_the_claude_design() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(screen.contains("╭"), "the prompt box is framed:\n{screen}");
+        assert!(
+            screen.lines().any(|line| line.starts_with("│ ❯")),
+            "the prompt marker sits inside the box:\n{screen}"
+        );
+        assert!(screen.contains("╰"));
+    }
+
+    #[tokio::test]
+    async fn the_completion_list_follows_the_design() {
+        // Claude: a borderless list, so the prompt box stays the only frame.
+        let root = temp_project("completion-design");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), root);
+        type_text(&mut app, runtime.as_ref(), "@notes").await;
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(screen.contains("@path"), "the list has a header:\n{screen}");
+        assert_eq!(
+            screen.matches('╭').count(),
+            1,
+            "only the prompt box is framed in the claude design:\n{screen}"
+        );
+
+        // Cards: a framed popup as well.
+        app.design = design::cards();
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(
+            screen.contains('┌') && screen.contains('└'),
+            "the cards design frames the popup too:\n{screen}"
         );
     }
 
@@ -1603,18 +1689,27 @@ mod tests {
             (palette::role::ERROR, "#0000ff"),
         ]);
 
+        // The design decides which role paints a body; `claude` keeps message
+        // text neutral and lets the icon carry the role, so the palette reaches
+        // the body only where the design says so (errors here).
+        app.palette = palette_with(&[
+            (palette::role::TEXT, "#abcabc"),
+            (palette::role::ERROR, "#0000ff"),
+        ]);
         let buffer = render_buffer(&app, 100, 40);
         assert_eq!(
             fg_of(&buffer, "user words"),
-            Some(ratatui::style::Color::Rgb(0xff, 0x00, 0x00))
+            Some(ratatui::style::Color::Rgb(0xab, 0xca, 0xbc)),
+            "the prompt body is text, not the user role"
         );
         assert_eq!(
             fg_of(&buffer, "agent words"),
-            Some(ratatui::style::Color::Rgb(0x00, 0xff, 0x00))
+            Some(ratatui::style::Color::Rgb(0xab, 0xca, 0xbc))
         );
         assert_eq!(
             fg_of(&buffer, "boom happened"),
-            Some(ratatui::style::Color::Rgb(0x00, 0x00, 0xff))
+            Some(ratatui::style::Color::Rgb(0x00, 0x00, 0xff)),
+            "an error body is the error role"
         );
     }
 

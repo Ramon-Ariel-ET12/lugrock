@@ -177,10 +177,15 @@ the name the model called and never learns which extension supplied it.
 The frontend layer is split from presentation on purpose. `agent-tui` owns state,
 input, palette and text layout; it asks a `design::Design` (a trait) to turn one
 block into lines, passing a `BlockView` (kind, text, glyph, style, width, palette,
-icons). Nothing in `ui.rs` knows which design it got — `claude` (marker lines) and
-`cards` (rounded frames) are two implementations of the same contract, and a
-third can override `render` entirely. `SpecDesign` is the data-driven built-in
-(block name → frame + caption), which is what a theme file would build and tune.
+icons, indent). The design also owns the chrome around the prompt and the
+completion list (`Surfaces`: framed or not), so the interface code contains no
+design decisions. Nothing in `ui.rs` knows which design it got — `claude` (icons,
+neutral bodies, dimmed reasoning, nested tool output, boxed prompt, borderless
+completion list) and `cards` (rounded frames everywhere) are two implementations
+of the same contract, and a third can override `render` entirely. `SpecDesign` is
+the data-driven built-in (open block name → frame, caption, indent, body role),
+which is what a theme file would build and tune. The icon pack stays the
+interface's input: a design chooses the shape, the pack chooses the glyph.
 
 ## Design decisions
 

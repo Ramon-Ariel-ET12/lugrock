@@ -68,13 +68,17 @@ timeout or abort, and a non-zero exit code is reported in the result.
 
 The frontend is **design-agnostic**: it hands one block of conversation (a user
 message, reasoning, a tool call, a result, an error, a notice) to a design, and
-the design decides the shape. Two designs ship, selected with `--design` or
-`HARNESS_DESIGN`:
+the design decides the shape — including the prompt box and the completion list.
+Two designs ship, selected with `--design` or `HARNESS_DESIGN`:
 
 | Design | Look |
 |---|---|
-| `claude` (default) | marker lines: `>` you, `⏺` agent, `✻` reasoning, `⎿` result |
-| `cards` | every conversation block is a rounded frame with its name in the top border |
+| `claude` (default) | an icon per block, neutral message text, reasoning dimmed, tool output nested under its call, rounded prompt box, borderless completion list with a header |
+| `cards` | every conversation block is a rounded frame with its name in the top border, and the completion popup is framed too |
+
+Both stay icon-rich: the pack (Nerd Font by default, ASCII fallback) draws the
+glyph in front of every block, so the default reads like Claude Code without
+losing the icons.
 
 ```bash
 ./target/debug/own-harness --design cards
@@ -93,12 +97,30 @@ HARNESS_DESIGN=cards ./target/debug/own-harness
 ╰──────────────────────────────────────────────────╯
 ```
 
+The default `claude` design instead reads like Claude Code (icons shown as their
+ASCII fallbacks here):
+
+```text
+> run the tests
+~ the user wants the suite; read the failure first
++ bash({"command":"cargo test 2>&1 | tail -3"})
+  | test result: FAILED. 1 passed; 1 failed
+* The failure is a stale snapshot assertion.
+╭──────────────────────────────────────────────────────────╮
+│ ❯                                                         │
+╰──────────────────────────────────────────────────────────╯
+```
+
 (The icon pack draws its glyph before the caption; the sketch is icon-free.)
 
-A design is a trait: `id`/`name`/`description`, a per-block style lookup, and
-`render`. The built-in `SpecDesign` is data-driven (block name → frame + caption)
-and is the seam a theme file will use; another design can implement `render`
-itself and lay a block out however it wants. Block names are open strings, so a
+A design is a trait: `id`/`name`/`description`, a per-block style lookup,
+`surfaces` (input and completion chrome) and `render`. A block style says whether
+it is framed and captioned, how far it is indented, and which palette role paints
+its body — that is how `claude` keeps message text neutral while `thinking` is
+dimmed and a tool result nests two columns under its call. The built-in
+`SpecDesign` is data-driven (open block name → style) and is the seam a theme
+file will use; another design can implement `render` itself and lay a block out
+however it wants. Block names are open strings, so a
 new kind (a diff, say) needs no code change in the interface. Cards are outline
 and text only — no fill — and fall back to marker lines on a narrow terminal.
 
@@ -123,7 +145,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 289 tests, no API key needed
+cargo test --workspace           # 292 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 

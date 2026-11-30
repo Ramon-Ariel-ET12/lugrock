@@ -19,10 +19,10 @@ use std::sync::Arc;
 
 use crate::app::AppState;
 use crate::attach;
-use crate::design::{self, BlockView, Design};
+use crate::design::{self, BlockView, Border, Design};
 use crate::format;
 use crate::icons::{Icon, IconPack};
-use crate::layout::wrap;
+use crate::layout::{pad_to, wrap};
 use crate::palette::{self, ColorPalette};
 
 /// Below this width the footer stacks its pairs instead of using two columns.
@@ -89,22 +89,36 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     let area = frame.area();
     let rows = footer_rows(app);
     let footer_height = footer_height(&rows, area.width);
+    let boxed_input = look.design.surfaces().input == Border::Rounded;
 
-    let chunks = Layout::vertical([
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(footer_height),
-    ])
-    .split(area);
+    let (chunks, input_area) = if boxed_input {
+        let chunks = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(3),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+        (chunks.to_vec(), chunks[1])
+    } else {
+        let chunks = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+        (chunks.to_vec(), chunks[2])
+    };
 
     draw_conversation(frame, chunks[0], app, &look);
-    draw_rule(frame, chunks[1], &look);
-    draw_input(frame, chunks[2], app);
-    draw_rule(frame, chunks[3], &look);
-    draw_footer(frame, chunks[4], &rows, &look);
-    draw_completion(frame, chunks[2], app, &look);
+    if !boxed_input {
+        draw_rule(frame, chunks[1], &look);
+        draw_rule(frame, chunks[3], &look);
+    }
+    draw_input(frame, input_area, app, &look);
+    draw_footer(frame, chunks[chunks.len() - 1], &rows, &look);
+    draw_completion(frame, input_area, app, &look);
 }
 
 fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {
@@ -150,8 +164,7 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &L
     frame.render_widget(paragraph, area);
 }
 
-fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let look = Look::new(app);
+fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
     let (marker, style) = if app.is_running() {
         (
             look.icons.of(Icon::Thinking),
@@ -160,6 +173,49 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         ("❯", look.style(palette::role::PRIMARY))
     };
+    let marker_columns: usize = 2;
+
+    if look.design.surfaces().input == Border::Rounded && area.height >= 3 {
+        let wall = look.style(palette::role::BORDER);
+        let width = usize::from(area.width);
+        // "│ " + body + " │"
+        let inner = width.saturating_sub(4);
+        let text_width = inner.saturating_sub(marker_columns);
+        let visible = app
+            .input
+            .text()
+            .chars()
+            .take(text_width)
+            .collect::<String>();
+        let body = pad_to(&visible, text_width);
+        let muted = look.style(palette::role::TEXT);
+        let lines = vec![
+            Line::from(vec![Span::styled(
+                format!("╭{}╮", "─".repeat(width.saturating_sub(2))),
+                wall,
+            )]),
+            Line::from(vec![
+                Span::styled("│ ", wall),
+                Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
+                Span::styled(body, muted),
+                Span::styled(" │", wall),
+            ]),
+            Line::from(vec![Span::styled(
+                format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+                wall,
+            )]),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+        let x = area
+            .x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(marker_columns + app.input.cursor()).unwrap_or(u16::MAX));
+        if x < area.x.saturating_add(area.width) {
+            frame.set_cursor_position((x, area.y.saturating_add(1)));
+        }
+        return;
+    }
+
     let line = Line::from(vec![
         Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
         Span::raw(app.input.text()),
@@ -168,7 +224,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let x = area
         .x
-        .saturating_add(2)
+        .saturating_add(u16::try_from(marker_columns).unwrap_or(0))
         .saturating_add(u16::try_from(app.input.cursor()).unwrap_or(u16::MAX));
     if x < area.x.saturating_add(area.width) {
         frame.set_cursor_position((x, area.y));
@@ -183,7 +239,8 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
         return;
     }
     let rows = completion.candidates.len().min(COMPLETION_ROWS);
-    let height = u16::try_from(rows).unwrap_or(8) + 2;
+    let framed = look.design.surfaces().completion == Border::Rounded;
+    let height = u16::try_from(rows).unwrap_or(8) + if framed { 2 } else { 1 };
     // Half the terminal, so long paths fit; never wider than the screen allows.
     let width = (input.width / 2)
         .clamp(28, 72)
@@ -203,6 +260,7 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
                 (look.icons.of(Icon::File), palette::role::MUTED)
             };
             ListItem::new(Line::from(vec![
+                Span::styled(" ", look.style(palette::role::MUTED)),
                 Span::styled(format!("{glyph} "), look.style(role)),
                 Span::styled(candidate.clone(), look.style(palette::role::TEXT)),
             ]))
@@ -215,22 +273,47 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
     } else {
         format!(" @path · {} · ⇥ complete ", completion.candidates.len())
     };
-    let list = List::new(items)
-        .block(
+    let mut list = List::new(items).highlight_style(
+        Style::default()
+            .bg(look.color(palette::role::BORDER))
+            .fg(look.color(palette::role::TEXT)),
+    );
+    let list_area = if framed {
+        list = list.block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(look.style(palette::role::BORDER))
-                .title(Span::styled(title, look.style(palette::role::MUTED))),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(look.color(palette::role::BORDER))
-                .fg(look.color(palette::role::TEXT)),
+                .title(Span::styled(
+                    title.clone(),
+                    look.style(palette::role::MUTED),
+                )),
         );
+        area
+    } else {
+        Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        )
+    };
+
     let mut state = ListState::default();
     state.select(Some(completion.selected.min(rows.saturating_sub(1))));
     frame.render_widget(Clear, area);
-    frame.render_stateful_widget(list, area, &mut state);
+    if !framed {
+        // A borderless list keeps its header on its own line, so the popup never
+        // collides with the prompt box below it. The header is drawn after the
+        // clear, or the clear would erase it.
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                title,
+                look.style(palette::role::MUTED),
+            ))),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+    }
+    frame.render_stateful_widget(list, list_area, &mut state);
 }
 
 fn footer_height(rows: &[FooterRow], width: u16) -> u16 {
@@ -842,6 +925,12 @@ fn push_block_styled(
     text: &str,
     width: usize,
 ) {
+    // The design may repaint the body and indent the block; the interface keeps
+    // choosing the glyph, so the transcript stays icon-rich.
+    let block = look.design.style(block_name);
+    let style = block
+        .and_then(|block| block.body_role.as_deref())
+        .map_or(style, |role| Style::default().fg(look.palette.color(role)));
     let view = BlockView {
         kind: block_name,
         text,
@@ -850,6 +939,7 @@ fn push_block_styled(
         width,
         palette: look.palette,
         icons: look.icons,
+        indent: block.map_or(0, |block| block.indent),
     };
     look.design.render(&view, lines);
 }

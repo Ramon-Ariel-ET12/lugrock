@@ -68,16 +68,19 @@ pub struct BlockStyle {
     pub border: Border,
     /// Caption in the top border (only meaningful with a frame).
     pub caption: Option<String>,
+    /// Columns the whole block is indented, for nested output (a tool result
+    /// sits under the tool call that produced it).
+    pub indent: usize,
+    /// Palette role for the body; `None` keeps the color the interface chose
+    /// (a tool call keeps its `tool.<name>` color, for example).
+    pub body_role: Option<String>,
 }
 
 impl BlockStyle {
-    /// A marker line: no frame.
+    /// A marker line: no frame, body color from the interface.
     #[must_use]
     pub fn marker() -> Self {
-        Self {
-            border: Border::None,
-            caption: None,
-        }
+        Self::default()
     }
 
     /// A framed card with a caption.
@@ -86,7 +89,22 @@ impl BlockStyle {
         Self {
             border: Border::Rounded,
             caption: Some(caption.into()),
+            ..Self::default()
         }
+    }
+
+    /// Paints the body with a palette role instead of the interface's color.
+    #[must_use]
+    pub fn body(mut self, role: impl Into<String>) -> Self {
+        self.body_role = Some(role.into());
+        self
+    }
+
+    /// Indents the block (marker and body) by `columns`.
+    #[must_use]
+    pub fn indented(mut self, columns: usize) -> Self {
+        self.indent = columns;
+        self
     }
 
     /// True when this block is drawn as a frame.
@@ -94,6 +112,15 @@ impl BlockStyle {
     pub fn is_framed(&self) -> bool {
         self.border != Border::None
     }
+}
+
+/// Chrome around the prompt line and the completion list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Surfaces {
+    /// Frame around the input line.
+    pub input: Border,
+    /// Frame around the completion list.
+    pub completion: Border,
 }
 
 /// Everything a design needs to draw one block.
@@ -116,6 +143,8 @@ pub struct BlockView<'a> {
     pub palette: &'a ColorPalette,
     /// Glyph pack, for designs that draw their own chrome.
     pub icons: IconPack,
+    /// Columns the block is indented (from its [`BlockStyle`]).
+    pub indent: usize,
 }
 
 /// How one kind of block becomes terminal lines.
@@ -130,6 +159,9 @@ pub trait Design: Send + Sync + std::fmt::Debug {
     fn blocks(&self) -> Vec<&str>;
     /// Style of one block kind, when the design styles it.
     fn style(&self, kind: &str) -> Option<&BlockStyle>;
+
+    /// Chrome around the prompt line and the completion list.
+    fn surfaces(&self) -> Surfaces;
 
     /// Renders one block into `lines`.
     ///
@@ -148,7 +180,9 @@ pub trait Design: Send + Sync + std::fmt::Debug {
 
 /// Marker layout: `<glyph> text`, continuation lines aligned under the body.
 pub fn render_marker(view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
-    let wrapped = wrap(view.text, view.width.saturating_sub(2));
+    let indent = view.indent;
+    let width = view.width.saturating_sub(indent + 2);
+    let wrapped = wrap(view.text, width);
     for (index, chunk) in wrapped.into_iter().enumerate() {
         let prefix = if index == 0 {
             if view.marker.is_empty() {
@@ -162,7 +196,11 @@ pub fn render_marker(view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
         } else {
             Span::raw("  ")
         };
-        lines.push(Line::from(vec![prefix, Span::styled(chunk, view.style)]));
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            prefix,
+            Span::styled(chunk, view.style),
+        ]));
     }
 }
 
@@ -232,6 +270,7 @@ pub struct SpecDesign {
     name: String,
     description: String,
     blocks: BTreeMap<String, BlockStyle>,
+    surfaces: Surfaces,
 }
 
 impl SpecDesign {
@@ -247,20 +286,46 @@ impl SpecDesign {
             name: name.into(),
             description: description.into(),
             blocks: BTreeMap::new(),
+            surfaces: Surfaces {
+                input: Border::Rounded,
+                completion: Border::None,
+            },
         }
     }
 
-    /// Marker lines for every block the interface renders.
+    /// Marker lines: one icon per block, neutral body text, results indented
+    /// under the call that produced them — the Claude-Code reading.
     #[must_use]
     pub fn claude() -> Self {
         let mut design = Self::new(
             "claude",
             "Claude",
-            "marker lines: one glyph per block, no frames",
+            "marker lines: an icon per block, neutral text, indented results",
         );
         for name in BOOK_BLOCKS {
             design.blocks.insert(name.to_string(), BlockStyle::marker());
         }
+        for (name, role) in [
+            (block::USER, crate::palette::role::TEXT),
+            (block::AGENT, crate::palette::role::TEXT),
+            (block::THINKING, crate::palette::role::MUTED),
+            (block::RESULT, crate::palette::role::MUTED),
+            (block::ERROR, crate::palette::role::ERROR),
+            (block::ATTACHMENT, crate::palette::role::MUTED),
+            (block::NOTE, crate::palette::role::INFO),
+        ] {
+            design
+                .blocks
+                .insert(name.to_string(), BlockStyle::marker().body(role));
+        }
+        // A result belongs to the call above it.
+        if let Some(result) = design.blocks.get_mut(block::RESULT) {
+            result.indent = 2;
+        }
+        design.surfaces = Surfaces {
+            input: Border::Rounded,
+            completion: Border::None,
+        };
         design
     }
 
@@ -287,6 +352,21 @@ impl SpecDesign {
                 .blocks
                 .insert(name.to_string(), BlockStyle::card(caption));
         }
+        for (name, role) in [
+            (block::USER, crate::palette::role::TEXT),
+            (block::AGENT, crate::palette::role::TEXT),
+            (block::THINKING, crate::palette::role::MUTED),
+            (block::RESULT, crate::palette::role::MUTED),
+            (block::ERROR, crate::palette::role::ERROR),
+        ] {
+            if let Some(style) = design.blocks.get_mut(name) {
+                style.body_role = Some(role.to_string());
+            }
+        }
+        design.surfaces = Surfaces {
+            input: Border::Rounded,
+            completion: Border::Rounded,
+        };
         design
     }
 
@@ -315,6 +395,10 @@ impl Design for SpecDesign {
 
     fn style(&self, kind: &str) -> Option<&BlockStyle> {
         self.blocks.get(kind)
+    }
+
+    fn surfaces(&self) -> Surfaces {
+        self.surfaces
     }
 }
 
@@ -386,12 +470,27 @@ mod tests {
     fn the_default_design_is_marker_lines() {
         let design = claude();
         assert_eq!(design.id(), "claude");
-        assert!(
-            !design
-                .style(block::THINKING)
-                .is_some_and(BlockStyle::is_framed)
+        let thinking = design.style(block::THINKING).expect("a style");
+        assert_eq!(thinking.border, Border::None, "no frame");
+        assert_eq!(
+            thinking.body_role.as_deref(),
+            Some(crate::palette::role::MUTED),
+            "reasoning is dimmed"
         );
-        assert_eq!(design.style(block::THINKING), Some(&BlockStyle::marker()));
+        assert_eq!(
+            design
+                .style(block::USER)
+                .and_then(|style| style.body_role.as_deref()),
+            Some(crate::palette::role::TEXT),
+            "the prompt body is neutral, the icon carries the role"
+        );
+        let result = design.style(block::RESULT).expect("a style");
+        assert_eq!(result.indent, 2, "results nest under the call");
+        assert_eq!(
+            design.surfaces().completion,
+            Border::None,
+            "the claude completion list is borderless"
+        );
     }
 
     #[test]
@@ -432,6 +531,7 @@ mod tests {
             width: 40,
             palette: &ColorPalette::default_dark(),
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         design.render(&view, &mut lines);
@@ -513,6 +613,12 @@ mod tests {
             fn style(&self, _kind: &str) -> Option<&BlockStyle> {
                 None
             }
+            fn surfaces(&self) -> Surfaces {
+                Surfaces {
+                    input: Border::None,
+                    completion: Border::None,
+                }
+            }
             fn render(&self, view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
                 lines.push(Line::from(format!("«{}»", view.text)));
             }
@@ -526,6 +632,7 @@ mod tests {
             width: 80,
             palette: &ColorPalette::default_dark(),
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         Terse.render(&view, &mut lines);
@@ -543,6 +650,7 @@ mod tests {
             width: 40,
             palette: &palette,
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         render_card(&view, Some("thinking"), &mut lines);
@@ -568,6 +676,7 @@ mod tests {
                 width,
                 palette: &palette,
                 icons: IconPack::Ascii,
+                indent: 0,
             };
             let mut lines = Vec::new();
             cards().render(&view, &mut lines);
@@ -586,6 +695,7 @@ mod tests {
             width: 16,
             palette: &palette,
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         cards().render(&view, &mut lines);
@@ -604,6 +714,7 @@ mod tests {
             width: 24,
             palette: &palette,
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         render_card(&view, Some("agent"), &mut lines);
@@ -628,6 +739,7 @@ mod tests {
             width: 6,
             palette: &palette,
             icons: IconPack::Ascii,
+            indent: 0,
         };
         let mut lines = Vec::new();
         cards().render(&view, &mut lines);

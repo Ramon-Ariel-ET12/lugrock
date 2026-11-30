@@ -114,12 +114,15 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   empty removes) across the transcript, so a reload replaces the guidance instead
   of stacking a second copy.
 * **Pluggable designs**: the terminal frontend asks a `design::Design` trait to
-  render each block; `claude` (marker lines) is the default and `cards` draws a
-  rounded frame per conversation block with its name in the top border
-  (`--design cards`, `HARNESS_DESIGN`). `SpecDesign` is the data-driven built-in
-  (open block name → frame + caption), layout counts terminal columns so CJK and
-  emoji keep the walls aligned, and a design can override `render` entirely —
-  proven by a test design supplied from outside the frontend.
+  render each block and to own the prompt/completion chrome; `claude` (the
+  default) keeps the icon-pack glyphs but reads like Claude Code — neutral
+  message text, dimmed reasoning, tool output indented under its call, a rounded
+  prompt box, and a borderless completion list with a header — while `cards`
+  frames every block and the popup (`--design cards`, `HARNESS_DESIGN`).
+  `SpecDesign` is the data-driven built-in (open block name → frame, caption,
+  indent, body role), layout counts terminal columns so CJK and emoji keep the
+  walls aligned, and a design can override `render` entirely — proven by a test
+  design supplied from outside the frontend.
 * **The `bash` tool**: one `bash -c` per call with stdin closed, `PAGER=cat` and
   `GIT_TERMINAL_PROMPT=0`; bounded head-and-tail output (32 KiB default, middle
   elided with a byte count), a per-call timeout that kills and reaps the child,
@@ -134,13 +137,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   289 passed, 0 failed
+cargo test --workspace                                   292 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 6, `harness-core` 97 (18 unit + 79 integration
 across 11 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 106.
+integration), `tool-bash` 18, `agent-tui` 109.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -193,7 +196,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-707403
+Temporary session: harness-e2e-760315
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -239,13 +242,13 @@ Conversation rendering                     PASS answer rendered and the run sett
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Token accounting                           PASS input=1,021
-Context metrics                            PASS Context: 1,065 / 262,144 (0.41%)
+Context metrics                            PASS Context: 1,054 / 262,144 (0.40%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-TN6gaJ/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-lJd6dB/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (143 ms)
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (244 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
