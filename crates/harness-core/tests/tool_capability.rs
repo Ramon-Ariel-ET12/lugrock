@@ -173,6 +173,108 @@ async fn an_extension_tool_is_declared_and_executes() {
     );
 }
 
+/// A model that only sees the wire `tools` array can still answer "I have no
+/// tools"; the prompt must name them.
+#[tokio::test]
+async fn the_leading_prompt_names_the_available_tools() {
+    let extension = ToolExtension::new(vec![TestTool::text("echo", "x")]);
+    let (harness, _) = harness_with(extension, Vec::new()).await;
+
+    let snapshot = harness.snapshot();
+    let system = snapshot
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::System(system) => Some(system),
+            _ => None,
+        })
+        .expect("a leading system message");
+    let section = system.sections.get("tools").expect("a tools section");
+    assert!(section.contains("`echo`"), "the tool is named: {section}");
+    assert!(section.contains("instead of guessing"));
+    assert_eq!(
+        snapshot.system_prompt,
+        harness_core::DEFAULT_SYSTEM_PROMPT,
+        "the user's prompt is untouched; the guidance is a named section"
+    );
+}
+
+#[tokio::test]
+async fn a_harness_without_tools_has_no_tools_section() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider))
+        .build()
+        .await
+        .expect("harness builds");
+    let snapshot = harness.snapshot();
+    let sections = snapshot
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(system) => Some(&system.sections),
+            _ => None,
+        })
+        .flatten()
+        .count();
+    assert_eq!(sections, 0, "nothing to say, so nothing is said");
+}
+
+#[tokio::test]
+async fn a_reload_replaces_the_tool_section_instead_of_stacking_it() {
+    let extension = ToolExtension::new(vec![TestTool::text("before", "old")]);
+    let (harness, provider) = harness_with(extension.clone(), Vec::new()).await;
+    extension.set_tools(vec![TestTool::text("after", "new")]);
+    harness.reload_extensions().await.expect("reload");
+
+    harness.prompt("go").await.expect("prompt");
+    harness.wait_for_idle().await;
+    let request = provider.requests().last().expect("a request").clone();
+    let sections = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(system) => system.sections.get("tools"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sections.len(), 2, "the leading section plus the delta");
+    let latest = sections.last().expect("the delta");
+    assert!(latest.contains("`after`"), "the delta names the new tool");
+    assert!(!latest.contains("`before`"), "the old tool is gone");
+    let leading = sections.first().expect("the leading section");
+    assert!(
+        leading.contains("`before`"),
+        "the transcript keeps what the model was told"
+    );
+}
+
+#[tokio::test]
+async fn a_reload_that_empties_the_loadout_removes_the_section() {
+    let extension = ToolExtension::new(vec![TestTool::text("only", "x")]);
+    let (harness, provider) = harness_with(extension.clone(), Vec::new()).await;
+    extension.set_tools(Vec::new());
+    harness.reload_extensions().await.expect("reload");
+    assert!(harness.snapshot().tools.is_empty());
+
+    harness.prompt("go").await.expect("prompt");
+    harness.wait_for_idle().await;
+    let request = provider.requests().last().expect("a request").clone();
+    let last_section = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System(system) => system.sections.get("tools"),
+            _ => None,
+        })
+        .next_back()
+        .expect("the delta carries the section");
+    assert!(
+        last_section.is_empty(),
+        "an empty value removes the stale section instead of keeping it: {last_section:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_failed_extension_rolls_its_tools_back() {
     let extension = ToolExtension::failing(vec![TestTool::text("doomed", "x")]);

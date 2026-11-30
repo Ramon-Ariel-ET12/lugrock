@@ -90,6 +90,7 @@ matching code is smaller.
 | `shouldTerminateToolBatch` (all results) | same |
 | updates awaited before `tool_execution_end` | forwarder task awaited before the end event |
 | tools are plain objects in `tools: [...]` at construction | tools are an extension capability (`register_tool`), composed with the composition layer's own list at build and after every reload, deduplicated by name |
+| no tool guidance in the system prompt (the app writes its own) | a `tools` prompt section names every registered tool and says to call them; a later system message replaces the section |
 
 ## Queues
 

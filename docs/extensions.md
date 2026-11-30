@@ -176,6 +176,11 @@ The contract is deliberately small, because the runtime owns the hard parts:
 * **reload recomposes the set.** Whatever an extension registers during
   `initialize` is what exists after a reload; the transcript keeps the
   declarations the model already saw and the next request carries the delta.
+* **the model is told what exists.** The harness adds a named prompt section
+  listing every registered tool (name plus the first line of its description) and
+  tells the model to call tools instead of guessing. A small model that ignores
+  the wire `tools` array still answers "yes, I have bash" because of it, and a
+  reload replaces the section instead of leaving stale guidance behind.
 
 `extensions/tool-bash/src/bash.rs` is the reference implementation: argument
 validation, a bounded head-and-tail output window, a timeout that kills the

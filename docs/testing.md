@@ -1,6 +1,6 @@
 # Testing
 
-256 tests, no API key required. Live validation is separate and explicit.
+289 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -30,13 +30,13 @@ appears anywhere.
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers.
 
-### `harness-core` (91)
+### `harness-core` (97)
 
 | File | What it proves |
 |---|---|
 | `src/event_bus.rs` (4) | order, sequence numbers, replay, dropped-subscriber cleanup, bounded journal |
 | `src/queue.rs` (3) | `all` vs `one-at-a-time`, peek does not consume |
-| `src/state.rs` (3) | leading system message, status precedence, context percent |
+| `src/state.rs` (5) | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
 | `src/extension.rs` (6) | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
 | `tests/state_init.rs` (5) | zero-extension build, initial state, model selection through the registry, credits, tool-loadout announcement |
 | `tests/event_order.rs` (5) | exact event sequences for prompt, tool round trip, provider failure; one `agent_end`, last |
@@ -46,15 +46,15 @@ cost availability, model ids, content helpers.
 | `tests/tools.rs` (14) | sequential/parallel ordering, sequential override, unknown tool, bad arguments, blocked calls, after-hook rewrite, terminate rules, truncation, panic handling, ids and args |
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
 | `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
-| `tests/tool_capability.rs` (10) | an extension's tool is declared to the model and executes, a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
+| `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `command-code-provider-no-official` (57)
+### `command-code-provider-no-official` (62)
 
 | File | What it proves |
 |---|---|
-| `src/*` unit tests (38) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
+| `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
 ### `tool-bash` (18)
@@ -64,20 +64,22 @@ cost availability, model ids, content helpers.
 | `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
 | `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
 
-### `agent-tui` (84)
+### `agent-tui` (106)
 
 | Module | What it proves |
 |---|---|
 | `format.rs` (5) | thousands separators, "unavailable" is never zero, free vs priced vs unknown cost, context rendering, usage line |
 | `keys.rs` (6) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q, Tab, Ctrl+U, Ctrl+E |
 | `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
-| `ui.rs` (5) | word wrapping (width, hard breaks, unicode, empty paragraphs), footer height stacking |
+| `ui.rs` (1) | footer height stacking |
+| `layout.rs` (8) | word wrapping (width, hard breaks, unicode, empty paragraphs), padding and wrapping in terminal columns (CJK and emoji stay inside the budget) |
+| `design.rs` (8) | the default design is markers, `cards` frames the conversation blocks, unknown blocks fall back, a block can be restyled like a theme would, names and aliases, every design styles every block the interface asks for, a custom `Design` owns its layout, card rows are exactly the card width at wide and narrow widths |
 | `palette.rs` (9) | color parsing (hex/name/index) and round-trip, dotted fallback chain, open roles, overrides that accept new roles and reject bad colors without dropping good ones, the default palette defines every role the interface asks for, per-tool roles, override-spec parsing |
 | `icons.rs` (2) | pack name parsing and default, every slot has a single-width ASCII fallback |
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (6) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound |
-| `command.rs` (3) | `/reload`, `/help`, `/quit`, aliases, unknown commands are not prompts |
-| `lib.rs` (28) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, and the landing panel listing the registered tools (and saying so when there are none) |
+| `command.rs` (3) | `/reload`, `/tools`, `/help`, `/quit`, aliases, unknown commands are not prompts |
+| `lib.rs` (35) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, and a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost) |
 
 ## Live smoke (needs credentials)
 
@@ -119,10 +121,18 @@ What it does:
 4. creates one temporary session (`harness-e2e-<pid>`) on a sized pty
    (`stty rows 44 cols 132`) and records every pre-existing session;
 5. launches the real binary in that pane and drives it with
-   `zellij action write-chars` / `write` / `send-keys`;
+   `zellij action write-chars` / `write` / `send-keys`, waiting for `Status: Idle`
+   before every scripted prompt (a prompt typed while a run is live becomes a
+   steering message, which would make a later row race the queue);
 6. asserts on `zellij action dump-screen` output, not on application logs;
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
+
+`--design cards` and `/tools` are covered by render tests (`agent-tui`) and by a
+manual live probe on a real terminal: the framed transcript, "Yes, I have a bash
+tool available for running shell commands", `/tools` → `1 tool: bash (Bash)`, a
+working tool call, `--design bogus` refused at startup, and the same tool
+knowledge after `/reload`.
 
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing

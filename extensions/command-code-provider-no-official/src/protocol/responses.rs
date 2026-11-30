@@ -21,16 +21,20 @@ use crate::usage::ResponsesUsage;
 pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut instructions = String::new();
     let mut input: Vec<Value> = Vec::new();
+    let mut sections = super::merged_sections(&request.messages);
 
     for message in &request.messages {
         match message {
             Message::System(system) => {
                 let mut text = system.text_content();
-                for section in system.sections.values() {
+                for section in sections.drain(..) {
                     if !text.is_empty() {
                         text.push_str("\n\n");
                     }
-                    text.push_str(section);
+                    text.push_str(&section);
+                }
+                if text.trim().is_empty() {
+                    continue;
                 }
                 if instructions.is_empty() {
                     instructions = text;

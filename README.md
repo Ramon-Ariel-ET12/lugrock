@@ -64,6 +64,44 @@ One call is one `bash -c` invocation with stdin closed, `PAGER=cat` and
 head-and-tail (the middle is elided with a byte count), the child is killed on
 timeout or abort, and a non-zero exit code is reported in the result.
 
+## Designs
+
+The frontend is **design-agnostic**: it hands one block of conversation (a user
+message, reasoning, a tool call, a result, an error, a notice) to a design, and
+the design decides the shape. Two designs ship, selected with `--design` or
+`HARNESS_DESIGN`:
+
+| Design | Look |
+|---|---|
+| `claude` (default) | marker lines: `>` you, `⏺` agent, `✻` reasoning, `⎿` result |
+| `cards` | every conversation block is a rounded frame with its name in the top border |
+
+```bash
+./target/debug/own-harness --design cards
+HARNESS_DESIGN=cards ./target/debug/own-harness
+```
+
+```text
+╭ user ───────────────────────────────────────────╮
+│ do the thing                                     │
+╰──────────────────────────────────────────────────╯
+╭ thinking ───────────────────────────────────────╮
+│ weighing the options                             │
+╰──────────────────────────────────────────────────╯
+╭ agent ──────────────────────────────────────────╮
+│ here is the answer                               │
+╰──────────────────────────────────────────────────╯
+```
+
+(The icon pack draws its glyph before the caption; the sketch is icon-free.)
+
+A design is a trait: `id`/`name`/`description`, a per-block style lookup, and
+`render`. The built-in `SpecDesign` is data-driven (block name → frame + caption)
+and is the seam a theme file will use; another design can implement `render`
+itself and lay a block out however it wants. Block names are open strings, so a
+new kind (a diff, say) needs no code change in the interface. Cards are outline
+and text only — no fill — and fall back to marker lines on a narrow terminal.
+
 ## Colors
 
 The built-in palette (`own-harness-dark`) is the only one for now; a theme file
@@ -85,7 +123,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 256 tests, no API key needed
+cargo test --workspace           # 289 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -143,13 +181,17 @@ refuses a model whose price the catalog does not publish unless
   rejects duplicate names, rolls a failed extension's tools back, and recomposes
   the set on `/reload`. This build registers `bash`: one `bash -c` per call,
   bounded head-and-tail output, a per-call timeout, kill on abort, and an exit
-  code in the result.
+  code in the result. The registered tools are announced in the system prompt
+  (name plus the first line of the description), so a model that ignores the wire
+  `tools` array still knows what it can call; `/tools` shows the same list.
 * **Terminal frontend** — Claude-Code-style transcript (role markers instead of
   frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
   single prompt line, and a metrics footer (provider, model, status, tokens,
   cache, context, cost, credits) built purely from public snapshots and events.
   `@path` references attach files and directories (with bounded reads and a
-  completion popup), and slash commands cover `/reload`, `/help` and `/quit`.
+  completion popup), and slash commands cover `/reload`, `/tools`, `/help` and
+  `/quit`. The transcript is rendered through a design (`claude` markers by
+  default, `cards` for framed blocks), selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.
 * **Colors by semantic role.** Every cell is painted from a palette keyed by role

@@ -47,6 +47,10 @@ struct Args {
     #[arg(long, value_name = "PACK")]
     icons: Option<String>,
 
+    /// Presentation design: `claude` (marker lines, default) or `cards` (framed blocks).
+    #[arg(long, value_name = "DESIGN")]
+    design: Option<String>,
+
     /// Do not load a `.env` file from the working directory.
     #[arg(long)]
     no_dotenv: bool,
@@ -82,7 +86,16 @@ async fn main() -> Result<()> {
         ),
         None => None,
     };
-    let harness = compose(config, icons)
+    let design = match args.design.as_deref() {
+        Some(name) => Some(agent_tui::design::from_name(name).with_context(|| {
+            format!(
+                "unknown design `{name}` (use `{}`)",
+                agent_tui::design::names().join("` or `")
+            )
+        })?),
+        None => None,
+    };
+    let harness = compose(config, icons, design)
         .await
         .context("the harness could not start")?;
 
@@ -106,6 +119,7 @@ async fn main() -> Result<()> {
 async fn compose(
     config: HarnessConfig,
     icons: Option<agent_tui::icons::IconPack>,
+    design: Option<Arc<dyn agent_tui::design::Design>>,
 ) -> Result<Harness> {
     let builder: HarnessBuilder = Harness::builder(config);
 
@@ -130,6 +144,7 @@ async fn compose(
 
     let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
         icons,
+        design,
         ..agent_tui::TuiConfig::default()
     });
     let harness = builder

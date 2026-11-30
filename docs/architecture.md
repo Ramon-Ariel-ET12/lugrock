@@ -8,7 +8,7 @@
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host. | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
 | `tool-bash` | A tool extension: the `bash` tool — one shell command per call, bounded output, timeout and abort handling. | `harness-api`, tokio (process), tokio-util, serde_json, async-trait, tracing |
-| `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel. | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
+| `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
 | `own-harness` | Composition layer: wires the harness and the extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
 
 `harness-core` depends on no provider, no UI library and no extension. It also
@@ -172,6 +172,16 @@ composition layer's own list first, then whatever the live extensions registered
 deduplicated by name. A tool's identity is its name — the loop looks tools up by
 the name the model called and never learns which extension supplied it.
 
+### Presentation designs
+
+The frontend layer is split from presentation on purpose. `agent-tui` owns state,
+input, palette and text layout; it asks a `design::Design` (a trait) to turn one
+block into lines, passing a `BlockView` (kind, text, glyph, style, width, palette,
+icons). Nothing in `ui.rs` knows which design it got — `claude` (marker lines) and
+`cards` (rounded frames) are two implementations of the same contract, and a
+third can override `render` entirely. `SpecDesign` is the data-driven built-in
+(block name → frame + caption), which is what a theme file would build and tune.
+
 ## Design decisions
 
 1. **Providers own their protocol.** The core sees `CompletionRequest`,
@@ -193,6 +203,12 @@ the name the model called and never learns which extension supplied it.
 6. **Transcript is the source of truth for the prompt and tools.** The leading
    system message carries the prompt and the tool declarations; a changed tool
    loadout is announced in a system message before the next request, as Pi does.
+   The loadout is also described to the model in a named prompt section (`tools`):
+   models that ignore a wire-level `tools` array still learn what they can call.
+   A later system message replaces a section by name (and an empty value removes
+   it), so a reload updates the guidance instead of stacking a second copy; the
+   provider encoders merge sections across the transcript before sending, and the
+   frontend-facing `system_prompt` stays the user's text.
 7. **Hooks are optional trait objects.** `prepare_request`, `prepare_next_turn`,
    `finish_turn`, `before_tool_call`, `after_tool_call` are implemented, because
    they are part of Pi's loop control flow. `convert_to_llm` and

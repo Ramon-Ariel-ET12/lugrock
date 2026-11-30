@@ -66,9 +66,15 @@ impl AgentState {
     ) -> Self {
         let system_prompt = system_prompt.into();
         let declarations = declarations_for(&tools);
+        // A model that only sees a `tools` array in the wire format can still
+        // answer "I have no tools" (small models do). Naming them in the prompt
+        // is the difference between a tool being callable and being used.
+        let sections = tool_section(&declarations)
+            .map(|section| BTreeMap::from([(TOOLS_SECTION.to_string(), section)]))
+            .unwrap_or_default();
         let leading = SystemMessage {
             content: vec![harness_api::TextContent::new(system_prompt.clone())],
-            sections: BTreeMap::new(),
+            sections,
             tools_added: declarations,
             tools_removed: Vec::new(),
             timestamp: harness_api::now_millis(),
@@ -194,6 +200,51 @@ impl AgentState {
     }
 }
 
+/// Name of the prompt section that names the available tools.
+pub const TOOLS_SECTION: &str = "tools";
+
+/// The prompt section that tells the model which tools exist and how to treat
+/// them, or `None` when there is nothing to say.
+///
+/// The first sentence of each tool description is used, so a verbose tool cannot
+/// flood the prompt; the full description still reaches the model in the tool
+/// declaration itself.
+#[must_use]
+pub fn tool_section(declarations: &[ToolDeclaration]) -> Option<String> {
+    if declarations.is_empty() {
+        return None;
+    }
+    let mut section = String::from(
+        "You can act through the tools below. Call a tool instead of guessing, \
+         describing what a command would do, or inventing its output. If a tool \
+         fails, read its error and adapt; do not claim success you did not see.\n",
+    );
+    for declaration in declarations {
+        let summary = first_sentence(&declaration.description);
+        section.push_str("- `");
+        section.push_str(&declaration.name);
+        section.push_str("`: ");
+        section.push_str(&summary);
+        section.push('\n');
+    }
+    Some(section.trim_end().to_string())
+}
+
+fn first_sentence(description: &str) -> String {
+    // The first line, minus a trailing period, capped. Nothing is split on
+    // periods: "e.g. for docs" must survive, and the tool's own declaration
+    // carries the full description anyway.
+    let line = description.lines().next().unwrap_or("").trim();
+    let raw = line.trim_end_matches('.');
+    if raw.is_empty() {
+        return "no description".to_string();
+    }
+    if raw.chars().count() > 200 {
+        return raw.chars().take(197).collect::<String>() + "...";
+    }
+    raw.to_string()
+}
+
 /// Model-facing declarations for a tool set, sorted by name for determinism.
 #[must_use]
 pub fn declarations_for(tools: &[Arc<dyn Tool>]) -> Vec<ToolDeclaration> {
@@ -249,6 +300,56 @@ mod tests {
         async fn execute(&self, _ctx: harness_api::ToolCallContext) -> ToolResult {
             ToolResult::text("ok")
         }
+    }
+
+    #[test]
+    fn the_tool_section_names_each_tool_and_says_how_to_use_it() {
+        let declarations = vec![
+            ToolDeclaration {
+                name: "bash".into(),
+                description: "Run a shell command. Use it for builds.".into(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolDeclaration {
+                name: "web_search".into(),
+                description: "Search the web e.g. for docs. Returns results.".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        let section = tool_section(&declarations).expect("a section");
+        assert!(section.contains("instead of guessing"), "{section}");
+        assert!(
+            section.contains("- `bash`: Run a shell command. Use it for builds"),
+            "{section}"
+        );
+        assert!(
+            section.contains("- `web_search`: Search the web e.g. for docs. Returns results"),
+            "abbreviations survive: {section}"
+        );
+        assert!(
+            section.lines().next().unwrap_or("").contains("tools below"),
+            "the opening line sets the expectation"
+        );
+        assert_eq!(tool_section(&[]), None, "nothing to say without tools");
+    }
+
+    #[test]
+    fn a_tool_summary_survives_missing_punctuation_and_newlines() {
+        let summary = |description: &str| {
+            tool_section(&[ToolDeclaration {
+                name: "t".into(),
+                description: description.into(),
+                parameters: json!({"type": "object"}),
+            }])
+            .expect("section")
+        };
+        assert!(summary("no trailing period").contains("- `t`: no trailing period"));
+        assert!(summary("first line\nsecond line").contains("- `t`: first line"));
+        assert!(!summary("first line\nsecond line").contains("second line"));
+        assert!(summary("").contains("no description"), "empty is explicit");
+        let long = summary(&"x".repeat(400));
+        assert!(long.contains("..."), "long descriptions are truncated");
+        assert!(!long.contains(&"x".repeat(201)), "and stay bounded");
     }
 
     #[test]

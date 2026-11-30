@@ -8,6 +8,8 @@
 pub enum Command {
     /// Re-run the extension lifecycle.
     Reload,
+    /// List the tools the model can call.
+    Tools,
     /// List the available commands.
     Help,
     /// Stop the interface.
@@ -17,8 +19,9 @@ pub enum Command {
 }
 
 /// Lines of the `/help` output.
-pub const HELP_LINES: [&str; 4] = [
+pub const HELP_LINES: [&str; 5] = [
     "/reload   re-run the extension lifecycle (shutdown, initialize, register)",
+    "/tools    list the tools the model can call",
     "/help     show this list",
     "/quit     leave the interface",
     "enter     send a prompt, or queue it as steering while a run is active",
@@ -36,6 +39,7 @@ pub fn parse(input: &str) -> Option<Command> {
     }
     Some(match name {
         "/reload" => Command::Reload,
+        "/tools" | "/tool" => Command::Tools,
         "/help" | "/?" => Command::Help,
         "/quit" | "/q" | "/exit" => Command::Quit,
         other => Command::Unknown(other.to_string()),
@@ -57,6 +61,7 @@ mod tests {
     #[test]
     fn known_commands_are_recognised() {
         assert_eq!(parse("/reload"), Some(Command::Reload));
+        assert_eq!(parse("/tools"), Some(Command::Tools));
         assert_eq!(parse("/reload   "), Some(Command::Reload));
         assert_eq!(parse("/help"), Some(Command::Help));
         assert_eq!(parse("/?"), Some(Command::Help));

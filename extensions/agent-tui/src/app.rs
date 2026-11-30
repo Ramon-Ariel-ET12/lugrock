@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use harness_api::{AgentSnapshot, AgentStatus, RunId};
 
 use crate::completion;
+use crate::design::{self, Design};
 use crate::icons::IconPack;
 use crate::keys::Action;
 use crate::palette::ColorPalette;
@@ -158,6 +160,8 @@ pub struct AppState {
     pub icons: IconPack,
     /// Semantic colors used for rendering.
     pub palette: ColorPalette,
+    /// Presentation design the interface renders through.
+    pub design: Arc<dyn Design>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -186,6 +190,7 @@ impl AppState {
         Self {
             icons: IconPack::from_env(),
             palette: ColorPalette::from_env(),
+            design: design::from_env(),
             snapshot,
             input: Input::default(),
             scroll: usize::MAX,
@@ -224,6 +229,20 @@ impl AppState {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.snapshot.run_id.is_some()
+    }
+
+    /// True when a message belongs in the live run's steering queue.
+    ///
+    /// A run that has finished but whose `agent_end` has not arrived yet still
+    /// carries its id, and a steering message posted in that window would sit in
+    /// a queue no run drains. Only a run that is demonstrably working accepts
+    /// steering; anything else is offered to the runtime as a new prompt first.
+    #[must_use]
+    pub fn accepts_steering(&self) -> bool {
+        matches!(
+            self.snapshot.status,
+            AgentStatus::Streaming | AgentStatus::ExecutingTools
+        )
     }
 
     /// Provider display name, falling back to the id.

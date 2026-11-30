@@ -22,15 +22,21 @@ use crate::usage::ChatUsage;
 #[must_use]
 pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut messages = Vec::new();
+    // Sections are merged across the transcript (last wins), then attached to
+    // the first system message so the prompt carries one copy of each.
+    let mut sections = super::merged_sections(&request.messages);
     for message in &request.messages {
         match message {
             Message::System(system) => {
                 let mut text = system.text_content();
-                for section in system.sections.values() {
+                for section in sections.drain(..) {
                     if !text.is_empty() {
                         text.push_str("\n\n");
                     }
-                    text.push_str(section);
+                    text.push_str(&section);
+                }
+                if text.trim().is_empty() {
+                    continue;
                 }
                 messages.push(json!({"role": "system", "content": text}));
             }
@@ -329,6 +335,49 @@ mod tests {
         assert_eq!(body["messages"][1]["content"][0]["type"], "text");
         assert_eq!(body["tools"][0]["function"]["name"], "get_time");
         assert_eq!(body["max_tokens"], 32);
+    }
+
+    #[test]
+    fn prompt_sections_are_appended_once_even_when_a_later_message_replaces_them() {
+        let mut request = request();
+        let mut leading = harness_api::SystemMessage::text("be terse", 0);
+        leading
+            .sections
+            .insert("tools".into(), "old guidance".into());
+        let mut delta = harness_api::SystemMessage::text("", 1);
+        delta.sections.insert("tools".into(), "new guidance".into());
+        request.messages = vec![
+            Message::System(leading),
+            Message::System(delta),
+            Message::user_text("hi"),
+        ];
+
+        let body = body(&request, true);
+        let text = body["messages"][0]["content"]
+            .as_str()
+            .expect("system content");
+        assert!(text.starts_with("be terse"));
+        assert!(text.contains("new guidance"));
+        assert!(!text.contains("old guidance"), "the stale section is gone");
+        assert_eq!(text.matches("new guidance").count(), 1);
+    }
+
+    #[test]
+    fn a_system_message_without_text_is_not_sent() {
+        let mut request = request();
+        request.messages = vec![
+            Message::System(harness_api::SystemMessage::text("be terse", 0)),
+            Message::System(harness_api::SystemMessage::text("", 1)),
+            Message::user_text("hi"),
+        ];
+        let body = body(&request, true);
+        let system_entries = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .count();
+        assert_eq!(system_entries, 1, "an empty system message is dropped");
     }
 
     #[test]

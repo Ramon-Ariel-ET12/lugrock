@@ -8,9 +8,34 @@ use std::pin::Pin;
 
 use eventsource_stream::Eventsource;
 use futures::{Stream, StreamExt};
-use harness_api::ProviderError;
+use std::collections::BTreeMap;
+
+use harness_api::{Message, ProviderError};
 use reqwest::RequestBuilder;
 use tokio_util::sync::CancellationToken;
+
+/// The effective named prompt sections across a transcript.
+///
+/// A later system message replaces a section of the same name, and an empty
+/// value removes it, exactly as the `SystemMessage` contract documents. This is
+/// what keeps a tool-guidance section current after the harness announces a
+/// changed tool loadout instead of stacking two versions of it.
+#[must_use]
+pub fn merged_sections(messages: &[Message]) -> Vec<String> {
+    let mut sections: BTreeMap<&str, &str> = BTreeMap::new();
+    for message in messages {
+        if let Message::System(system) = message {
+            for (name, value) in &system.sections {
+                if value.trim().is_empty() {
+                    sections.remove(name.as_str());
+                } else {
+                    sections.insert(name.as_str(), value.as_str());
+                }
+            }
+        }
+    }
+    sections.into_values().map(str::to_string).collect()
+}
 
 /// One decoded server-sent event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +142,43 @@ mod tests {
             data: "[DONE]".into(),
         };
         assert!(event.is_done());
+    }
+
+    #[test]
+    fn sections_merge_by_name_with_the_last_one_winning() {
+        let mut first = harness_api::SystemMessage::text("prompt", 0);
+        first
+            .sections
+            .insert("tools".into(), "old tool guidance".into());
+        first.sections.insert("style".into(), "terse".into());
+        let mut second = harness_api::SystemMessage::text("", 1);
+        second
+            .sections
+            .insert("tools".into(), "new tool guidance".into());
+        let messages = vec![
+            harness_api::Message::System(first),
+            harness_api::Message::user_text("go"),
+            harness_api::Message::System(second),
+        ];
+
+        let sections = merged_sections(&messages);
+        assert_eq!(sections.len(), 2, "one copy per name");
+        assert!(sections.contains(&"new tool guidance".to_string()));
+        assert!(!sections.iter().any(|s| s.contains("old tool")));
+        assert!(sections.contains(&"terse".to_string()));
+    }
+
+    #[test]
+    fn an_empty_section_value_removes_the_section() {
+        let mut first = harness_api::SystemMessage::text("prompt", 0);
+        first.sections.insert("tools".into(), "guidance".into());
+        let mut second = harness_api::SystemMessage::text("", 1);
+        second.sections.insert("tools".into(), "   ".into());
+        let messages = vec![
+            harness_api::Message::System(first),
+            harness_api::Message::System(second),
+        ];
+        assert!(merged_sections(&messages).is_empty());
     }
 
     #[test]

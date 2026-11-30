@@ -67,6 +67,28 @@ wait_for_count() { # pattern minimum timeout_seconds
     return 1
 }
 
+wait_idle() { # timeout_seconds
+    # Only useful once a run is known to have started: "Idle" is also the state
+    # before the first chunk arrives, so a bare idle check can return instantly.
+    wait_for "Status: Idle" "$1" >/dev/null 2>&1 || true
+}
+
+wait_run() { # timeout_seconds
+    # Waits for the lifecycle of a just-submitted prompt: it must be seen working
+    # (streaming or running tools) and then idle. A prompt typed while a run is
+    # live becomes a steering message, which would make the next row race the
+    # queue, so every scripted prompt ends with this.
+    local deadline
+    deadline=$(( $(date +%s) + $1 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if screen | grep -qE "Status: (Streaming|Executing tools)"; then
+            break
+        fi
+        sleep 0.5
+    done
+    wait_idle "$1"
+}
+
 wait_for_file() { # path timeout_seconds
     local path="$1" deadline
     deadline=$(( $(date +%s) + $2 ))
@@ -297,11 +319,11 @@ fi
 # screen match it cannot already exist and cannot be produced by the model.
 if wait_for_file "$TOOL_PROOF" 60 && grep -q "bash-tool-wrote-this" "$TOOL_PROOF"; then
     pass "Tool executed" "the command ran and wrote $TOOL_PROOF"
+    wait_run 45
 else
     fail "Tool executed" "no proof file: the tool did not run"
     fail_screen
 fi
-wait_for "Status: Idle" 20 >/dev/null || true
 
 if wait_for "123457" 15; then
     pass "Tool result in transcript" "the computed result reached the screen"
@@ -341,6 +363,7 @@ fi
 
 # The reload recomposes the tool set; a second command proves it still runs.
 note "Running a command after the reload"
+wait_idle 30
 RELOAD_PROOF="$WORK/reload-proof.txt"
 rm -f "$RELOAD_PROOF"
 type_text "You must call the bash tool, not answer from memory. Run exactly: echo survived-the-reload > $RELOAD_PROOF; echo \$((765432+1))"
@@ -349,6 +372,7 @@ if wait_for_file "$RELOAD_PROOF" 60 && grep -q "survived-the-reload" "$RELOAD_PR
     pass "Tool survives reload" "the recomposed tool set still runs commands"
     if wait_for "765433" 15; then
         pass "Reloaded tool result rendered" "the fresh result reached the screen"
+        wait_run 45
     else
         fail "Reloaded tool result rendered" "the result is not on screen"
         fail_screen
@@ -384,12 +408,19 @@ fi
 
 # --------------------------------------------------------- post-abort recovery
 
+# Let the aborted run settle before typing again: a message posted while the run
+# still holds its id is a steering message, and the E2E must not race that.
+wait_idle 20
 note "Confirming the agent still works"
-ANSWERS_BEFORE="$(screen | grep -cF "HARNESS_OK" || true)"
+# Assert on state transitions, not on a count of a marker: the aborted turn's
+# output can scroll an earlier answer off the screen, and a stale match would
+# make the check pass without a new turn.
 type_text "Reply with exactly: HARNESS_OK"
 press_enter
-if wait_for_count "HARNESS_OK" "$((ANSWERS_BEFORE + 1))" 60 && wait_for "Status: Idle" 30; then
-    pass "Post-abort recovery" "a second prompt completed after the abort"
+SAW_RECOVERY_STREAM=0
+if wait_for "Status: Streaming" 25; then SAW_RECOVERY_STREAM=1; fi
+if [[ $SAW_RECOVERY_STREAM -eq 1 ]] && wait_for "Status: Idle" 60 && screen | grep -qF "HARNESS_OK"; then
+    pass "Post-abort recovery" "a second prompt streamed and settled after the abort"
 else
     fail "Post-abort recovery" "the agent did not recover"
     fail_screen

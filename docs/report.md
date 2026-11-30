@@ -4,21 +4,21 @@
 
 A Rust workspace with a strictly independent agent core, a first-class extension
 system, and three external extensions — a Command Code provider, a terminal
-frontend, and the `bash` tool. The core owns execution, state, events and runtime
-behaviour; providers, user interfaces and tools arrive as extensions through the
-public API.
+frontend with pluggable designs, and the `bash` tool. The core owns execution,
+state, events and runtime behaviour; providers, user interfaces and tools arrive
+as extensions through the public API.
 
 ### Workspace
 
 ```text
-crates/harness-api/                             1.4k LOC   public contract, no I/O
-crates/harness-core/                            3.4k LOC   runtime + extension host + tests
-extensions/command-code-provider-no-official/   3.7k LOC   provider extension + tests
-extensions/tool-bash/                           0.9k LOC   tool extension + tests
-extensions/agent-tui/                           2.7k LOC   frontend extension + tests
-app/own-harness/                                0.4k LOC   composition binary
+crates/harness-api/                             2.8k LOC   public contract, no I/O
+crates/harness-core/                            7.4k LOC   runtime, extension host, tests
+extensions/command-code-provider-no-official/   4.5k LOC   provider extension, tests
+extensions/tool-bash/                           0.9k LOC   tool extension, tests
+extensions/agent-tui/                           6.0k LOC   frontend, designs, layout, tests
+app/own-harness/                                0.3k LOC   composition binary
 docs/ + scripts/                                2.9k lines architecture, mapping, gates, E2E
-                                                20,462 lines of Rust
+                                                21,936 lines of Rust (tests included)
 ```
 
 ### Implemented features
@@ -106,6 +106,20 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   contract it uses for providers; the registry rejects duplicate names, rolls a
   failed extension's tools back, and recomposes the set on `/reload` (the
   transcript keeps what the model saw and the next request carries the delta).
+* **The model is told what it can call**: a named `tools` prompt section lists
+  every registered tool and instructs the model to call them instead of guessing.
+  Verified live: before the change the same model answered "I don't have any tools
+  available"; after it, "Yes, I have a bash tool available for running shell
+  commands", and still did after a `/reload`. Sections merge by name (last wins,
+  empty removes) across the transcript, so a reload replaces the guidance instead
+  of stacking a second copy.
+* **Pluggable designs**: the terminal frontend asks a `design::Design` trait to
+  render each block; `claude` (marker lines) is the default and `cards` draws a
+  rounded frame per conversation block with its name in the top border
+  (`--design cards`, `HARNESS_DESIGN`). `SpecDesign` is the data-driven built-in
+  (open block name → frame + caption), layout counts terminal columns so CJK and
+  emoji keep the walls aligned, and a design can override `render` entirely —
+  proven by a test design supplied from outside the frontend.
 * **The `bash` tool**: one `bash -c` per call with stdin closed, `PAGER=cat` and
   `GIT_TERMINAL_PROMPT=0`; bounded head-and-tail output (32 KiB default, middle
   elided with a byte count), a per-call timeout that kills and reaps the child,
@@ -120,13 +134,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   256 passed, 0 failed
+cargo test --workspace                                   289 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 6, `harness-core` 91 (16 unit + 75 integration
-across 11 files), `command-code-provider-no-official` 57 (38 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 84.
+Test distribution: `harness-api` 6, `harness-core` 97 (18 unit + 79 integration
+across 11 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
+integration), `tool-bash` 18, `agent-tui` 106.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -179,7 +193,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-561787
+Temporary session: harness-e2e-707403
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -224,21 +238,21 @@ Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
-Token accounting                           PASS input=919
-Context metrics                            PASS Context: 965 / 262,144 (0.37%)
+Token accounting                           PASS input=1,021
+Context metrics                            PASS Context: 1,065 / 262,144 (0.41%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-HhPkPT/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-TN6gaJ/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (151 ms)
-Reload keeps provider and model             PASS still on the verified-free model
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (143 ms)
+Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
 Reloaded tool result rendered              PASS the fresh result reached the screen
 Abort behavior                             PASS ctrl+c cancelled the stream
 Post-abort state                           PASS Error status with the abort reason
-Post-abort recovery                        PASS a second prompt completed after the abort
+Post-abort recovery                        PASS a second prompt streamed and settled after the abort
 Terminal rendering                         PASS no escape artefacts in the rendered screen
 Clean shutdown                             PASS terminal restored; the shell accepts input again
 Session isolation                          PASS every pre-existing session survived
@@ -247,7 +261,12 @@ Session isolation                          PASS every pre-existing session survi
 ### What each row actually exercised
 
 * **TUI initialization / rendering**: the real binary in a 132×44 pty inside
-  zellij; assertions are made on the dumped screen buffer.
+  zellij; assertions are made on the dumped screen buffer. The landing panel
+  also shows the registered tool (`tools bash`) and the active design.
+* **Designs**: `claude` is what the E2E drives; `cards` and `/tools` are covered
+  by render tests and by a manual live probe (framed transcript, "Yes, I have a
+  bash tool available", `/tools` → `1 tool: bash (Bash)`, `--design bogus`
+  refused, tool knowledge intact after a reload).
 * **Provider initialization**: `Provider: Command Code` in the panel, plus the
   registry log line.
 * **Free model verification**: from the catalog's cost class, not from the model
@@ -289,7 +308,13 @@ Session isolation                          PASS every pre-existing session survi
   intact; the prompts that follow prove the harness still runs requests afterwards.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while
   `Status: Streaming`, then `error  Operation aborted` and `Status: Error`.
-* **Post-abort recovery**: a second prompt completed afterwards.
+* **Post-abort recovery**: a second prompt streamed and settled afterwards. The
+  check asserts state transitions rather than a count of a marker: the aborted
+  turn's output can scroll an earlier answer off the screen, and a stale match
+  would pass the row without a new turn. The interface also hands a message
+  typed while an aborted run is still settling to `prompt` first (falling back to
+  steering only when the run refuses), because a steer posted into a dead run
+  would sit in a queue nothing drains.
 * **Clean shutdown**: after `Ctrl+Q` the pane returned to a usable shell that
   accepted and ran `echo CLEAN_EXIT`.
 * **Session isolation**: every session that existed before the run still existed

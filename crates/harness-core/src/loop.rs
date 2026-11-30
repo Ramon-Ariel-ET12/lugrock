@@ -1055,11 +1055,22 @@ impl Agent {
             return pending;
         }
 
+        // The prompt's tool guidance must follow the loadout: the delta message
+        // carries the replacement section, and the provider merges sections by
+        // name, so the model never sees two versions of it.
+        // An empty value removes the section: when the reload leaves no tools,
+        // the model must stop being told about the ones it had.
+        let sections = std::collections::BTreeMap::from([(
+            crate::state::TOOLS_SECTION.to_string(),
+            crate::state::tool_section(&self.lock_state().declarations()).unwrap_or_default(),
+        )]);
+
         if let Some(index) = pending_system {
             let mut patched = pending;
             if let Some(Message::System(system)) = patched.get_mut(index) {
                 system.tools_added = added;
                 system.tools_removed = removed;
+                system.sections = sections;
             }
             return patched;
         }
@@ -1073,7 +1084,7 @@ impl Agent {
             insert_at,
             Message::System(SystemMessage {
                 content: Vec::new(),
-                sections: std::collections::BTreeMap::new(),
+                sections,
                 tools_added: added,
                 tools_removed: removed,
                 timestamp: harness_api::now_millis(),

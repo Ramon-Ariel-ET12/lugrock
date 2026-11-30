@@ -12,9 +12,11 @@ pub mod app;
 pub mod attach;
 pub mod command;
 pub mod completion;
+pub mod design;
 pub mod format;
 pub mod icons;
 pub mod keys;
+pub mod layout;
 pub mod palette;
 pub mod ui;
 
@@ -51,6 +53,8 @@ pub struct TuiConfig {
     pub icons: Option<icons::IconPack>,
     /// Color palette; defaults to `HARNESS_PALETTE` or the built-in dark palette.
     pub palette: Option<palette::ColorPalette>,
+    /// Presentation design; defaults to `HARNESS_DESIGN` or `claude`.
+    pub design: Option<std::sync::Arc<dyn design::Design>>,
 }
 
 impl Default for TuiConfig {
@@ -60,6 +64,7 @@ impl Default for TuiConfig {
             root: None,
             icons: None,
             palette: None,
+            design: None,
         }
     }
 }
@@ -98,6 +103,9 @@ impl AgentTui {
         }
         if let Some(palette) = self.config.palette.clone() {
             app.palette = palette;
+        }
+        if let Some(design) = self.config.design.clone() {
+            app.design = design;
         }
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
@@ -286,10 +294,24 @@ pub async fn handle_key(
                     return Ok(false);
                 }
             };
-            let result = if app.is_running() {
+            let result = if app.accepts_steering() {
                 api.steer(composed)
             } else {
-                api.prompt(composed).await.map(|_| ())
+                match api.prompt(composed.clone()).await {
+                    Ok(_) => Ok(()),
+                    // The previous run is finishing (typically right after an
+                    // abort): it has no drain point left, so a steering message
+                    // would vanish. Give the line back with an explanation
+                    // instead of losing the prompt silently.
+                    Err(harness_api::HarnessError::AlreadyRunning) if app.is_running() => {
+                        app.input.set(&text);
+                        app.record_notice(
+                            "the previous run is still finishing — press ⏎ again in a moment",
+                        );
+                        return Ok(false);
+                    }
+                    Err(error) => Err(error),
+                }
             };
             if let Err(error) = result {
                 app.record_error(error.to_string());
@@ -342,6 +364,23 @@ pub async fn handle_command(
             }
             Ok(false)
         }
+        command::Command::Tools => {
+            // Ask the runtime, so a tool registered by a recent reload shows.
+            app.refresh(api.snapshot());
+            let tools = app.snapshot.tools.clone();
+            if tools.is_empty() {
+                app.record_notice("no tools registered — the model can only answer from memory");
+            } else {
+                let names = tools
+                    .iter()
+                    .map(|tool| format!("{} ({})", tool.name, tool.label))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let noun = if tools.len() == 1 { "tool" } else { "tools" };
+                app.record_notice(format!("{} {noun}: {names}", tools.len()));
+            }
+            Ok(false)
+        }
         command::Command::Help => {
             for line in command::HELP_LINES {
                 app.record_notice(line);
@@ -377,6 +416,7 @@ mod tests {
         events: Mutex<Vec<HarnessEvent>>,
         prompts: Mutex<Vec<String>>,
         steers: Mutex<Vec<String>>,
+        prompt_error: Mutex<Option<harness_api::HarnessError>>,
         aborts: Mutex<usize>,
         reloads: Mutex<usize>,
         reload_error: Mutex<Option<harness_api::HarnessError>>,
@@ -390,6 +430,7 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 prompts: Mutex::new(Vec::new()),
                 steers: Mutex::new(Vec::new()),
+                prompt_error: Mutex::new(None),
                 aborts: Mutex::new(0),
                 reloads: Mutex::new(0),
                 reload_error: Mutex::new(None),
@@ -419,6 +460,10 @@ mod tests {
 
         fn fail_reload(&self, error: harness_api::HarnessError) {
             *self.reload_error.lock().unwrap() = Some(error);
+        }
+
+        fn fail_prompt(&self, error: harness_api::HarnessError) {
+            *self.prompt_error.lock().unwrap() = Some(error);
         }
     }
 
@@ -450,6 +495,9 @@ mod tests {
         }
 
         async fn prompt(&self, text: String) -> Result<RunId, harness_api::HarnessError> {
+            if let Some(error) = self.prompt_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.prompts.lock().unwrap().push(text);
             Ok(RunId::new("run-1"))
         }
@@ -737,6 +785,7 @@ mod tests {
 
         let mut running = runtime.snapshot();
         running.run_id = Some(RunId::new("run-1"));
+        running.status = harness_api::AgentStatus::Streaming;
         runtime.set_snapshot(running);
         app.refresh(runtime.snapshot());
 
@@ -755,6 +804,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_prompt_after_an_abort_is_not_lost_to_a_finishing_run() {
+        // The run keeps its id until `agent_end` arrives; status is no longer
+        // Streaming. A steer posted in that window would sit in a queue nothing
+        // drains, so the message must be offered as a prompt.
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let mut settling = runtime.snapshot();
+        settling.run_id = Some(RunId::new("run-1"));
+        settling.status = harness_api::AgentStatus::Error;
+        runtime.set_snapshot(settling);
+        app.refresh(runtime.snapshot());
+
+        submit(&mut app, runtime.as_ref(), "after the abort").await;
+
+        assert_eq!(runtime.prompts(), vec!["after the abort".to_string()]);
+        assert!(
+            runtime.steers().is_empty(),
+            "nothing is queued into a dead run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_refused_by_a_finishing_run_comes_back_to_the_line() {
+        // Run id set, status not yet Streaming, and the runtime refuses: a steer
+        // would be posted into a run that is past its last drain, so the text is
+        // handed back with an explanation instead of vanishing.
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.fail_prompt(harness_api::HarnessError::AlreadyRunning);
+        let mut app = bootstrap(runtime.as_ref());
+        let mut settling = runtime.snapshot();
+        settling.run_id = Some(RunId::new("run-1"));
+        settling.status = harness_api::AgentStatus::Idle;
+        runtime.set_snapshot(settling);
+        app.refresh(runtime.snapshot());
+
+        submit(&mut app, runtime.as_ref(), "keep me").await;
+
+        assert!(runtime.prompts().is_empty(), "the prompt was refused");
+        assert!(
+            runtime.steers().is_empty(),
+            "nothing is queued into a dying run"
+        );
+        assert_eq!(app.input.text(), "keep me", "the line is given back");
+        let notice = app.notices.last().expect("a notice");
+        assert!(notice.contains("still finishing"), "{notice}");
+        assert!(app.error.is_none(), "this is not an error state");
+    }
+
+    #[tokio::test]
     async fn escape_aborts_a_running_turn_and_ctrl_c_quits_when_idle() {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut app = bootstrap(runtime.as_ref());
@@ -770,6 +868,7 @@ mod tests {
 
         let mut running = runtime.snapshot();
         running.run_id = Some(RunId::new("run-1"));
+        running.status = harness_api::AgentStatus::Streaming;
         runtime.set_snapshot(running);
         app.refresh(runtime.snapshot());
         handle_key(
@@ -1267,6 +1366,10 @@ mod tests {
             screen.contains("tools bash, web_search"),
             "the empty screen names what the model can call:\n{screen}"
         );
+        assert!(
+            screen.contains("design claude"),
+            "the active design is visible before the first prompt:\n{screen}"
+        );
     }
 
     #[tokio::test]
@@ -1275,6 +1378,187 @@ mod tests {
         let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
         let screen = render_ascii(&mut app, 100, 40);
         assert!(screen.contains("no tools registered"));
+    }
+
+    // ------------------------------------------------------------- design
+
+    fn conversation_snapshot() -> AgentSnapshot {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut snapshot = runtime.snapshot();
+        let mut assistant = AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "m",
+            ThinkingLevel::Off,
+        );
+        assistant
+            .content
+            .push(Content::Thinking(harness_api::ThinkingContent::new(
+                "weighing the options",
+            )));
+        assistant
+            .content
+            .push(Content::ToolCall(harness_api::ToolCall::new(
+                "1",
+                "bash",
+                serde_json::json!({"command": "ls"}),
+            )));
+        assistant.content.push(Content::text("here is the answer"));
+        snapshot.messages = Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::User(harness_api::UserMessage {
+                content: vec![Content::text("do the thing")],
+                timestamp: 0,
+            }),
+            Message::Assistant(assistant),
+            Message::ToolResult(harness_api::ToolResultMessage {
+                tool_call_id: "1".into(),
+                tool_name: "bash".into(),
+                content: vec![Content::text("file-a\nfile-b")],
+                details: None,
+                usage: None,
+                is_error: false,
+                duration_ms: Some(4),
+                timestamp: 0,
+            }),
+        ]);
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn the_cards_design_frames_every_conversation_block() {
+        let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
+        app.design = design::cards();
+        let screen = render_ascii(&mut app, 100, 40);
+
+        for caption in ["user", "thinking", "tool", "agent", "result"] {
+            assert!(
+                screen.contains(&format!(" {caption} ")),
+                "the `{caption}` block has a caption:\n{screen}"
+            );
+        }
+        assert!(screen.contains('╭'), "frames are drawn");
+        assert!(screen.contains('╰'), "frames are closed");
+        let body_rows = screen
+            .lines()
+            .filter(|line| line.contains('│') && line.contains("here is the answer"))
+            .count();
+        assert_eq!(body_rows, 1, "the answer sits inside a framed row");
+    }
+
+    #[tokio::test]
+    async fn a_card_spans_the_transcript_width() {
+        let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
+        app.design = design::cards();
+        let screen = render_ascii(&mut app, 100, 40);
+        let top = screen
+            .lines()
+            .find(|line| line.contains("╭") && line.contains(" thinking "))
+            .expect("a thinking card");
+        // The transcript area is the terminal width minus the scrollbar column;
+        // the renderer pads the rest of the terminal row with spaces.
+        assert_eq!(
+            top.trim_end().chars().count(),
+            99,
+            "the card fills the row: {top:?}"
+        );
+        let bottom = screen.lines().filter(|line| line.contains('╰')).count();
+        assert!(bottom >= 5, "every card is closed: {bottom}");
+    }
+
+    #[tokio::test]
+    async fn the_claude_design_draws_no_frames() {
+        let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
+        app.design = design::claude();
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(
+            !screen.contains('╭') && !screen.contains('│'),
+            "no frame characters in the marker design:\n{screen}"
+        );
+        assert!(
+            screen.contains("weighing the options"),
+            "the reasoning text is shown as a marker line:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_command_lists_what_the_model_can_call() {
+        let mut snapshot = snapshot_with(true);
+        snapshot.tools = vec![tool_descriptor("bash", "Bash")];
+        let runtime = MockRuntime::new(snapshot);
+        let mut app = bootstrap(runtime.as_ref());
+        submit(&mut app, runtime.as_ref(), "/tools").await;
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(
+            screen.contains("1 tool: bash (Bash)"),
+            "/tools names the tool:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_command_reports_an_empty_tool_set() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        submit(&mut app, runtime.as_ref(), "/tools").await;
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(screen.contains("no tools registered"));
+    }
+
+    #[tokio::test]
+    async fn the_interface_renders_through_the_design_it_is_given() {
+        // A design defined in the test, not one the interface knows: proves the
+        // TUI defers to whatever design it is handed instead of patching a
+        // built-in one.
+        #[derive(Debug)]
+        struct Terse;
+
+        impl design::Design for Terse {
+            fn id(&self) -> &'static str {
+                "terse"
+            }
+            fn name(&self) -> &'static str {
+                "Terse"
+            }
+            fn description(&self) -> &'static str {
+                "no chrome"
+            }
+            fn blocks(&self) -> Vec<&str> {
+                Vec::new()
+            }
+            fn style(&self, _kind: &str) -> Option<&design::BlockStyle> {
+                None
+            }
+            fn render(
+                &self,
+                view: &design::BlockView<'_>,
+                lines: &mut Vec<ratatui::text::Line<'static>>,
+            ) {
+                for chunk in crate::layout::wrap(view.text, view.width.saturating_sub(2)) {
+                    lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                        format!("«{chunk}»"),
+                        view.style,
+                    )));
+                }
+            }
+        }
+
+        let runtime = MockRuntime::new(conversation_snapshot());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        app.design = Arc::new(Terse);
+        let screen = render_ascii(&mut app, 100, 40);
+
+        assert!(
+            screen.contains("«do the thing»"),
+            "the custom design drew the user block:\n{screen}"
+        );
+        assert!(
+            screen.contains("«here is the answer»"),
+            "the custom design drew the agent block"
+        );
+        assert!(
+            !screen.contains('╭'),
+            "no built-in chrome leaked into a custom design"
+        );
     }
 
     // ------------------------------------------------------------- palette

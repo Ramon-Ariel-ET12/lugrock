@@ -23,16 +23,20 @@ use crate::usage::AnthropicUsage;
 pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
+    let mut sections = super::merged_sections(&request.messages);
 
     for message in &request.messages {
         match message {
             Message::System(system_message) => {
                 let mut text = system_message.text_content();
-                for section in system_message.sections.values() {
+                for section in sections.drain(..) {
                     if !text.is_empty() {
                         text.push_str("\n\n");
                     }
-                    text.push_str(section);
+                    text.push_str(&section);
+                }
+                if text.trim().is_empty() {
+                    continue;
                 }
                 if system.is_empty() {
                     system = text;
@@ -455,6 +459,62 @@ mod tests {
             })
             .expect("done");
         assert_eq!(message.stop_reason, StopReason::Length);
+    }
+
+    #[test]
+    fn a_system_message_without_text_does_not_become_an_empty_block() {
+        let mut request = CompletionRequest {
+            model: ModelInfo {
+                id: ModelId::new("command-code", "claude-test"),
+                display_name: "Claude".into(),
+                api_format: ApiFormat::AnthropicMessages,
+                context_window: 200_000,
+                max_output_tokens: Some(4096),
+                supports_reasoning: true,
+                supported_modalities: vec![harness_api::Modality::Text],
+                pricing: None,
+                cost_class: harness_api::CostClass::Unknown,
+                base_url: None,
+            },
+            messages: vec![
+                Message::System(harness_api::SystemMessage::text("be terse", 0)),
+                Message::System(harness_api::SystemMessage::text("", 1)),
+                Message::user_text("hi"),
+            ],
+            tools: Vec::new(),
+            thinking_level: ThinkingLevel::Off,
+            max_output_tokens: None,
+            session_id: None,
+        };
+        let encoded = body(&request, true);
+        assert_eq!(encoded["system"], "be terse");
+        let empty_te = encoded["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| {
+                message["content"].as_array().is_some_and(|content| {
+                    content
+                        .iter()
+                        .any(|block| block["text"].as_str() == Some(""))
+                })
+            })
+            .count();
+        assert_eq!(empty_te, 0, "no empty text blocks are sent");
+
+        // A section on a later message still reaches the prompt.
+        let mut delta = harness_api::SystemMessage::text("", 2);
+        delta
+            .sections
+            .insert("tools".into(), "use the tools".into());
+        request.messages.push(Message::System(delta));
+        let encoded = body(&request, true);
+        assert!(
+            encoded["system"]
+                .as_str()
+                .unwrap_or("")
+                .contains("use the tools")
+        );
     }
 
     #[test]

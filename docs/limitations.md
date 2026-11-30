@@ -30,6 +30,30 @@ providers.
   progress events for a running command.
 * **A non-zero exit is an error result** with the code in the text and in
   `details.exit_code`; the model sees the failure rather than a silent success.
+* **The model is told about the tools, but it can still ignore them.** The prompt
+  section makes "I have no tools" unlikely, not impossible: a small model may
+  still answer from memory. The runtime cannot force a call.
+
+## Interface designs
+
+* **Two designs, selected at startup.** `claude` (default) and `cards`, chosen by
+  `--design` or `HARNESS_DESIGN`. There is no live switch, no per-design file, and
+  no theme directory yet; a design is a trait, but only the in-process built-ins
+  are wired to the CLI.
+* **Cards are outline and text only.** No background fill, by design; the caption
+  carries the block's color and the walls use the palette's `border` role.
+* **Below 12 columns, or when a caption does not fit, a framed block degrades to a
+  marker line** rather than drawing a broken frame.
+* **No diff block yet.** The design supports any open block name, but no tool
+  produces a diff, so nothing asks for a `diff` style.
+
+## Input timing
+
+* **A prompt typed while a run is genuinely working becomes a steering message**
+  (drained at the next turn boundary), as in Pi.
+* **A prompt typed while an aborted run is still settling is handed back** to the
+  input line with a notice, because that run is past its last drain point and a
+  queued message would be lost. Press enter again a moment later.
 
 ## Deviations from Pi, and why
 

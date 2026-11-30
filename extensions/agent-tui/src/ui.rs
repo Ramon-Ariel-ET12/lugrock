@@ -15,10 +15,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
+use std::sync::Arc;
+
 use crate::app::AppState;
 use crate::attach;
+use crate::design::{self, BlockView, Design};
 use crate::format;
 use crate::icons::{Icon, IconPack};
+use crate::layout::wrap;
 use crate::palette::{self, ColorPalette};
 
 /// Below this width the footer stacks its pairs instead of using two columns.
@@ -33,6 +37,7 @@ type Role = &'static str;
 struct Look<'a> {
     icons: IconPack,
     palette: &'a ColorPalette,
+    design: &'a Arc<dyn Design>,
 }
 
 impl<'a> Look<'a> {
@@ -40,6 +45,7 @@ impl<'a> Look<'a> {
         Self {
             icons: app.icons,
             palette: &app.palette,
+            design: &app.design,
         }
     }
 
@@ -495,13 +501,14 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
             Message::System(system) => {
                 let text = system.text_content();
                 if !text.trim().is_empty() {
-                    push_marked(
+                    push_block(
                         &mut lines,
+                        &look,
+                        design::block::NOTE,
                         look.icons.of(Icon::Note),
                         palette::role::MUTED,
                         &text,
                         width,
-                        &look,
                     );
                 }
             }
@@ -513,13 +520,14 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let (visible, chips) = attach::split(&text);
-                push_marked(
+                push_block(
                     &mut lines,
+                    &look,
+                    design::block::USER,
                     look.icons.of(Icon::User),
                     palette::role::USER,
                     &visible,
                     width,
-                    &look,
                 );
                 for chip in chips {
                     let (glyph, role) = if chip.dir {
@@ -527,7 +535,15 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                     } else {
                         (look.icons.of(Icon::File), palette::role::ATTACHMENT)
                     };
-                    push_marked(&mut lines, glyph, role, &chip.label, width, &look);
+                    push_block(
+                        &mut lines,
+                        &look,
+                        design::block::ATTACHMENT,
+                        glyph,
+                        role,
+                        &chip.label,
+                        width,
+                    );
                 }
             }
             Message::Assistant(assistant) => {
@@ -544,13 +560,14 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     }
 
     for notice in &app.notices {
-        push_marked(
+        push_block(
             &mut lines,
+            &look,
+            design::block::NOTE,
             look.icons.of(Icon::Note),
             palette::role::INFO,
             notice,
             width,
-            &look,
         );
     }
     lines
@@ -569,24 +586,22 @@ fn banner(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'static>> {
     let cwd = app.root.display().to_string();
 
     let mut lines = Vec::new();
-    push_marked(
+    push_with_style(
         &mut lines,
         look.icons.of(Icon::App),
-        palette::role::PRIMARY,
+        look.style(palette::role::PRIMARY),
         &format!(
             "own-harness {} · {provider} · {model}",
             env!("CARGO_PKG_VERSION")
         ),
         width,
-        look,
     );
-    push_marked(
+    push_with_style(
         &mut lines,
         look.icons.of(Icon::Cwd),
-        palette::role::MUTED,
+        look.style(palette::role::MUTED),
         &format!("{cwd} · /help commands · @path attaches files"),
         width,
-        look,
     );
     lines.push(Line::from(""));
     lines
@@ -610,7 +625,7 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
         ]));
     };
     let item = |lines: &mut Vec<Line<'static>>, text: &str| {
-        push_marked(lines, "", palette::role::MUTED, text, width, look);
+        push_with_style(lines, "", look.style(palette::role::MUTED), text, width);
     };
 
     lines.push(Line::from(""));
@@ -675,7 +690,8 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
     item(
         &mut lines,
         &format!(
-            "{tools} · transcript {} message(s)",
+            "{tools} · design {} · transcript {} message(s)",
+            look.design.id(),
             snapshot.messages.len().saturating_sub(1)
         ),
     );
@@ -692,13 +708,14 @@ fn push_assistant(
 ) {
     let thinking = assistant.thinking_content();
     if !thinking.is_empty() {
-        push_marked(
+        push_block(
             lines,
+            look,
+            design::block::THINKING,
             look.icons.of(Icon::Thinking),
             palette::role::THINKING,
             &thinking,
             width,
-            look,
         );
     }
     for call in assistant.tool_calls() {
@@ -710,17 +727,26 @@ fn push_assistant(
         } else {
             look.style(palette::role::TOOL)
         };
-        push_with_style(lines, look.icons.of(Icon::Tool), color, &line, width);
+        push_block_styled(
+            lines,
+            look,
+            design::block::TOOL,
+            look.icons.of(Icon::Tool),
+            color,
+            &line,
+            width,
+        );
     }
     let text = assistant.text_content();
     if !text.is_empty() {
-        push_marked(
+        push_block(
             lines,
+            look,
+            design::block::AGENT,
             look.icons.of(Icon::Agent),
             palette::role::AGENT,
             &text,
             width,
-            look,
         );
     }
     if assistant.is_failure() {
@@ -728,25 +754,25 @@ fn push_assistant(
             .error_message
             .clone()
             .unwrap_or_else(|| "request failed".to_string());
-        push_marked(
+        push_block(
             lines,
+            look,
+            design::block::ERROR,
             look.icons.of(Icon::Error),
             palette::role::ERROR,
             &message,
             width,
-            look,
         );
     }
     if let Some(elapsed) = elapsed {
         let frame = elapsed.max(0.0).round() as usize;
         let spinner = ["✻", "✶", "✷", "✸"][frame % 4];
-        push_marked(
+        push_with_style(
             lines,
             "",
-            palette::role::ACCENT,
+            look.style(palette::role::ACCENT),
             &format!("{spinner} streaming… {elapsed:.1}s"),
             width,
-            look,
         );
     }
 }
@@ -767,27 +793,69 @@ fn push_tool_result(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let (glyph, role) = if result.is_error {
-        (look.icons.of(Icon::Error), palette::role::ERROR)
+    let (block_name, glyph, role) = if result.is_error {
+        (
+            design::block::ERROR,
+            look.icons.of(Icon::Error),
+            palette::role::ERROR,
+        )
     } else {
-        (look.icons.of(Icon::Result), palette::role::MUTED)
+        (
+            design::block::RESULT,
+            look.icons.of(Icon::Result),
+            palette::role::MUTED,
+        )
     };
-    push_marked(lines, glyph, role, &text, width, look);
+    push_block(lines, look, block_name, glyph, role, &text, width);
 }
 
-/// Pushes one marked block, coloring it by palette role.
-fn push_marked(
+/// Pushes one block through the active design.
+fn push_block(
     lines: &mut Vec<Line<'static>>,
+    look: &Look<'_>,
+    block_name: &str,
     marker: &str,
     role: Role,
     text: &str,
     width: usize,
-    look: &Look<'_>,
 ) {
-    push_with_style(lines, marker, look.style(role), text, width);
+    push_block_styled(
+        lines,
+        look,
+        block_name,
+        marker,
+        look.style(role),
+        text,
+        width,
+    );
 }
 
-/// Pushes one marked block with an explicit style.
+/// Pushes one block with an explicit body style (tool calls carry their own
+/// `tool.<name>` color). The design decides the shape; the interface only
+/// supplies the content, the glyph, the color and the width.
+fn push_block_styled(
+    lines: &mut Vec<Line<'static>>,
+    look: &Look<'_>,
+    block_name: &str,
+    marker: &str,
+    style: Style,
+    text: &str,
+    width: usize,
+) {
+    let view = BlockView {
+        kind: block_name,
+        text,
+        marker,
+        style,
+        width,
+        palette: look.palette,
+        icons: look.icons,
+    };
+    look.design.render(&view, lines);
+}
+
+/// Pushes one marker line with an explicit style. Used for chrome the design
+/// does not own: the banner, the landing panel, the streaming indicator.
 fn push_with_style(
     lines: &mut Vec<Line<'static>>,
     marker: &str,
@@ -812,59 +880,6 @@ fn push_with_style(
     }
 }
 
-/// Wraps text on word boundaries (and hard-breaks long words).
-#[must_use]
-pub fn wrap(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(4);
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        if raw_line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        for word in raw_line.split_whitespace() {
-            let mut word = word;
-            while word.chars().count() > width {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-                let (head, tail) = split_at_chars(word, width);
-                out.push(head.to_string());
-                word = tail;
-            }
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.chars().count() + 1 + word.chars().count() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                out.push(std::mem::take(&mut current));
-                current.push_str(word);
-            }
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn split_at_chars(text: &str, at: usize) -> (&str, &str) {
-    let mut boundary = 0;
-    for (count, (index, character)) in text.char_indices().enumerate() {
-        if count == at {
-            boundary = index;
-            break;
-        }
-        boundary = index + character.len_utf8();
-    }
-    text.split_at(boundary)
-}
-
 /// One-line model description used by tests and headers.
 #[must_use]
 pub fn model_label(model: Option<&ModelInfo>) -> String {
@@ -883,34 +898,6 @@ pub fn context_line(context: &ContextUsage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wrapping_respects_the_width() {
-        let wrapped = wrap("one two three four five", 9);
-        assert!(wrapped.iter().all(|line| line.chars().count() <= 9));
-        assert_eq!(wrapped, vec!["one two", "three", "four five"]);
-    }
-
-    #[test]
-    fn wrapping_hard_breaks_long_words() {
-        let wrapped = wrap("supercalifragilistic", 8);
-        assert!(wrapped.iter().all(|line| line.chars().count() <= 8));
-        assert_eq!(wrapped.concat(), "supercalifragilistic");
-    }
-
-    #[test]
-    fn wrapping_handles_unicode() {
-        let wrapped = wrap("héllo wörld ünïcode", 6);
-        for line in &wrapped {
-            assert!(line.chars().count() <= 6);
-        }
-        assert!(wrapped.join(" ").contains("wörld"));
-    }
-
-    #[test]
-    fn empty_paragraphs_survive() {
-        assert_eq!(wrap("a\n\nb", 20), vec!["a", "", "b"]);
-    }
 
     #[test]
     fn the_footer_stacks_pairs_on_a_narrow_terminal() {
