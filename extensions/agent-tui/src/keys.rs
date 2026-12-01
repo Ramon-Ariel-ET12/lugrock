@@ -25,9 +25,9 @@ pub enum Action {
     Abort,
     /// Stop the frontend.
     Quit,
-    /// Scroll up one line.
+    /// Scroll up one line (the mouse wheel and `PageUp`).
     ScrollUp,
-    /// Scroll down one line.
+    /// Scroll down one line (the mouse wheel and `PageDown`).
     ScrollDown,
     /// Scroll up one page.
     PageUp,
@@ -77,8 +77,6 @@ pub fn action_for(key: KeyEvent, running: bool) -> Action {
         KeyCode::Right => Action::Right,
         KeyCode::Home => Action::Home,
         KeyCode::End => Action::End,
-        KeyCode::Up => Action::ScrollUp,
-        KeyCode::Down => Action::ScrollDown,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Tab => Action::Complete,
@@ -140,8 +138,12 @@ mod tests {
 
     #[test]
     fn scrolling_keys_map_to_scroll_actions() {
-        assert_eq!(action_for(key(KeyCode::Up), false), Action::ScrollUp);
-        assert_eq!(action_for(key(KeyCode::Down), false), Action::ScrollDown);
+        assert_eq!(
+            action_for(key(KeyCode::Up), false),
+            Action::None,
+            "arrows leave the transcript alone; the wheel does not get to scroll it"
+        );
+        assert_eq!(action_for(key(KeyCode::Down), false), Action::None);
         assert_eq!(action_for(key(KeyCode::PageUp), false), Action::PageUp);
         assert_eq!(action_for(key(KeyCode::PageDown), false), Action::PageDown);
         assert_eq!(action_for(ctrl('e'), false), Action::ScrollToBottom);

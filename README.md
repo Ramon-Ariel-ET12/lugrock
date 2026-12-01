@@ -207,7 +207,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 363 tests, no API key needed
+cargo test --workspace           # 367 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -313,6 +313,13 @@ refuses a model whose price the catalog does not publish unless
 Glyphs come from a Nerd Font by default; `--icons ascii` (or `HARNESS_ICONS=ascii`)
 switches to a single-width fallback on a terminal without one, and the footer
 stacks its pairs into one column below 96 columns.
+
+The interface captures the mouse so the wheel scrolls the conversation instead
+of the terminal's scrollback (hold Shift to select text as usual), and the
+completion list — commands, skill names, `@paths` — takes the full width of the
+screen. Arrow keys move the cursor and the completion highlight, never the
+transcript: `PageUp`/`PageDown` scroll a page and `Ctrl+E` jumps back to the
+newest output.
 
 ## Documentation
 

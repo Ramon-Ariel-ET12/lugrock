@@ -169,13 +169,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   363 passed, 0 failed
+cargo test --workspace                                   367 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution: `harness-api` 12, `harness-core` 130 (32 unit + 98 integration
 across 13 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 126, `own-harness` 15.
+integration), `tool-bash` 18, `agent-tui` 130, `own-harness` 15.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -394,7 +394,7 @@ Session isolation                          PASS every pre-existing session survi
 
 | Layer | How it was validated |
 |---|---|
-| Core semantics, extension system, provider protocol parsing, TUI rendering, skills (discovery, activation, budgets, resources, marketplace parsing, guard) | automated tests (363), no network |
+| Core semantics, extension system, provider protocol parsing, TUI rendering, skills (discovery, activation, budgets, resources, marketplace parsing, guard) | automated tests (367), no network |
 | Command Code HTTP + SSE | live, two routes on a verified-free model; `/messages` fixture-tested only |
 | Terminal behaviour | automated driving of a real zellij session (`scripts/e2e-zellij.sh`), assertions on dumped screen contents |
 | Manual inspection | the same screens were inspected by hand while debugging the script; no row in the table above is based on manual inspection alone |

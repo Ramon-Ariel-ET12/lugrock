@@ -141,14 +141,11 @@ impl Completion {
     }
 }
 
-fn first_line_hint(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.chars().count() > 70 {
-        line.chars().take(67).collect::<String>() + "..."
-    } else {
-        line.to_string()
-    }
-}
+/// How many notice lines stay in the transcript.
+pub const MAX_NOTICES: usize = 24;
+
+/// Lines one mouse-wheel notch moves, matching what terminals usually scroll.
+pub const WHEEL_LINES: usize = 3;
 
 /// What the event loop should do after applying an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,7 +168,11 @@ pub struct AppState {
     /// Input line.
     pub input: Input,
     /// Scroll offset in conversation lines; `usize::MAX` means "follow the tail".
-    pub scroll: usize,
+    /// Lines scrolled back from the newest output; `0` follows the tail.
+    ///
+    /// Distance from the bottom, not from the top: new output keeps the view
+    /// still when the user scrolled back, and following stays the default.
+    pub scroll_back: usize,
     /// Transient error from a rejected command.
     pub error: Option<String>,
     /// Informational lines produced by slash commands, newest last.
@@ -223,7 +224,7 @@ impl AppState {
             skills_scope: None,
             snapshot,
             input: Input::default(),
-            scroll: usize::MAX,
+            scroll_back: 0,
             error: None,
             notices: Vec::new(),
             root,
@@ -242,7 +243,7 @@ impl AppState {
             self.run_id.clone_from(&snapshot.run_id);
             self.run_started = snapshot.run_id.as_ref().map(|_| Instant::now());
             if snapshot.run_id.is_some() {
-                self.scroll = usize::MAX;
+                self.scroll_back = 0;
             }
         }
         self.snapshot = snapshot;
@@ -287,18 +288,19 @@ impl AppState {
     /// Records a rejected command.
     pub fn record_error(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
-        self.scroll = usize::MAX;
+        self.scroll_back = 0;
     }
 
     /// Records an informational line from a slash command.
     pub fn record_notice(&mut self, notice: impl Into<String>) {
         self.error = None;
         self.notices.push(notice.into());
-        // Keep the transcript readable: only the recent notices are shown.
-        if self.notices.len() > 8 {
+        // Keep the transcript readable without cutting a listing in half:
+        // `/skills` alone can produce a dozen lines.
+        if self.notices.len() > MAX_NOTICES {
             self.notices.remove(0);
         }
-        self.scroll = usize::MAX;
+        self.scroll_back = 0;
     }
 
     /// Applies an editing or navigation action.
@@ -374,7 +376,7 @@ impl AppState {
                 Outcome::None
             }
             Action::ScrollToBottom => {
-                self.scroll = usize::MAX;
+                self.scroll_back = 0;
                 Outcome::None
             }
             Action::ClearInput => {
@@ -393,20 +395,21 @@ impl AppState {
         }
     }
 
-    fn scroll_up(&mut self, amount: usize) {
-        let current = if self.scroll == usize::MAX {
-            0
-        } else {
-            self.scroll
-        };
-        self.scroll = current.saturating_sub(amount);
+    /// Scrolls back towards older output. The viewport clamps it at the top,
+    /// so an over-scroll is harmless.
+    pub fn scroll_up(&mut self, amount: usize) {
+        self.scroll_back = self.scroll_back.saturating_add(amount);
     }
 
-    fn scroll_down(&mut self, amount: usize) {
-        if self.scroll == usize::MAX {
-            return;
-        }
-        self.scroll = self.scroll.saturating_add(amount);
+    /// Scrolls towards the newest output; reaching `0` resumes following.
+    pub fn scroll_down(&mut self, amount: usize) {
+        self.scroll_back = self.scroll_back.saturating_sub(amount);
+    }
+
+    /// True when the view follows new output.
+    #[must_use]
+    pub fn following(&self) -> bool {
+        self.scroll_back == 0
     }
 
     /// Status text of the runtime.
@@ -461,7 +464,7 @@ impl AppState {
         let (kind, candidates) = if let Some(typed) = self.command_token() {
             (
                 CompletionKind::Command,
-                completion::command_candidates(&typed),
+                completion::command_candidates(&typed, &self.snapshot.skills),
             )
         } else if let Some((_, typed)) = self.reference_token() {
             (
@@ -495,33 +498,6 @@ impl AppState {
         let text = self.input.text();
         if self.input.cursor() != text.chars().count() {
             return None;
-        }
-        let names = |prefix: &str| -> Vec<completion::Candidate> {
-            let needle = prefix.to_lowercase();
-            let mut candidates = self
-                .snapshot
-                .skills
-                .iter()
-                .filter(|skill| skill.user_invocable)
-                .filter(|skill| skill.name.as_str().to_lowercase().starts_with(&needle))
-                .map(|skill| {
-                    completion::Candidate::command(
-                        format!("/skill:{}", skill.name),
-                        first_line_hint(&skill.description),
-                    )
-                })
-                .collect::<Vec<_>>();
-            candidates.sort_by(|a, b| a.value.cmp(&b.value));
-            candidates.truncate(completion::LIMIT);
-            candidates
-        };
-
-        if let Some(rest) = text.strip_prefix("/skill:") {
-            if rest.contains(char::is_whitespace) {
-                return None;
-            }
-            let candidates = names(rest);
-            return (!candidates.is_empty()).then_some(candidates);
         }
         let rest = text
             .strip_prefix("/skills ")
@@ -718,16 +694,18 @@ mod tests {
     fn scrolling_clamps_and_bottom_resets() {
         let mut app = state();
         app.apply(&Action::ScrollToBottom);
-        assert_eq!(app.scroll, usize::MAX);
+        assert_eq!(app.scroll_back, 0, "the tail is the default view");
         app.apply(&Action::ScrollUp);
         assert_eq!(
-            app.scroll, 0,
-            "scrolling up from the tail starts at the top"
+            app.scroll_back, 1,
+            "the first step back is one line, not the whole transcript"
         );
         app.apply(&Action::ScrollDown);
-        assert_eq!(app.scroll, 1);
+        assert_eq!(app.scroll_back, 0);
+        assert!(app.following());
+        app.apply(&Action::ScrollUp);
         app.apply(&Action::ScrollToBottom);
-        assert_eq!(app.scroll, usize::MAX);
+        assert_eq!(app.scroll_back, 0);
     }
 
     #[test]
@@ -736,11 +714,11 @@ mod tests {
         app.record_error("broken");
         app.record_notice("reloaded");
         assert!(app.error.is_none());
-        for index in 0..20 {
+        for index in 0..40 {
             app.record_notice(format!("notice {index}"));
         }
-        assert_eq!(app.notices.len(), 8);
-        assert_eq!(app.notices.last().map(String::as_str), Some("notice 19"));
+        assert_eq!(app.notices.len(), MAX_NOTICES);
+        assert_eq!(app.notices.last().map(String::as_str), Some("notice 39"));
     }
 
     #[test]

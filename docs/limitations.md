@@ -92,6 +92,16 @@ providers.
 * **`agents/` is indexed but not interpreted.** Vendor per-agent files are listed
   and readable; no agent-specific override logic exists yet.
 
+## Interface
+
+* **The mouse is captured** so the wheel can scroll the transcript rather than the
+  terminal's scrollback. Selecting text with the mouse then needs the terminal's
+  own bypass (usually holding `Shift`); `Ctrl+Shift+C`-style copy shortcuts are
+  unaffected.
+* **Scrolling is instant, not animated**, and only three inputs drive it: the
+  wheel, `PageUp`/`PageDown` and the automatic follow of new output. Arrows stay
+  on the input line and the completion list.
+
 ## Input timing
 
 * **A prompt typed while a run is genuinely working becomes a steering message**

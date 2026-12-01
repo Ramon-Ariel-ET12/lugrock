@@ -28,7 +28,11 @@ use crate::palette::{self, ColorPalette};
 /// Below this width the footer stacks its pairs instead of using two columns.
 const WIDE_FOOTER: u16 = 96;
 /// Height the completion list may grow to.
-const COMPLETION_ROWS: usize = 14;
+const COMPLETION_ROWS: usize = 18;
+
+/// Widest the completion popup grows, so a very wide terminal still reads as a
+/// list rather than one line stretched across the screen.
+const POPUP_MAX_WIDTH: u16 = 140;
 
 /// What a cell is, in palette terms.
 type Role = &'static str;
@@ -153,10 +157,13 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &L
             lines.truncate(height);
         }
         0
-    } else if app.scroll == usize::MAX {
-        lines.len().saturating_sub(height)
     } else {
-        app.scroll.min(lines.len().saturating_sub(1))
+        // `scroll_back` counts lines hidden at the bottom; the renderer clamps
+        // it so scrolling past the first line stops at the first line.
+        lines
+            .len()
+            .saturating_sub(height)
+            .saturating_sub(app.scroll_back)
     };
     let _ = look;
 
@@ -240,21 +247,18 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
     }
     let rows = completion.candidates.len().min(COMPLETION_ROWS);
     let framed = look.design.surfaces().completion == Border::Rounded;
-    let height = u16::try_from(rows).unwrap_or(8) + if framed { 2 } else { 1 };
-    // Paths need half the terminal; commands carry a description, so they get
-    // more room. Neither is ever wider than the screen allows.
-    let commands = completion.kind == crate::app::CompletionKind::Command;
-    let preferred = if commands {
-        input.width * 2 / 3
-    } else {
-        input.width / 2
-    };
-    let width = preferred
-        .clamp(
-            if commands { 40 } else { 28 },
-            if commands { 96 } else { 72 },
-        )
-        .min(input.width.saturating_sub(1).max(20));
+    // Never taller than the space above the prompt: on a short terminal the list
+    // shrinks instead of painting over the input and the footer.
+    let height =
+        (u16::try_from(rows).unwrap_or(8) + if framed { 2 } else { 1 }).min(input.y.max(1));
+    // The list uses the width it is given: a narrow popup leaves most of the
+    // screen empty and clips the descriptions that make it useful. One column of
+    // margin keeps the popup off the terminal edge.
+    let width = input
+        .width
+        .saturating_sub(2)
+        .clamp(20, POPUP_MAX_WIDTH)
+        .min(input.width.max(1));
     let y = input.y.saturating_sub(height);
     let area = Rect::new(input.x, y, width, height);
 

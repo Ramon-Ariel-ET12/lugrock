@@ -139,6 +139,9 @@ impl AgentTui {
                                 return Ok(());
                             }
                         }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            handle_mouse(&mut app, mouse);
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(error)) => return Err(FrontendError::Io(error.to_string())),
                         None => return Ok(()),
@@ -175,6 +178,16 @@ impl Frontend for AgentTui {
     ) -> Result<(), FrontendError> {
         let mut terminal = ratatui::init();
         let guard = TerminalGuard;
+        // Mouse capture is what makes the wheel a wheel: without it the terminal
+        // scrolls its own scrollback and, in the alternate screen, reports the
+        // wheel as arrow keys, which is why it used to scroll and reorder the
+        // wrong things. With capture on, the interface decides, and Shift keeps
+        // the terminal's own selection available.
+        if let Err(error) =
+            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+        {
+            tracing::warn!(%error, "mouse capture is unavailable; the wheel scrolls the terminal");
+        }
         let result = self.event_loop(&mut terminal, api, cancel).await;
         drop(guard);
         result
@@ -186,6 +199,7 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
         ratatui::restore();
     }
 }
@@ -227,6 +241,25 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
 }
 
 /// Applies one harness event to the interface state.
+/// Applies the visible consequences of one harness event.
+///
+///
+/// A wheel event that arrived while a completion list is open is dropped: the
+/// list belongs to the line being typed, and scrolling it would move the
+/// highlight under the user's fingers. Three lines per notch matches what a
+/// terminal usually scrolls.
+pub fn handle_mouse(app: &mut AppState, mouse: crossterm::event::MouseEvent) {
+    use crossterm::event::MouseEventKind;
+    if app.completion_open() {
+        return;
+    }
+    match mouse.kind {
+        MouseEventKind::ScrollUp => app.scroll_up(app::WHEEL_LINES),
+        MouseEventKind::ScrollDown => app.scroll_down(app::WHEEL_LINES),
+        _ => {}
+    }
+}
+
 pub fn apply_harness_event(app: &mut AppState, api: &dyn FrontendApi, event: &HarnessEvent) {
     // Every agent event can change the observable state, and the snapshot is
     // cheap (shared transcript), so the interface never re-derives metrics.
@@ -1958,7 +1991,7 @@ mod tests {
         app.input.set("/skill:p");
         app.refresh_completion();
         let open = app.completion.clone().expect("a completion list");
-        assert_eq!(open.kind, app::CompletionKind::Skill);
+        assert_eq!(open.kind, app::CompletionKind::Command);
         assert_eq!(open.selected_value(), Some("/skill:pdf-tools"));
 
         // frontend-design is not user-invocable, so it is not offered.
@@ -1980,6 +2013,88 @@ mod tests {
         assert_eq!(open.selected_value(), Some("/skills info pdf-tools"));
     }
 
+    fn wheel(kind: crossterm::event::MouseEventKind) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wheel_scrolls_the_transcript_and_leaves_the_menu_alone() {
+        use crossterm::event::MouseEventKind;
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        assert_eq!(
+            app.scroll_back, 3,
+            "one notch is three lines, not the whole log"
+        );
+        assert!(!app.following());
+
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown));
+        assert_eq!(
+            app.scroll_back, 0,
+            "and back down again, clamped at the tail"
+        );
+        assert!(app.following());
+
+        // With a completion list open the wheel is dropped: the list belongs to
+        // the line being typed, and a notch must not move its highlight.
+        app.input.set("/");
+        app.refresh_completion();
+        let selected = app.completion.as_ref().map(|open| open.selected);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp));
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown));
+        assert_eq!(app.scroll_back, 0, "the list does not scroll");
+        assert_eq!(
+            app.completion.as_ref().map(|open| open.selected),
+            selected,
+            "and the highlight does not move"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_command_menu_lists_installed_skills_by_name() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        app.input.set("/skill:");
+        app.refresh_completion();
+        let values = app
+            .completion
+            .clone()
+            .expect("a completion list")
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            vec!["/skill:pdf-tools"],
+            "the real name, not a placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_completion_popup_uses_the_available_width() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        app.design = design::cards();
+        app.input.set("/");
+        app.refresh_completion();
+        let screen = render_ascii(&mut app, 140, 40);
+        let popup = screen
+            .lines()
+            .find(|line| line.contains("/command"))
+            .map_or(0, |line| line.trim_end().chars().count());
+        assert!(
+            popup >= 130,
+            "the popup spans the terminal instead of a narrow column ({popup} of 140 columns):\n{screen}"
+        );
+    }
+
     #[tokio::test]
     async fn a_slash_opens_the_command_menu() {
         let runtime = MockRuntime::new(snapshot_with(true));
@@ -1994,18 +2109,11 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.value.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "/help",
-                "/quit",
-                "/reload",
-                "/skill:<name>",
-                "/skills",
-                "/tools"
-            ],
+            vec!["/help", "/quit", "/reload", "/skills", "/tools"],
         );
         let screen = render_ascii(&mut app, 100, 30);
         assert!(
-            screen.contains("/command · 6"),
+            screen.contains("/command · 5"),
             "the menu has a header:\n{screen}"
         );
         assert!(screen.contains("re-run the extension lifecycle"));

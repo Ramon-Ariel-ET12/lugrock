@@ -47,7 +47,7 @@ pub enum Command {
 
 /// Every command, with the one-line description shown in `/help` and in the
 /// completion list. The name is what the user types, including the slash.
-pub const COMMANDS: [(&str, &str); 6] = [
+pub const COMMANDS: [(&str, &str); 5] = [
     (
         "/reload",
         "re-run the extension lifecycle (shutdown, initialize, register)",
@@ -55,11 +55,7 @@ pub const COMMANDS: [(&str, &str); 6] = [
     ("/tools", "list the tools the model can call"),
     (
         "/skills",
-        "list skills; `search`, `info`, `update`, `remove`, or a name to install",
-    ),
-    (
-        "/skill:<name>",
-        "activate a skill and send it to the model with arguments",
+        "list skills; search, info, update, remove, or a name to install",
     ),
     ("/help", "show this list"),
     ("/quit", "leave the interface"),
