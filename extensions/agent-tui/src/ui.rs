@@ -306,10 +306,10 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
         .collect::<Vec<_>>();
 
     let hidden = completion.candidates.len().saturating_sub(rows);
-    let label = if completion.kind == crate::app::CompletionKind::Command {
-        "/command"
-    } else {
-        "@path"
+    let label = match completion.kind {
+        crate::app::CompletionKind::Command => "/command",
+        crate::app::CompletionKind::Skill => "/skill",
+        crate::app::CompletionKind::Path => "@path",
     };
     let title = if hidden > 0 {
         format!(" {label} · {hidden} more ")
@@ -813,6 +813,19 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
                 .join(", ")
         )
     };
+    let skills = app.snapshot.skills.len();
+    if skills > 0 {
+        let active = app
+            .snapshot
+            .skills
+            .iter()
+            .filter(|skill| skill.active)
+            .count();
+        item(
+            &mut lines,
+            &format!("skills {skills} installed · {active} active"),
+        );
+    }
     if !app.instructions.is_empty() {
         item(
             &mut lines,

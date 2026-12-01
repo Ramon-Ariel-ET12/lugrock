@@ -36,6 +36,8 @@ pub enum CapabilityKind {
     Frontend,
     /// Tools callable by the model.
     Tools,
+    /// Skill packages the model or the user can activate.
+    Skills,
     /// Persistence backends (reserved).
     Storage,
     /// Context providers (reserved).
@@ -52,6 +54,7 @@ impl fmt::Display for CapabilityKind {
             Self::Provider => "provider",
             Self::Frontend => "frontend",
             Self::Tools => "tools",
+            Self::Skills => "skills",
             Self::Storage => "storage",
             Self::Context => "context",
             Self::Middleware => "middleware",
@@ -220,6 +223,8 @@ pub enum Capability {
     Frontend(Arc<dyn Frontend>),
     /// A tool the model can call.
     Tool(Arc<dyn Tool>),
+    /// Skill packages contributed by an extension.
+    Skill(Arc<dyn crate::skills::SkillProvider>),
 }
 
 impl fmt::Debug for Capability {
@@ -237,6 +242,7 @@ impl fmt::Debug for Capability {
                 .debug_tuple("Tool")
                 .field(&tool.descriptor().name)
                 .finish(),
+            Self::Skill(provider) => f.debug_tuple("Skill").field(&provider.id()).finish(),
         }
     }
 }
@@ -249,6 +255,7 @@ impl Capability {
             Self::Provider(_) => CapabilityKind::Provider,
             Self::Frontend(_) => CapabilityKind::Frontend,
             Self::Tool(_) => CapabilityKind::Tools,
+            Self::Skill(_) => CapabilityKind::Skills,
         }
     }
 }
@@ -272,6 +279,19 @@ pub trait ExtensionRegistrar: Send + Sync {
         Err(ExtensionError::Registration(format!(
             "this registrar does not accept tools (`{}`)",
             tool.descriptor().name
+        )))
+    }
+    /// Registers a source of skill packages.
+    ///
+    /// Like [`Self::register_tool`], the default rejects so a registrar that
+    /// only cares about providers does not have to mention skills.
+    fn register_skill_provider(
+        &self,
+        provider: Arc<dyn crate::skills::SkillProvider>,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Registration(format!(
+            "this registrar does not accept skills (`{}`)",
+            provider.id()
         )))
     }
     /// Registers any capability.
@@ -332,6 +352,14 @@ impl ExtensionContext {
     /// Registers a tool the model can call.
     pub fn register_tool(&self, tool: Arc<dyn Tool>) -> Result<(), ExtensionError> {
         self.registrar.register_tool(tool)
+    }
+
+    /// Registers a source of skill packages.
+    pub fn register_skill_provider(
+        &self,
+        provider: Arc<dyn crate::skills::SkillProvider>,
+    ) -> Result<(), ExtensionError> {
+        self.registrar.register_skill_provider(provider)
     }
 
     /// Registers any other capability.
@@ -457,6 +485,120 @@ pub trait FrontendApi: Send + Sync {
 
     /// Lifecycle state of every extension.
     fn extension_states(&self) -> Vec<ExtensionState>;
+
+    /// Every discovered skill, with its activation state.
+    fn skills(&self) -> Vec<crate::skills::SkillState> {
+        Vec::new()
+    }
+
+    /// Problems discovery reported, for `/skills` and `--list-skills`.
+    fn skill_diagnostics(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Activates a skill on behalf of the user and returns its instructions.
+    ///
+    /// The runtime honours `user-invocable` and the context budget. The
+    /// instructions are returned rather than injected, so a frontend decides how
+    /// they reach the model (the TUI submits them as the prompt).
+    async fn activate_skill(
+        &self,
+        _name: &str,
+        _arguments: &str,
+    ) -> Result<crate::skills::SkillActivation, HarnessError> {
+        Err(HarnessError::Skill(crate::skills::SkillError::Disabled))
+    }
+
+    /// Removes a skill from the active set.
+    async fn deactivate_skill(
+        &self,
+        _name: &str,
+    ) -> Result<crate::skills::SkillState, HarnessError> {
+        Err(HarnessError::Skill(crate::skills::SkillError::Disabled))
+    }
+
+    /// Reads one resource file of a skill, refusing anything outside its root.
+    fn read_skill_resource(
+        &self,
+        _name: &str,
+        _path: &str,
+    ) -> Result<crate::skills::SkillResource, HarnessError> {
+        Err(HarnessError::Skill(crate::skills::SkillError::Disabled))
+    }
+
+    /// Re-scans the skill roots so an installation becomes visible.
+    async fn rescan_skills(&self) -> Result<Vec<crate::skills::SkillState>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// The skills marketplace, when the composition layer provided one.
+    fn marketplace(&self) -> Option<crate::marketplace::SharedMarketplace> {
+        None
+    }
+
+    /// Searches the marketplace.
+    async fn search_skills(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<crate::marketplace::MarketplaceSkill>, HarnessError> {
+        Err(HarnessError::Marketplace(
+            crate::marketplace::MarketplaceError::Unavailable(
+                "no skills marketplace is configured".to_string(),
+            ),
+        ))
+    }
+
+    /// Resolves one skill on the marketplace.
+    async fn skill_info(
+        &self,
+        _name: &str,
+    ) -> Result<crate::marketplace::MarketplaceSkill, HarnessError> {
+        Err(HarnessError::Marketplace(
+            crate::marketplace::MarketplaceError::Unavailable(
+                "no skills marketplace is configured".to_string(),
+            ),
+        ))
+    }
+
+    /// Installs a skill and re-scans the local packages so it is usable at once.
+    async fn install_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::InstallReport, HarnessError> {
+        Err(HarnessError::Marketplace(
+            crate::marketplace::MarketplaceError::Unavailable(
+                "no skills marketplace is configured".to_string(),
+            ),
+        ))
+    }
+
+    /// Updates an installed skill.
+    async fn update_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::InstallReport, HarnessError> {
+        Err(HarnessError::Marketplace(
+            crate::marketplace::MarketplaceError::Unavailable(
+                "no skills marketplace is configured".to_string(),
+            ),
+        ))
+    }
+
+    /// Removes an installed skill.
+    async fn remove_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::RemoveReport, HarnessError> {
+        Err(HarnessError::Marketplace(
+            crate::marketplace::MarketplaceError::Unavailable(
+                "no skills marketplace is configured".to_string(),
+            ),
+        ))
+    }
 }
 
 /// Outcome of [`FrontendApi::reload_extensions`].

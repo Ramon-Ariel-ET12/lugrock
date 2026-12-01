@@ -6,12 +6,19 @@ runtime is provider-agnostic and knows no extension by name.
 - `crates/harness-api` — public contract: state, events, messages, `Provider`,
   `Frontend`, `Tool`, the extension traits. No I/O, no runtime.
 - `crates/harness-core` — the runtime: loop, state, event bus, queues, tool
-  execution, extension host.
+  execution, extension host, skills (discovery, activation, the `skill` tool).
 - `extensions/command-code-provider-no-official` — provider.
 - `extensions/tool-bash` — the `bash` tool.
 - `extensions/agent-tui` — terminal frontend, designs, palette.
 - `app/own-harness` — composition binary (the only crate that knows the
   extensions).
+
+## Skills
+
+Skill packages live in `.agents/skills/<name>/SKILL.md` (project) and
+`~/.agents/skills` (user). `.agents/skills/harness-e2e` is committed on purpose:
+the zellij end-to-end script activates it. Do not install marketplace packages
+into the repository for experiments — install, inspect, then `/skills remove`.
 
 ## Rules
 

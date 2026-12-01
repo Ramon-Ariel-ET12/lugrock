@@ -39,6 +39,7 @@ pub struct Registrar {
     registry: Arc<ProviderRegistry>,
     frontends: Mutex<Vec<Arc<dyn Frontend>>>,
     tools: Mutex<Vec<Arc<dyn Tool>>>,
+    skill_providers: Mutex<Vec<Arc<dyn harness_api::SkillProvider>>>,
     capabilities: Mutex<Vec<CapabilityRecord>>,
     active: Mutex<Option<String>>,
 }
@@ -59,6 +60,7 @@ impl Registrar {
             registry,
             frontends: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
+            skill_providers: Mutex::new(Vec::new()),
             capabilities: Mutex::new(Vec::new()),
             active: Mutex::new(None),
         }
@@ -112,6 +114,11 @@ impl Registrar {
                     self.lock_tools()
                         .retain(|existing| existing.descriptor().name != name);
                 }
+                Capability::Skill(provider) => {
+                    let id = provider.id();
+                    self.lock_skill_providers()
+                        .retain(|existing| existing.id() != id);
+                }
                 _ => {}
             }
         }
@@ -128,6 +135,12 @@ impl Registrar {
     #[must_use]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.lock_tools().clone()
+    }
+
+    /// Every registered skill provider, in registration order.
+    #[must_use]
+    pub fn skill_providers(&self) -> Vec<Arc<dyn harness_api::SkillProvider>> {
+        self.lock_skill_providers().clone()
     }
 
     /// Capabilities registered by one extension.
@@ -154,6 +167,14 @@ impl Registrar {
 
     fn lock_tools(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn Tool>>> {
         self.tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_skill_providers(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::SkillProvider>>> {
+        self.skill_providers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -208,11 +229,32 @@ impl ExtensionRegistrar for Registrar {
         Ok(())
     }
 
+    fn register_skill_provider(
+        &self,
+        provider: Arc<dyn harness_api::SkillProvider>,
+    ) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let id = provider.id();
+        if self
+            .lock_skill_providers()
+            .iter()
+            .any(|existing| existing.id() == id)
+        {
+            return Err(ExtensionError::Registration(format!(
+                "duplicate skill provider id: {id}"
+            )));
+        }
+        self.lock_skill_providers().push(provider.clone());
+        self.record(extension_id, Capability::Skill(provider));
+        Ok(())
+    }
+
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         match capability {
             Capability::Provider(provider) => self.register_provider(provider),
             Capability::Frontend(frontend) => self.register_frontend(frontend),
             Capability::Tool(tool) => self.register_tool(tool),
+            Capability::Skill(provider) => self.register_skill_provider(provider),
             other => Err(ExtensionError::Registration(format!(
                 "capability kind `{}` is not supported yet",
                 other.kind()
@@ -479,6 +521,7 @@ fn capability_detail(capability: &Capability, rollback: bool) -> String {
             let FrontendManifest { id, .. } = frontend.manifest();
             format!("{prefix}frontend:{id}")
         }
+        Capability::Skill(provider) => format!("{prefix}skills:{}", provider.id()),
         _ => format!("{prefix}unsupported:{}", capability.kind()),
     }
 }

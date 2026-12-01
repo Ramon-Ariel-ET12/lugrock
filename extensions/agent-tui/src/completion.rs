@@ -203,7 +203,14 @@ mod tests {
         let items = command_candidates("");
         assert_eq!(
             values(&items),
-            vec!["/help", "/quit", "/reload", "/tools"],
+            vec![
+                "/help",
+                "/quit",
+                "/reload",
+                "/skill:<name>",
+                "/skills",
+                "/tools"
+            ],
             "every command, in name order"
         );
         let reload = items
@@ -217,6 +224,15 @@ mod tests {
                 .is_some_and(|hint| hint.contains("lifecycle")),
             "the description is the hint: {reload:?}"
         );
+    }
+
+    #[test]
+    fn skill_commands_are_offered_but_not_prefix_matched_by_accident() {
+        assert_eq!(
+            values(&command_candidates("skill")),
+            vec!["/skill:<name>", "/skills"]
+        );
+        assert_eq!(values(&command_candidates("skills")), vec!["/skills"]);
     }
 
     #[test]

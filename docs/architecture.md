@@ -185,7 +185,52 @@ replace a section by name, which is how the tool guidance stays current. Because
 the instructions are part of the transcript, a `/reload` keeps them (the files are
 read at startup; edit and restart to change them).
 
-### Presentation designs
+### Skills
+
+Skills are a runtime subsystem, not a frontend feature and not an extension. The
+contract lives in `harness-api` (names, metadata, descriptors, argument
+rendering, errors, events, the marketplace trait), and `harness-core::skills`
+owns the filesystem and the state:
+
+| Module | Responsibility |
+| --- | --- |
+| `frontmatter` | a YAML subset reader for `SKILL.md` (scalars, lists, one level of maps, block scalars); no YAML dependency |
+| `discovery` | scans roots and providers, indexes metadata and resource names, resolves name clashes by source rank then root order |
+| `registry` | the index, activation state, budgets, resource resolution, the menu section, events |
+| `tool` | the `skill` tool (`list`, `load`, `read`) the model calls |
+| `guard` | optional `allowed-tools` narrowing, chained with a composition hook |
+
+Ordering inside `HarnessBuilder::build` matters and is fixed:
+
+```text
+extensions.start()        → skill providers are registered
+SkillRuntime::discover()  → index built from config roots + providers
+tools = base + ext + skill tool (only when skills exist)
+state = AgentState::new(…); sections = instructions, tools, skills
+Agent::new(…); agent.set_skill_runtime(runtime)
+```
+
+Loading is progressive by construction: discovery never opens a `SKILL.md` body,
+`activate` reads and renders it, `read_resource` opens one file at a time, and the
+prompt only ever carries the menu (`skills` section) plus whatever the user or
+the model actually activated. Instructions reach the model as data on the
+transcript — a tool result for the model's own `load`, a prompt for `/skill:` —
+so nothing is injected twice and the transcript stays the only source of truth
+for what the model was told.
+
+Discovery is re-run by `reload_extensions` (providers may change) and by the
+`rescan_skills` command (a marketplace install). Both keep activations of skills
+that still exist and drop the rest, and both refresh the `skills` section, so a
+vanished skill also disappears from the model's menu.
+
+The marketplace is a seam, not an implementation: `SkillMarketplace` lives in the
+API, `HarnessConfig::marketplace` carries it, and the frontend drives it through
+`FrontendApi` (`search_skills`, `install_skill`, `update_skill`, `remove_skill`,
+`skill_info`). The skills.sh CLI is used from `app/own-harness/src/marketplace.rs`,
+which keeps `reqwest`, `tokio::process` and the CLI's output format out of both
+the core and the TUI. Install and remove re-scan the skill roots, so an
+installation is usable without a restart.
+
 
 The frontend layer is split from presentation on purpose. `agent-tui` owns state,
 input, palette and text layout; it asks a `design::Design` (a trait) to turn one

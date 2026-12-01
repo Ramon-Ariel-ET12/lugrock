@@ -86,6 +86,46 @@ total, so a huge file cannot crowd out the conversation. The config directory is
 the harness's own (`~/.config/own-harness` by default); themes and other user
 settings will live there next to the global `AGENTS.md`.
 
+## Skills
+
+Skills are self-contained packages — instructions, scripts, references, assets,
+examples — that the agent loads on demand. Discovery reads metadata only, the
+`SKILL.md` body is read when a skill is activated, and resources are read one file
+at a time, so a directory of twenty skills costs a few prompt lines instead of
+twenty documents. See [`docs/skills.md`](docs/skills.md) for the format.
+
+```text
+.agents/skills/<name>/SKILL.md    project (also .claude/skills)
+~/.agents/skills/<name>/SKILL.md  user   (also ~/.claude/skills, ~/.config/own-harness/skills)
+--skills-dir <DIR>                explicit, searched first
+```
+
+```bash
+/skill:frontend-design "a pricing page"   # activate and hand the instructions to the model
+/skills                                   # list installed packages
+/skills search playwright                 # search skills.sh
+/skills <name>                            # install from skills.sh (project scope)
+/skills info|update|remove <name>         # inspect, update, uninstall
+```
+
+The model has the same door through the `skill` tool (`list`, `load`, `read`), so
+it can activate a package by description; `disable-model-invocation` and
+`user-invocable` decide who may open which. Activating a skill never runs its
+scripts — scripts are files the model can reach through `bash`, under the same
+hooks, timeouts and cancellation as any command.
+
+**skills.sh is the only marketplace.** It is driven through the official CLI
+(`npx skills`, Node.js 22.20+); installs land in `.agents/skills/<name>` where the
+harness already looks, and a rescan makes them usable immediately. There is no
+fallback to another marketplace: if skills.sh or the CLI is unavailable, the
+command says so.
+
+```bash
+./target/debug/own-harness --list-skills          # what is discovered, and where from
+./target/debug/own-harness --no-skills
+./target/debug/own-harness --skills-scope global  # install user-wide
+```
+
 ## Designs
 
 The frontend is **design-agnostic**: it hands one block of conversation (a user
@@ -167,7 +207,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 312 tests, no API key needed
+cargo test --workspace           # 363 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -281,6 +321,7 @@ stacks its pairs into one column below 96 columns.
 | [docs/architecture.md](docs/architecture.md) | crates, dependency rule, data flow, design decisions |
 | [docs/pi-mapping.md](docs/pi-mapping.md) | how Pi's states, events, loop, queues and hooks map to Rust |
 | [docs/extensions.md](docs/extensions.md) | writing an extension: contracts, lifecycle, worked example |
+| [docs/skills.md](docs/skills.md) | skill package format, discovery, invocation, marketplace |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |

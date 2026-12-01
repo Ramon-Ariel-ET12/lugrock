@@ -23,6 +23,32 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 
 ### Implemented features
 
+**Skills (packages, progressive disclosure, marketplace)**
+
+* The open package format: `SKILL.md` with YAML frontmatter (`name`,
+  `description`, `license`, `compatibility`, `metadata`, `allowed-tools`,
+  `user-invocable`, `disable-model-invocation`, `argument-hint`, `version`) and
+  optional `scripts/`, `references/`, `assets/`, `examples/`, `agents/` trees.
+  Unknown keys are preserved, never rejected; the YAML reader is a dependency-free
+  subset with errors that name the line.
+* Discovery across system, user, project (`.agents/skills`, `.claude/skills`,
+  every ancestor) and extension-contributed roots, with per-name precedence,
+  recorded shadowing, and diagnostics for broken packages.
+* Progressive disclosure: metadata at discovery, `SKILL.md` at activation,
+  resources one file at a time. The prompt carries a menu, never a body the agent
+  did not ask for.
+* Two invocation doors — `/skill:<name> [args]` and the `skill` tool (`list`,
+  `load`, `read`) — with argument rendering (`$ARGUMENTS`, `$1`, `{{key}}`),
+  multiple concurrent activations, an active-character budget, and "already
+  active" instead of repeating instructions.
+* Security: canonical-root resolution refusing `..`, absolute paths and escaping
+  symlinks; size caps; binary refusal; scripts never executed by activation;
+  optional `allowed-tools` narrowing chained with the harness hooks.
+* skills.sh as the only marketplace, driven through the official `npx skills`
+  CLI from the composition layer; `/skills` lists, `/skills <name>` installs,
+  `search`/`info`/`update`/`remove` round out the surface, and every operation
+  rescans so a package is usable without a restart.
+
 **Agent core (Pi parity where it matters)**
 
 * Pi's execution loop: prompt/continue, turns, streaming, provider requests.
@@ -143,13 +169,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   312 passed, 0 failed
+cargo test --workspace                                   363 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 6, `harness-core` 101 (18 unit + 83 integration
-across 12 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 117, `own-harness` 8.
+Test distribution: `harness-api` 12, `harness-core` 130 (32 unit + 98 integration
+across 13 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
+integration), `tool-bash` 18, `agent-tui` 126, `own-harness` 15.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -202,7 +228,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-849288
+Temporary session: harness-e2e-1098207
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -233,8 +259,10 @@ Clean shutdown: PASS
 Full row list from that run:
 
 ```text
-Instructions listed                        PASS project  /home/ramon-ariel-et12/Projects/own-harness/AGENTS.md · 1904 
+Instructions listed                        PASS project  /home/ramon-ariel-et12/Projects/own-harness/AGENTS.md · 2277 
 Config directory                           PASS /home/ramon-ariel-et12/.config/own-harness
+Skills listed                              PASS   harness-e2e              project   Verification skill for the own-harn
+Skill resources indexed                    PASS /home/ramon-ariel-et12/Projects/own-harness/.agents/skills/harness-e2e ·
 Free model verified                        PASS recursive/flint-v1.0:free (catalog marks it free)
 TUI initialization                         PASS interface rendered
 Provider initialization                    PASS Command Code registered
@@ -249,15 +277,15 @@ Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
-Token accounting                           PASS input=1,542
-Context metrics                            PASS Context: 1,601 / 262,144 (0.61%)
+Token accounting                           PASS input=2,397
+Context metrics                            PASS Context: 2,476 / 262,144 (0.94%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Instructions reach the model               PASS it answered from AGENTS.md
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-1gGnUN/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-f3uo6h/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (248 ms)
+Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (103 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
@@ -265,6 +293,9 @@ Reloaded tool result rendered              PASS the fresh result reached the scr
 Command menu                               PASS a bare slash lists the commands with their descriptions
 Command completion                         PASS tab completed /too to /tools
 Command runs from the menu                 PASS enter ran the completed command
+Skill activation                           PASS /skill:harness-e2e ran and the model followed the instructions
+Skill listed after activation              PASS  * harness-e2e [project] Verification skill for the own-harness end-t
+Skill tool invocation                      PASS the model loaded the skill through the skill tool
 Abort behavior                             PASS ctrl+c cancelled the run
 Post-abort state                           PASS Error status with the abort reason
 Post-abort recovery                        PASS a second prompt streamed and settled after the abort
@@ -328,6 +359,22 @@ Session isolation                          PASS every pre-existing session survi
   release, initialize, register) in 141 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
   intact; the prompts that follow prove the harness still runs requests afterwards.
+* **Skills listed / resources indexed** (`--list-skills`, no credentials): the
+  repository's own `.agents/skills/harness-e2e` package is reported as a project
+  skill with its root and `1 reference · tools: bash, skill`, which proves
+  discovery, frontmatter parsing and the resource index without a model.
+* **Skill activation**: `/skill:harness-e2e ping-1234` parsed the command,
+  rendered `$1` into the body, submitted the instructions as the prompt, and the
+  model answered `SKILL-E2E:PING-1234`. The skill asks for the marker
+  **uppercased**, so the screen match cannot be a copy of the prompt.
+* **Skill listed after activation**: `/skills` then showed
+  `* harness-e2e [project] …` — the activation state is in the snapshot the
+  interface renders.
+* **Skill tool invocation**: a prompt that never mentions `/skill:` ("use your
+  skill tool to load … marker tool-42") made the model call `skill` with
+  `action=load`; the tool result carried the instructions and the answer was
+  `SKILL-E2E:TOOL-42`, proving model-driven invocation, progressive disclosure
+  and the tool path.
 * **Abort**: a deliberately longer prompt ("count from 1 to 40"), `Ctrl+C` while
   `Status: Streaming`, then `error  Operation aborted` and `Status: Error`.
 * **Abort / post-abort recovery**: Ctrl+C is sent one second after the prompt,
@@ -347,10 +394,78 @@ Session isolation                          PASS every pre-existing session survi
 
 | Layer | How it was validated |
 |---|---|
-| Core semantics, extension system, provider protocol parsing, TUI rendering | automated tests (167), no network |
+| Core semantics, extension system, provider protocol parsing, TUI rendering, skills (discovery, activation, budgets, resources, marketplace parsing, guard) | automated tests (363), no network |
 | Command Code HTTP + SSE | live, two routes on a verified-free model; `/messages` fixture-tested only |
 | Terminal behaviour | automated driving of a real zellij session (`scripts/e2e-zellij.sh`), assertions on dumped screen contents |
 | Manual inspection | the same screens were inspected by hand while debugging the script; no row in the table above is based on manual inspection alone |
+
+### Marketplace (skills.sh) verification
+
+Run against the real CLI and the real marketplace on this machine (Node
+`v26.13.1`, `npx skills`), with the free model. The harness command line was
+driven in a throwaway zellij session; the transcript rows below are the app's own
+notices.
+
+```text
+/skills search typescript
+  skills.sh: 10 result(s) for `typescript` — install with `/skills <name>`
+  typescript-pro — owner/repo · 16700 installs
+  …
+
+/skills typescript-pro
+  installing `typescript-pro` from skills.sh (project (<repo>)…)
+  installed `typescript-pro` (6 file(s)) into <repo>/.agents/skills/typescript-pro
+  7 skill(s) available now — `/skill:typescript-pro` activates it
+
+/skills typescript-pro            # second install: existing detected
+  installed `typescript-pro` (6 file(s)) into … , replacing the previous copy
+
+/skills update typescript-pro
+  updated `typescript-pro` (6 file(s)) in <repo>/.agents/skills/typescript-pro
+
+/skills info typescript-pro       # installed: local metadata
+  typescript-pro [project]
+    root: <repo>/.agents/skills/typescript-pro
+
+/skills info webapp-testing       # not installed: resolved on skills.sh
+  webapp-testing — not installed (skills.sh)
+    source: anthropics/skills
+    page: https://skills.sh/anthropics/skills/webapp-testing
+    Toolkit for interacting with and testing local web applications using Playwright…
+    install with `/skills webapp-testing`
+
+/skills remove typescript-pro
+  removed `typescript-pro` from <repo>/.agents/skills/typescript-pro
+
+/skills remove typescript-pro     # nothing there any more
+  error: /skills remove typescript-pro failed: skill `typescript-pro` is not installed here
+```
+
+**skills.sh was the only marketplace used.** Discovery (`find`), resolution
+(`add <source> -l`), installation (`add <source> --skill <name> -a codex -y`),
+update and removal all went through the official Vercel Labs CLI; the harness
+issues no marketplace HTTP request of its own and has no GitHub search. The only
+GitHub traffic was the CLI cloning the repository skills.sh named.
+
+**Mandatory installations**
+
+| Skill | How it was installed | Where it landed | Recognised by the harness |
+|---|---|---|---|
+| Playwright CLI | `playwright-cli install --skills=agents` (the package's own official mechanism, CLI already present at `~/.bun/bin/playwright-cli`) | `~/.agents/skills/playwright-cli` | yes: `--list-skills` shows it as a `user` skill with 10 references and `allowed-tools: bash` |
+| frontend-design | `npx skills add anthropics/skills --skill frontend-design -g -a codex -y` (skills.sh) | `~/.agents/skills/frontend-design` | yes: `--list-skills` shows its description and root |
+
+One deviation to record precisely: the brief names
+`https://github.com/anthropics/claude-code`,
+`plugins/frontend-design/skills/frontend-design/`. That path returns **404** on
+the repository's default branch today (checked directly). skills.sh resolves the
+skill to the official Anthropic repository `anthropics/skills`, path
+`skills/frontend-design/SKILL.md` (1.2M installs on skills.sh), and that is what
+was installed. No unofficial copy was used, and no substitute marketplace was
+consulted.
+
+Both packages survive a restart: they are ordinary files under
+`~/.agents/skills`, which is in the user-level scan, and a fresh
+`own-harness --list-skills` reports them without any session state.
 
 ## 4. Architecture notes worth repeating
 

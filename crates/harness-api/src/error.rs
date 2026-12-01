@@ -35,6 +35,12 @@ pub enum HarnessError {
     /// The extension system rejected an operation.
     #[error(transparent)]
     Extension(#[from] ExtensionError),
+    /// The skill subsystem rejected an operation.
+    #[error(transparent)]
+    Skill(#[from] crate::skills::SkillError),
+    /// The skills marketplace failed.
+    #[error(transparent)]
+    Marketplace(#[from] crate::marketplace::MarketplaceError),
     /// A frontend failed.
     #[error(transparent)]
     Frontend(#[from] FrontendError),

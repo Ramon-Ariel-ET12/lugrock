@@ -1307,6 +1307,7 @@ version = "0.1.0"
 dependencies = [
  "agent-tui",
  "anyhow",
+ "async-trait",
  "clap",
  "command-code-provider-no-official",
  "dotenvy",

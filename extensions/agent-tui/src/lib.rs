@@ -58,6 +58,9 @@ pub struct TuiConfig {
     /// Instruction files the composition layer loaded into the prompt, for the
     /// landing panel. The interface never reads them itself.
     pub instructions: Vec<String>,
+    /// Where `/skills <name>` installs; project scope of the working directory by
+    /// default.
+    pub skills_scope: Option<harness_api::InstallScope>,
 }
 
 impl Default for TuiConfig {
@@ -69,6 +72,7 @@ impl Default for TuiConfig {
             palette: None,
             design: None,
             instructions: Vec::new(),
+            skills_scope: None,
         }
     }
 }
@@ -112,6 +116,7 @@ impl AgentTui {
             app.design = design;
         }
         app.instructions = self.config.instructions.clone();
+        app.skills_scope = self.config.skills_scope.clone();
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -225,7 +230,7 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
 pub fn apply_harness_event(app: &mut AppState, api: &dyn FrontendApi, event: &HarnessEvent) {
     // Every agent event can change the observable state, and the snapshot is
     // cheap (shared transcript), so the interface never re-derives metrics.
-    if event.as_agent().is_some() {
+    if event.as_agent().is_some() || event.as_skill().is_some() {
         app.refresh(api.snapshot());
     }
 }
@@ -286,45 +291,59 @@ pub async fn handle_key(
             if let Some(command) = command::parse(&text) {
                 return handle_command(app, api, command).await;
             }
-            // `@path` references are resolved here, by the frontend: the prompt
-            // the model receives carries the file or listing, the transcript
-            // still shows what the user typed.
-            let composed = match attach::collect(&text, &app.root) {
-                Ok(attachments) if !attachments.is_empty() => attach::compose(&text, &attachments),
-                Ok(_) => text.clone(),
-                Err(errors) => {
-                    app.record_error(errors.join("; "));
-                    // Bad reference: give the line back so it can be fixed.
-                    app.input.set(&text);
+            return submit(app, api, &text).await;
+        }
+    }
+}
+
+/// Sends one line to the runtime, or queues it as steering.
+///
+/// A prompt refused because a previous run is finishing hands the line back
+/// instead of steering it into a run that has no drain point left.
+async fn submit(
+    app: &mut AppState,
+    api: &dyn FrontendApi,
+    text: &str,
+) -> Result<bool, FrontendError> {
+    {
+        // `@path` references are resolved here, by the frontend: the prompt
+        // the model receives carries the file or listing, the transcript
+        // still shows what the user typed.
+        let composed = match attach::collect(text, &app.root) {
+            Ok(attachments) if !attachments.is_empty() => attach::compose(text, &attachments),
+            Ok(_) => text.to_string(),
+            Err(errors) => {
+                app.record_error(errors.join("; "));
+                // Bad reference: give the line back so it can be fixed.
+                app.input.set(text);
+                return Ok(false);
+            }
+        };
+        let result = if app.accepts_steering() {
+            api.steer(composed)
+        } else {
+            match api.prompt(composed.clone()).await {
+                Ok(_) => Ok(()),
+                // The previous run is finishing (typically right after an
+                // abort): it has no drain point left, so a steering message
+                // would vanish. Give the line back with an explanation
+                // instead of losing the prompt silently.
+                Err(harness_api::HarnessError::AlreadyRunning) if app.is_running() => {
+                    app.input.set(text);
+                    app.record_notice(
+                        "the previous run is still finishing — press ⏎ again in a moment",
+                    );
                     return Ok(false);
                 }
-            };
-            let result = if app.accepts_steering() {
-                api.steer(composed)
-            } else {
-                match api.prompt(composed.clone()).await {
-                    Ok(_) => Ok(()),
-                    // The previous run is finishing (typically right after an
-                    // abort): it has no drain point left, so a steering message
-                    // would vanish. Give the line back with an explanation
-                    // instead of losing the prompt silently.
-                    Err(harness_api::HarnessError::AlreadyRunning) if app.is_running() => {
-                        app.input.set(&text);
-                        app.record_notice(
-                            "the previous run is still finishing — press ⏎ again in a moment",
-                        );
-                        return Ok(false);
-                    }
-                    Err(error) => Err(error),
-                }
-            };
-            if let Err(error) = result {
-                app.record_error(error.to_string());
-                app.input.set(&text);
+                Err(error) => Err(error),
             }
-            app.refresh(api.snapshot());
-            Ok(false)
+        };
+        if let Err(error) = result {
+            app.record_error(error.to_string());
+            app.input.set(text);
         }
+        app.refresh(api.snapshot());
+        Ok(false)
     }
 }
 
@@ -396,10 +415,267 @@ pub async fn handle_command(
             app.quit = true;
             Ok(true)
         }
+        command::Command::Skills(sub) => {
+            handle_skills(app, api, sub).await;
+            Ok(false)
+        }
+        command::Command::Skill { name, arguments } => {
+            match api.activate_skill(&name, &arguments).await {
+                Ok(activation) => {
+                    app.refresh(api.snapshot());
+                    let source = activation.skill.source.label();
+                    if activation.already_active {
+                        app.record_notice(format!(
+                            "skill `{name}` is already active ({source}) — reusing the instructions in the conversation"
+                        ));
+                    } else {
+                        app.record_notice(format!(
+                            "skill `{name}` activated ({source}, {} chars)",
+                            activation.chars
+                        ));
+                    }
+                    // The instructions are the prompt: they were written to be
+                    // handed to the model, with the arguments substituted.
+                    let prompt = if activation.already_active {
+                        if arguments.trim().is_empty() {
+                            format!("Continue with the `{name}` skill.")
+                        } else {
+                            arguments.clone()
+                        }
+                    } else {
+                        activation.instructions.clone()
+                    };
+                    if let Err(error) = submit(app, api, &prompt).await {
+                        app.record_error(error.to_string());
+                    }
+                }
+                Err(error) => app.record_error(format!("/skill:{name} failed: {error}")),
+            }
+            Ok(false)
+        }
         command::Command::Unknown(name) => {
             app.record_error(format!("unknown command `{name}` — try /help"));
             Ok(false)
         }
+    }
+}
+
+/// Where the marketplace installs: the configured scope, else this project.
+fn install_scope(app: &AppState) -> harness_api::InstallScope {
+    app.skills_scope
+        .clone()
+        .unwrap_or_else(|| harness_api::InstallScope::Project(app.root.clone()))
+}
+
+/// Handles `/skills`: list, search, inspect, install, update, remove.
+async fn handle_skills(app: &mut AppState, api: &dyn FrontendApi, sub: command::SkillsCommand) {
+    match sub {
+        command::SkillsCommand::List => {
+            app.refresh(api.snapshot());
+            let skills = app.snapshot.skills.clone();
+            let diagnostics = api.skill_diagnostics();
+            if skills.is_empty() {
+                app.record_notice(
+                    "no skills installed — `/skills <name>` installs one from skills.sh,                      `/skills search <query>` looks them up",
+                );
+            } else {
+                let active = skills.iter().filter(|skill| skill.active).count();
+                let noun = if skills.len() == 1 { "skill" } else { "skills" };
+                app.record_notice(format!(
+                    "{} {noun} · {active} active · marketplace skills.sh",
+                    skills.len()
+                ));
+                for skill in &skills {
+                    app.record_notice(format!(
+                        "{}{} [{}] {}",
+                        if skill.active { "* " } else { "  " },
+                        skill.name,
+                        skill.source.label(),
+                        skill.description.lines().next().unwrap_or("")
+                    ));
+                }
+            }
+            for diagnostic in diagnostics {
+                app.record_notice(format!("warning: {diagnostic}"));
+            }
+        }
+        command::SkillsCommand::Search(query) => {
+            if query.trim().is_empty() {
+                app.record_error("/skills search needs a query");
+                return;
+            }
+            match api.search_skills(&query, 10).await {
+                Ok(results) if results.is_empty() => {
+                    app.record_notice(format!("skills.sh has no match for `{query}`"));
+                }
+                Ok(results) => {
+                    app.record_notice(format!(
+                        "skills.sh: {} result(s) for `{query}` — install with `/skills <name>`",
+                        results.len()
+                    ));
+                    for skill in results {
+                        let installs = skill
+                            .installs
+                            .map_or_else(String::new, |count| format!(" · {count} installs"));
+                        let description = if skill.description.trim().is_empty() {
+                            skill.source.clone()
+                        } else {
+                            first_line(&skill.description)
+                        };
+                        app.record_notice(format!(
+                            "  {}{} — {description}{installs}",
+                            skill.name,
+                            if skill.installed { " (installed)" } else { "" },
+                        ));
+                    }
+                }
+                Err(error) => app.record_error(format!("/skills search failed: {error}")),
+            }
+        }
+        command::SkillsCommand::Info(name) => {
+            if name.trim().is_empty() {
+                app.record_error("/skills info needs a name");
+                return;
+            }
+            app.refresh(api.snapshot());
+            let local = app
+                .snapshot
+                .skills
+                .iter()
+                .find(|skill| skill.name.as_str() == name.trim())
+                .cloned();
+            match local {
+                Some(skill) => {
+                    app.record_notice(format!("{} [{}]", skill.name, skill.source.label()));
+                    app.record_notice(format!("  {}", first_line(&skill.description)));
+                    if let Some(root) = &skill.root {
+                        app.record_notice(format!("  root: {}", root.display()));
+                    }
+                    app.record_notice(format!(
+                        "  {}{}",
+                        skill.resources.summary(),
+                        if skill.allowed_tools.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · allowed-tools: {}", skill.allowed_tools.join(", "))
+                        }
+                    ));
+                    app.record_notice(format!(
+                        "  user-invocable: {} · model-invocable: {} · {}",
+                        skill.user_invocable,
+                        !skill.disable_model_invocation,
+                        if skill.active { "active" } else { "not active" }
+                    ));
+                    for diagnostic in &skill.diagnostics {
+                        app.record_notice(format!("  warning: {diagnostic}"));
+                    }
+                }
+                None => match api.skill_info(&name).await {
+                    Ok(skill) => {
+                        app.record_notice(format!("{} — not installed (skills.sh)", skill.name));
+                        if let Some(publisher) = &skill.publisher {
+                            app.record_notice(format!("  publisher: {publisher}"));
+                        }
+                        app.record_notice(format!("  source: {}", skill.source));
+                        if let Some(repository) = &skill.repository {
+                            app.record_notice(format!("  repository: {repository}"));
+                        }
+                        if let Some(homepage) = &skill.homepage {
+                            app.record_notice(format!("  page: {homepage}"));
+                        }
+                        if !skill.description.trim().is_empty() {
+                            app.record_notice(format!("  {}", first_line(&skill.description)));
+                        }
+                        app.record_notice(format!("  install with `/skills {}`", skill.name));
+                    }
+                    Err(error) => app.record_error(format!("/skills info failed: {error}")),
+                },
+            }
+        }
+        command::SkillsCommand::Install(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                app.record_error("/skills needs a skill name");
+                return;
+            }
+            let scope = install_scope(app);
+            app.record_notice(format!(
+                "installing `{name}` from skills.sh ({}…)",
+                scope.label()
+            ));
+            match api.install_skill(&name, scope).await {
+                Ok(report) => {
+                    app.refresh(api.snapshot());
+                    app.record_notice(format!(
+                        "installed `{}` ({} file(s)) into {}{}",
+                        report.skill,
+                        report.files.unwrap_or(0),
+                        report.path.display(),
+                        if report.updated {
+                            ", replacing the previous copy"
+                        } else {
+                            ""
+                        }
+                    ));
+                    let count = app.snapshot.skills.len();
+                    app.record_notice(format!(
+                        "{count} skill(s) available now — `/skill:{}` activates it",
+                        report.skill
+                    ));
+                }
+                Err(error) => app.record_error(format!("/skills {name} failed: {error}")),
+            }
+        }
+        command::SkillsCommand::Update(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                app.record_error("/skills update needs a name");
+                return;
+            }
+            let scope = install_scope(app);
+            match api.update_skill(&name, scope).await {
+                Ok(report) => {
+                    app.refresh(api.snapshot());
+                    app.record_notice(format!(
+                        "updated `{}` ({} file(s)) in {}",
+                        report.skill,
+                        report.files.unwrap_or(0),
+                        report.path.display()
+                    ));
+                }
+                Err(error) => app.record_error(format!("/skills update {name} failed: {error}")),
+            }
+        }
+        command::SkillsCommand::Remove(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                app.record_error("/skills remove needs a name");
+                return;
+            }
+            let scope = install_scope(app);
+            match api.remove_skill(&name, scope).await {
+                Ok(report) => {
+                    app.refresh(api.snapshot());
+                    let paths = report
+                        .paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    app.record_notice(format!("removed `{}` from {paths}", report.skill));
+                }
+                Err(error) => app.record_error(format!("/skills remove {name} failed: {error}")),
+            }
+        }
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 120 {
+        line.chars().take(117).collect::<String>() + "..."
+    } else {
+        line.to_string()
     }
 }
 
@@ -425,6 +701,9 @@ mod tests {
         aborts: Mutex<usize>,
         reloads: Mutex<usize>,
         reload_error: Mutex<Option<harness_api::HarnessError>>,
+        marketplace_results: Mutex<Vec<harness_api::MarketplaceSkill>>,
+        installs: Mutex<Vec<(String, harness_api::InstallScope)>>,
+        remove_error: Mutex<Option<harness_api::HarnessError>>,
         sender: Mutex<Option<tokio::sync::mpsc::Sender<harness_api::EventEnvelope>>>,
     }
 
@@ -439,6 +718,9 @@ mod tests {
                 aborts: Mutex::new(0),
                 reloads: Mutex::new(0),
                 reload_error: Mutex::new(None),
+                marketplace_results: Mutex::new(Vec::new()),
+                installs: Mutex::new(Vec::new()),
+                remove_error: Mutex::new(None),
                 sender: Mutex::new(None),
             })
         }
@@ -453,6 +735,10 @@ mod tests {
 
         fn steers(&self) -> Vec<String> {
             self.steers.lock().unwrap().clone()
+        }
+
+        fn installs(&self) -> Vec<(String, harness_api::InstallScope)> {
+            self.installs.lock().unwrap().clone()
         }
 
         fn aborts(&self) -> usize {
@@ -548,6 +834,106 @@ mod tests {
                 display_name: "Command Code".into(),
                 version: "0.1.0".into(),
             }]
+        }
+
+        fn skills(&self) -> Vec<harness_api::SkillState> {
+            self.snapshot.lock().unwrap().skills.clone()
+        }
+
+        async fn activate_skill(
+            &self,
+            name: &str,
+            arguments: &str,
+        ) -> Result<harness_api::SkillActivation, harness_api::HarnessError> {
+            let skills = self.snapshot.lock().unwrap().skills.clone();
+            let Some(skill) = skills.iter().find(|skill| skill.name.as_str() == name) else {
+                return Err(harness_api::HarnessError::Skill(
+                    harness_api::SkillError::Unknown {
+                        name: name.to_string(),
+                    },
+                ));
+            };
+            let mut active = skill.clone();
+            active.active = true;
+            active.arguments = Some(arguments.to_string());
+            Ok(harness_api::SkillActivation {
+                skill: active,
+                instructions: format!("INSTRUCTIONS for {name} with [{arguments}]"),
+                already_active: false,
+                chars: 30,
+            })
+        }
+
+        async fn deactivate_skill(
+            &self,
+            name: &str,
+        ) -> Result<harness_api::SkillState, harness_api::HarnessError> {
+            let skills = self.snapshot.lock().unwrap().skills.clone();
+            skills
+                .into_iter()
+                .find(|skill| skill.name.as_str() == name)
+                .ok_or_else(|| {
+                    harness_api::HarnessError::Skill(harness_api::SkillError::Unknown {
+                        name: name.to_string(),
+                    })
+                })
+        }
+
+        async fn search_skills(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<Vec<harness_api::MarketplaceSkill>, harness_api::HarnessError> {
+            Ok(self.marketplace_results.lock().unwrap().clone())
+        }
+
+        async fn install_skill(
+            &self,
+            name: &str,
+            scope: harness_api::InstallScope,
+        ) -> Result<harness_api::InstallReport, harness_api::HarnessError> {
+            self.installs
+                .lock()
+                .unwrap()
+                .push((name.to_string(), scope));
+            Ok(harness_api::InstallReport {
+                skill: name.to_string(),
+                path: std::path::PathBuf::from("/skills").join(name),
+                source: Some(format!("owner/repo@{name}")),
+                files: Some(3),
+                updated: false,
+                output: String::new(),
+            })
+        }
+
+        async fn update_skill(
+            &self,
+            name: &str,
+            _scope: harness_api::InstallScope,
+        ) -> Result<harness_api::InstallReport, harness_api::HarnessError> {
+            Ok(harness_api::InstallReport {
+                skill: name.to_string(),
+                path: std::path::PathBuf::from("/skills").join(name),
+                source: None,
+                files: Some(3),
+                updated: true,
+                output: String::new(),
+            })
+        }
+
+        async fn remove_skill(
+            &self,
+            name: &str,
+            _scope: harness_api::InstallScope,
+        ) -> Result<harness_api::RemoveReport, harness_api::HarnessError> {
+            if let Some(error) = self.remove_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(harness_api::RemoveReport {
+                skill: name.to_string(),
+                paths: vec![std::path::PathBuf::from("/skills").join(name)],
+                output: String::new(),
+            })
         }
 
         async fn reload_extensions(
@@ -1408,6 +1794,192 @@ mod tests {
         assert!(screen.contains("no tools registered"));
     }
 
+    /// A snapshot carrying two skills, one of them already active.
+    fn snapshot_with_skills() -> AgentSnapshot {
+        let mut snapshot = snapshot_with(true);
+        let mut pdf = harness_api::SkillState {
+            name: harness_api::SkillName::new("pdf-tools").expect("name"),
+            description: "Extract text from PDFs".into(),
+            source: harness_api::SkillSource::Project,
+            user_invocable: true,
+            disable_model_invocation: false,
+            allowed_tools: vec!["bash".into()],
+            argument_hint: Some("[file]".into()),
+            license: None,
+            compatibility: None,
+            root: Some(std::path::PathBuf::from("/skills/pdf-tools")),
+            instructions_bytes: 120,
+            resources: harness_api::SkillResources::default(),
+            diagnostics: Vec::new(),
+            active: false,
+            arguments: None,
+            active_chars: 0,
+        };
+        pdf.active = true;
+        pdf.arguments = Some("report.pdf".into());
+        let mut second = pdf.clone();
+        second.name = harness_api::SkillName::new("frontend-design").expect("name");
+        second.description = "Distinctive visual design".into();
+        second.active = false;
+        second.arguments = None;
+        second.user_invocable = false;
+        snapshot.skills = vec![pdf, second];
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn skills_lists_installed_packages_with_the_active_one_marked() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        handle_command(
+            &mut app,
+            runtime.as_ref(),
+            command::parse("/skills").expect("command"),
+        )
+        .await
+        .expect("command runs");
+        let notices = app.notices.join("\n");
+        assert!(
+            notices.contains("2 skills · 1 active · marketplace skills.sh"),
+            "{notices}"
+        );
+        assert!(notices.contains("* pdf-tools [project] Extract text from PDFs"));
+        assert!(notices.contains("  frontend-design [project] Distinctive visual design"));
+    }
+
+    #[tokio::test]
+    async fn skills_search_reports_marketplace_results() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        *runtime.marketplace_results.lock().unwrap() = vec![
+            harness_api::MarketplaceSkill {
+                installs: Some(1_200_000),
+                installed: false,
+                ..harness_api::MarketplaceSkill::new(
+                    "frontend-design",
+                    "anthropics/skills",
+                    "Guidance for distinctive visual design.",
+                )
+            },
+            harness_api::MarketplaceSkill::new("pdf-tools", "someone/pdf", "Read PDFs"),
+        ];
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        handle_command(
+            &mut app,
+            runtime.as_ref(),
+            command::parse("/skills search design").expect("command"),
+        )
+        .await
+        .expect("command runs");
+        let notices = app.notices.join("\n");
+        assert!(notices.contains("2 result(s) for `design`"), "{notices}");
+        assert!(notices.contains("frontend-design — Guidance"), "{notices}");
+        assert!(notices.contains("1200000 installs"), "{notices}");
+    }
+
+    #[tokio::test]
+    async fn installing_from_the_marketplace_uses_the_project_scope() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::path::PathBuf::from("/work"));
+        handle_command(
+            &mut app,
+            runtime.as_ref(),
+            command::parse("/skills frontend-design").expect("command"),
+        )
+        .await
+        .expect("command runs");
+        let installs = runtime.installs();
+        assert_eq!(
+            installs.len(),
+            1,
+            "notices={:?} error={:?}",
+            app.notices,
+            app.error
+        );
+        assert_eq!(installs[0].0, "frontend-design");
+        assert_eq!(
+            installs[0].1,
+            harness_api::InstallScope::Project(std::path::PathBuf::from("/work"))
+        );
+        assert!(
+            app.notices
+                .join("\n")
+                .contains("installed `frontend-design` (3 file(s))")
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_invocation_activates_and_sends_the_instructions() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        handle_command(
+            &mut app,
+            runtime.as_ref(),
+            command::parse("/skill:pdf-tools report.pdf").expect("command"),
+        )
+        .await
+        .expect("command runs");
+        assert_eq!(
+            runtime.prompts(),
+            vec!["INSTRUCTIONS for pdf-tools with [report.pdf]"],
+            "the rendered instructions are the prompt"
+        );
+        assert!(
+            app.notices
+                .join("\n")
+                .contains("skill `pdf-tools` activated")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_skill_is_an_error_not_a_prompt() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        handle_command(
+            &mut app,
+            runtime.as_ref(),
+            command::parse("/skill:nope").expect("command"),
+        )
+        .await
+        .expect("command runs");
+        assert!(runtime.prompts().is_empty());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("unknown skill")),
+            "{:?}",
+            app.error
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_the_skill_prefix_offers_the_user_invocable_names() {
+        let runtime = MockRuntime::new(snapshot_with_skills());
+        let mut app = AppState::with_root(runtime.snapshot(), std::env::temp_dir());
+        app.input.set("/skill:p");
+        app.refresh_completion();
+        let open = app.completion.clone().expect("a completion list");
+        assert_eq!(open.kind, app::CompletionKind::Skill);
+        assert_eq!(open.selected_value(), Some("/skill:pdf-tools"));
+
+        // frontend-design is not user-invocable, so it is not offered.
+        app.input.set("/skill:");
+        app.refresh_completion();
+        let values = app
+            .completion
+            .clone()
+            .expect("a completion list")
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect::<Vec<_>>();
+        assert_eq!(values, vec!["/skill:pdf-tools"]);
+
+        app.input.set("/skills info pdf");
+        app.refresh_completion();
+        let open = app.completion.clone().expect("a completion list");
+        assert_eq!(open.selected_value(), Some("/skills info pdf-tools"));
+    }
+
     #[tokio::test]
     async fn a_slash_opens_the_command_menu() {
         let runtime = MockRuntime::new(snapshot_with(true));
@@ -1422,11 +1994,18 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.value.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/help", "/quit", "/reload", "/tools"],
+            vec![
+                "/help",
+                "/quit",
+                "/reload",
+                "/skill:<name>",
+                "/skills",
+                "/tools"
+            ],
         );
         let screen = render_ascii(&mut app, 100, 30);
         assert!(
-            screen.contains("/command · 4"),
+            screen.contains("/command · 6"),
             "the menu has a header:\n{screen}"
         );
         assert!(screen.contains("re-run the extension lifecycle"));

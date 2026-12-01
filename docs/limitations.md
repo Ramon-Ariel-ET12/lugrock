@@ -67,6 +67,31 @@ providers.
 * **The config directory holds only `AGENTS.md` for now**; the theme/palette
   loader that will live beside it is not built yet.
 
+## Skills
+
+* **`allowed-tools` is advisory unless `enforce_allowed_tools` is on.** Even then
+  it can only narrow what the model may call while the most recently activated
+  skill declares it; the harness hooks and the tool runtime stay authoritative.
+  It is metadata, not a sandbox.
+* **No isolated execution.** A skill runs in the same session, with the same
+  tools and transcript. There is no subagent to hand it to, so "run this skill
+  alone" means "ask the model to use only the tools it lists".
+* **Skills are not re-read while a session runs.** The body is read at
+  activation; editing `SKILL.md` afterwards needs a new activation or restart.
+  Discovery is re-run by `/reload` and by a marketplace install/remove.
+* **The marketplace needs Node.js 22.20+ and network access.** The CLI (`npx
+  skills`) is the only path to skills.sh; without it the commands fail with the
+  reason instead of falling back to another marketplace or to GitHub search.
+  Installs land where the CLI puts them (`.agents/skills`), not in an arbitrary
+  directory.
+* **Installation scope is one or the other.** `/skills <name>` installs into the
+  project scope by default (`--skills-scope global` switches the whole session),
+  and a skill installed in the other scope stays invisible until a restart.
+* **YAML is a subset.** Anchors, tags, flow maps and multi-document streams are
+  not understood; a package using them is reported, not guessed at.
+* **`agents/` is indexed but not interpreted.** Vendor per-agent files are listed
+  and readable; no agent-specific override logic exists yet.
+
 ## Input timing
 
 * **A prompt typed while a run is genuinely working becomes a steering message**

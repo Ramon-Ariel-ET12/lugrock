@@ -11,6 +11,7 @@ name = "own-harness"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 harness-api.workspace = true
 harness-core.workspace = true
 command-code-provider-no-official.workspace = true

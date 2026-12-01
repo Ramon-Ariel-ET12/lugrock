@@ -118,6 +118,9 @@ pub struct AgentSnapshot {
     pub queues: QueueSnapshot,
     /// Lifecycle state of every known extension.
     pub extensions: Vec<ExtensionState>,
+    /// Every discovered skill, with its activation state.
+    #[serde(default)]
+    pub skills: Vec<crate::skills::SkillState>,
 }
 
 impl AgentSnapshot {
@@ -141,6 +144,7 @@ impl AgentSnapshot {
             credits: None,
             queues: QueueSnapshot::default(),
             extensions: Vec::new(),
+            skills: Vec::new(),
         }
     }
 
@@ -304,6 +308,8 @@ pub enum HarnessEvent {
     Agent(AgentEvent),
     /// Extension lifecycle event.
     Extension(ExtensionEvent),
+    /// Skill discovery or activation event.
+    Skill(crate::skills::SkillEvent),
 }
 
 impl HarnessEvent {
@@ -312,7 +318,7 @@ impl HarnessEvent {
     pub fn as_agent(&self) -> Option<&AgentEvent> {
         match self {
             Self::Agent(event) => Some(event),
-            Self::Extension(_) => None,
+            _ => None,
         }
     }
 
@@ -321,7 +327,16 @@ impl HarnessEvent {
     pub fn as_extension(&self) -> Option<&ExtensionEvent> {
         match self {
             Self::Extension(event) => Some(event),
-            Self::Agent(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Borrows the skill payload.
+    #[must_use]
+    pub fn as_skill(&self) -> Option<&crate::skills::SkillEvent> {
+        match self {
+            Self::Skill(event) => Some(event),
+            _ => None,
         }
     }
 }

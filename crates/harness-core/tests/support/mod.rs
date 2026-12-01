@@ -640,7 +640,7 @@ impl EventLog {
             .into_iter()
             .filter_map(|event| match event {
                 HarnessEvent::Agent(event) => Some(event),
-                HarnessEvent::Extension(_) => None,
+                HarnessEvent::Extension(_) | HarnessEvent::Skill(_) => None,
             })
             .collect()
     }

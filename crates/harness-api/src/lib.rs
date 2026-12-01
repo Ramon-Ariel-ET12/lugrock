@@ -18,9 +18,11 @@ mod events;
 mod extension;
 mod hooks;
 mod ids;
+mod marketplace;
 mod message;
 mod model;
 mod provider;
+mod skills;
 mod thinking;
 mod tools;
 mod usage;
@@ -42,6 +44,10 @@ pub use hooks::{
     PrepareNextTurnHook, PrepareRequestHook, RequestAdjustment, TurnContext, TurnDecision,
 };
 pub use ids::{ProviderId, RunId};
+pub use marketplace::{
+    InstallReport, InstallScope, MarketplaceError, MarketplaceSkill, RemoveReport, ResolvedSkill,
+    SharedMarketplace, SkillMarketplace,
+};
 pub use message::{
     AssistantMessage, Message, StopReason, SystemMessage, ToolResultMessage, UserMessage,
 };
@@ -49,6 +55,12 @@ pub use model::{ApiFormat, Modality, ModelId, ModelInfo};
 pub use provider::{
     CompletionRequest, CreditsCapability, Provider, ProviderError, ProviderEvent, ProviderMetadata,
     ProviderStream,
+};
+pub use skills::{
+    DEFAULT_MAX_INSTRUCTIONS, InlineSkill, MAX_SKILL_NAME, SKILL_COMMAND_PREFIX, SKILL_FILE,
+    SkillActivation, SkillActivationState, SkillArguments, SkillCommand, SkillDescriptor,
+    SkillError, SkillEvent, SkillEventKind, SkillMetadata, SkillName, SkillProvider, SkillResource,
+    SkillResources, SkillRoot, SkillSource, SkillState, parse_skill_command,
 };
 pub use thinking::ThinkingLevel;
 pub use tools::{

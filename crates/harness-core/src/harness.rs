@@ -47,6 +47,12 @@ pub struct HarnessConfig {
     /// system message; the core does no file I/O, so where they come from is the
     /// composition layer's decision.
     pub prompt_sections: BTreeMap<String, String>,
+    /// Directories scanned for skill packages, in precedence order.
+    pub skill_roots: Vec<harness_api::SkillRoot>,
+    /// Skill budgets and switches.
+    pub skill_config: crate::skills::SkillConfig,
+    /// Skills marketplace, when the composition layer provides one.
+    pub marketplace: Option<harness_api::SharedMarketplace>,
     /// Per-extension configuration values.
     pub extension_configs: BTreeMap<String, ExtensionConfig>,
     /// Event channel capacity per subscriber.
@@ -83,6 +89,9 @@ impl Default for HarnessConfig {
             session_id: None,
             hooks: AgentHooks::default(),
             prompt_sections: BTreeMap::new(),
+            skill_roots: Vec::new(),
+            skill_config: crate::skills::SkillConfig::default(),
+            marketplace: None,
             extension_configs: BTreeMap::new(),
             event_capacity: 256,
             journal_capacity: 4096,
@@ -158,7 +167,18 @@ impl HarnessBuilder {
         // state is built: the leading system message then declares the full set
         // instead of announcing it as a delta on the first request.
         extensions.start().await;
-        let tools = merged_tools(&self.config.tools, &extensions.tools());
+
+        // Skills come after extensions (providers may contribute packages) and
+        // before the state, so the leading prompt carries the skill menu and the
+        // tool loadout already contains the `skill` tool.
+        let skills = crate::skills::SkillRuntime::new(
+            self.config.skill_roots.clone(),
+            extensions.registrar().skill_providers(),
+            self.config.skill_config.clone(),
+            bus.clone(),
+        );
+        skills.discover().await;
+        let tools = harness_tools(&self.config.tools, &extensions.tools(), &skills);
 
         let mut state = AgentState::new(
             self.config.system_prompt.clone(),
@@ -168,16 +188,31 @@ impl HarnessBuilder {
         for (name, text) in &self.config.prompt_sections {
             state.set_prompt_section(name.clone(), text.clone());
         }
+        if let Some(section) = skills.index_section() {
+            state.set_prompt_section(SKILLS_SECTION, section);
+        }
+        let mut hooks = self.config.hooks.clone();
+        if self.config.skill_config.enforce_allowed_tools {
+            let guard: Arc<dyn harness_api::BeforeToolCallHook> =
+                Arc::new(crate::skills::SkillToolGuard::new(skills.clone()));
+            hooks.before_tool_call = Some(match hooks.before_tool_call.take() {
+                Some(existing) => Arc::new(crate::skills::ChainedBeforeToolCall::new(vec![
+                    existing, guard,
+                ])),
+                None => guard,
+            });
+        }
         let agent = Agent::new(
             state,
             bus,
             registry.clone(),
             extensions.clone(),
-            self.config.hooks.clone(),
+            hooks,
             settings,
             self.config.steering_mode,
             self.config.follow_up_mode,
         );
+        agent.set_skill_runtime(skills.clone());
 
         if let Some(model) = registry.default_model().await {
             tracing::info!(
@@ -195,6 +230,8 @@ impl HarnessBuilder {
             agent,
             registry,
             extensions,
+            skills,
+            marketplace: self.config.marketplace.clone(),
             base_tools: self.config.tools,
             cancel,
         });
@@ -203,13 +240,44 @@ impl HarnessBuilder {
     }
 }
 
+/// Name of the prompt section that lists the skills the model may activate.
+pub const SKILLS_SECTION: &str = "skills";
+
 struct Inner {
     agent: Arc<Agent>,
     registry: Arc<ProviderRegistry>,
     extensions: Arc<ExtensionHost>,
+    skills: Arc<crate::skills::SkillRuntime>,
+    marketplace: Option<harness_api::SharedMarketplace>,
     /// Tools supplied by the composition layer, kept across reloads.
     base_tools: Vec<Arc<dyn Tool>>,
     cancel: CancellationToken,
+}
+
+/// Composition tools, then extension tools, then the `skill` tool when skills
+/// exist; deduplicated by name with the more specific layer winning.
+fn harness_tools(
+    base: &[Arc<dyn Tool>],
+    extensions: &[Arc<dyn Tool>],
+    skills: &Arc<crate::skills::SkillRuntime>,
+) -> Vec<Arc<dyn Tool>> {
+    let mut tools = merged_tools(base, extensions);
+    if !skills.is_empty()
+        && !tools
+            .iter()
+            .any(|tool| tool.descriptor().name == crate::skills::SKILL_TOOL_NAME)
+    {
+        tools.push(Arc::new(crate::skills::SkillTool::new(skills.clone())));
+    }
+    tools
+}
+
+/// Re-syncs the skill menu with the index after discovery.
+fn refresh_skill_section(agent: &Arc<Agent>, skills: &Arc<crate::skills::SkillRuntime>) {
+    match skills.index_section() {
+        Some(section) => agent.set_prompt_section(SKILLS_SECTION, section),
+        None => agent.remove_prompt_section(SKILLS_SECTION),
+    }
 }
 
 /// Composition tools first, then extension tools, deduplicated by name.
@@ -409,7 +477,7 @@ impl Harness {
 /// request carries a delta system message; nothing is wasted when the set is
 /// unchanged.
 fn refresh_tools(inner: &Arc<Inner>) {
-    let tools = merged_tools(&inner.base_tools, &inner.extensions.tools());
+    let tools = harness_tools(&inner.base_tools, &inner.extensions.tools(), &inner.skills);
     let names = tools
         .iter()
         .map(|tool| tool.descriptor().name)
@@ -431,6 +499,11 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     let previous = inner.agent.snapshot().model;
 
     inner.extensions.reload().await;
+    inner
+        .skills
+        .rebuild(inner.extensions.registrar().skill_providers())
+        .await;
+    refresh_skill_section(&inner.agent, &inner.skills);
     refresh_tools(inner);
 
     let model = match previous {
@@ -602,6 +675,126 @@ impl FrontendApi for AgentHandle {
 
     fn extension_states(&self) -> Vec<ExtensionState> {
         self.inner.extensions.states()
+    }
+
+    fn skills(&self) -> Vec<harness_api::SkillState> {
+        self.inner.skills.list()
+    }
+
+    fn skill_diagnostics(&self) -> Vec<String> {
+        self.inner.skills.diagnostics()
+    }
+
+    async fn activate_skill(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> Result<harness_api::SkillActivation, HarnessError> {
+        let activation = self
+            .inner
+            .skills
+            .activate(name, arguments, crate::skills::SkillCaller::User)
+            .await?;
+        refresh_skill_section(&self.inner.agent, &self.inner.skills);
+        Ok(activation)
+    }
+
+    async fn deactivate_skill(&self, name: &str) -> Result<harness_api::SkillState, HarnessError> {
+        let state = self.inner.skills.deactivate(name).await?;
+        refresh_skill_section(&self.inner.agent, &self.inner.skills);
+        Ok(state)
+    }
+
+    fn read_skill_resource(
+        &self,
+        name: &str,
+        path: &str,
+    ) -> Result<harness_api::SkillResource, HarnessError> {
+        Ok(self.inner.skills.read_resource(name, path)?)
+    }
+
+    async fn rescan_skills(&self) -> Result<Vec<harness_api::SkillState>, HarnessError> {
+        let skills = self.inner.skills.discover().await;
+        refresh_skill_section(&self.inner.agent, &self.inner.skills);
+        refresh_tools(&self.inner);
+        Ok(skills)
+    }
+
+    fn marketplace(&self) -> Option<harness_api::SharedMarketplace> {
+        self.inner.marketplace.clone()
+    }
+
+    async fn search_skills(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<harness_api::MarketplaceSkill>, HarnessError> {
+        let marketplace = self.marketplace().ok_or_else(no_marketplace)?;
+        let mut results = marketplace.search(query, limit).await?;
+        let installed = self.installed_skill_names();
+        for result in &mut results {
+            result.installed = installed.contains(&result.name);
+        }
+        Ok(results)
+    }
+
+    async fn skill_info(&self, name: &str) -> Result<harness_api::MarketplaceSkill, HarnessError> {
+        let marketplace = self.marketplace().ok_or_else(no_marketplace)?;
+        let mut skill = marketplace.info(name).await?;
+        skill.installed = self.installed_skill_names().contains(&skill.name);
+        Ok(skill)
+    }
+
+    async fn install_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::InstallReport, HarnessError> {
+        let marketplace = self.marketplace().ok_or_else(no_marketplace)?;
+        let report = marketplace.install(name, &scope).await?;
+        self.rescan_skills().await?;
+        Ok(report)
+    }
+
+    async fn update_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::InstallReport, HarnessError> {
+        let marketplace = self.marketplace().ok_or_else(no_marketplace)?;
+        let report = marketplace.update(name, &scope).await?;
+        self.rescan_skills().await?;
+        Ok(report)
+    }
+
+    async fn remove_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::RemoveReport, HarnessError> {
+        let marketplace = self.marketplace().ok_or_else(no_marketplace)?;
+        let report = marketplace.remove(name, &scope).await?;
+        // Skills that vanish lose their activation; a rescan makes that visible
+        // instead of leaving a stale entry in the menu.
+        self.rescan_skills().await?;
+        Ok(report)
+    }
+}
+
+fn no_marketplace() -> HarnessError {
+    HarnessError::Marketplace(harness_api::MarketplaceError::Unavailable(
+        "no skills marketplace is configured; the composition layer provides one".to_string(),
+    ))
+}
+
+impl AgentHandle {
+    fn installed_skill_names(&self) -> std::collections::BTreeSet<String> {
+        self.inner
+            .skills
+            .list()
+            .iter()
+            .map(|skill| skill.name.as_str().to_string())
+            .collect()
     }
 }
 

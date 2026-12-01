@@ -94,6 +94,8 @@ pub struct Agent {
     active: Mutex<Option<Arc<ActiveRun>>>,
     idle: watch::Sender<bool>,
     extensions: Arc<ExtensionHost>,
+    /// Skills, when the harness has a skill subsystem.
+    skills: Mutex<Option<Arc<crate::skills::SkillRuntime>>>,
 }
 
 #[async_trait::async_trait]
@@ -129,6 +131,7 @@ impl Agent {
             active: Mutex::new(None),
             idle,
             extensions,
+            skills: Mutex::new(None),
         })
     }
 
@@ -148,7 +151,27 @@ impl Agent {
     pub fn snapshot(&self) -> AgentSnapshot {
         let queues = self.queues();
         let extensions = self.extensions.states();
-        self.lock_state().snapshot(queues, extensions)
+        let skills = self
+            .skill_runtime()
+            .map_or_else(Vec::new, |runtime| runtime.list());
+        self.lock_state().snapshot(queues, extensions, skills)
+    }
+
+    /// Attaches the skill subsystem, or replaces it after a reload.
+    pub fn set_skill_runtime(&self, runtime: Arc<crate::skills::SkillRuntime>) {
+        *self
+            .skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
+    }
+
+    /// The skill subsystem, when one is attached.
+    #[must_use]
+    pub fn skill_runtime(&self) -> Option<Arc<crate::skills::SkillRuntime>> {
+        self.skills
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Queue occupancy and drain modes.
@@ -202,6 +225,20 @@ impl Agent {
     /// Replaces the executable tool set.
     pub fn set_tools(&self, tools: Vec<Arc<dyn Tool>>) {
         self.lock_state().set_tools(tools);
+    }
+
+    /// Adds or replaces one named prompt section on the leading system message.
+    ///
+    /// Sections are the runtime's own channel into the prompt: the model reads
+    /// them as part of the instructions, and a later message can replace one by
+    /// name without rewriting the user's system prompt.
+    pub fn set_prompt_section(&self, name: impl Into<String>, text: impl Into<String>) {
+        self.lock_state().set_prompt_section(name, text);
+    }
+
+    /// Removes a named prompt section.
+    pub fn remove_prompt_section(&self, name: &str) {
+        self.lock_state().remove_prompt_section(name);
     }
 
     /// Subscribes to events emitted from now on.

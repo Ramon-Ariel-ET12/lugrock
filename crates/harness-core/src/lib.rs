@@ -12,6 +12,7 @@ mod extension;
 mod harness;
 mod queue;
 mod registry;
+pub mod skills;
 mod state;
 mod tools;
 
@@ -23,6 +24,10 @@ pub use extension::{ExtensionHost, Registrar};
 pub use harness::{AgentHandle, DEFAULT_SYSTEM_PROMPT, Harness, HarnessBuilder, HarnessConfig};
 pub use queue::PendingQueue;
 pub use registry::{ProviderRegistry, RegisteredProvider};
+pub use skills::{
+    ChainedBeforeToolCall, SKILL_TOOL_NAME, SkillCaller, SkillConfig, SkillRuntime, SkillTool,
+    SkillToolGuard,
+};
 pub use tools::{
     EmitSink, FinalizedToolCall, PreparedToolCall, ToolBatch, ToolRunContext, emit_message,
     execute_tool_calls, fail_truncated_tool_calls, tool_result_message,

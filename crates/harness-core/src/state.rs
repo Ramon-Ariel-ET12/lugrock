@@ -114,6 +114,14 @@ impl AgentState {
         }
     }
 
+    /// Removes a named prompt section, if the leading message carries it.
+    pub fn remove_prompt_section(&mut self, name: &str) {
+        let messages = Arc::make_mut(&mut self.messages);
+        if let Some(Message::System(leading)) = messages.first_mut() {
+            leading.sections.remove(name);
+        }
+    }
+
     /// Replaces the last message, copying the transcript only when it is shared.
     pub fn replace_last_message(&mut self, message: Message) {
         let messages = Arc::make_mut(&mut self.messages);
@@ -151,6 +159,7 @@ impl AgentState {
         &self,
         queues: QueueSnapshot,
         extensions: Vec<ExtensionState>,
+        skills: Vec<harness_api::SkillState>,
     ) -> AgentSnapshot {
         let context_window = self.model.as_ref().map_or(0, |m| m.context_window);
         AgentSnapshot {
@@ -177,6 +186,7 @@ impl AgentState {
             credits: self.credits.clone(),
             queues,
             extensions,
+            skills,
         }
     }
 
@@ -407,7 +417,7 @@ mod tests {
             base_url: None,
         });
         state.record_usage(&Usage::new(100, 0, 100));
-        let snapshot = state.snapshot(QueueSnapshot::default(), Vec::new());
+        let snapshot = state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new());
         assert_eq!(snapshot.context.tokens, Some(100));
         assert!((snapshot.context.percent.unwrap() - 10.0).abs() < 1e-6);
         assert_eq!(snapshot.usage.input, 100);

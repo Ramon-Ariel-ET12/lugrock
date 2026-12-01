@@ -148,3 +148,18 @@ its application layer.
 | api-keyed adapter registry (`anthropic-messages`, `openai-completions`, …) | the provider owns its protocols; the harness only sees `ApiFormat` as metadata |
 | contract: never throw after `start`; encode failures in the stream | documented and enforced the same way |
 | `AbortSignal` | `tokio_util::sync::CancellationToken` |
+
+## Skills (no Pi equivalent)
+
+Pi has no skill packages, so this section is a deliberate addition rather than a
+port. The shape was chosen to fit mechanisms Pi already has:
+
+| Skill subsystem | Built on |
+|---|---|
+| the menu in the prompt | a named prompt section, the same mechanism as the `tools` section |
+| activation from the model | a tool (`skill`) with `list`/`load`/`read`, so it needs no new loop hook |
+| activation from the user | the frontend's slash-command path, which already owns prompting |
+| instructions reaching the model | the transcript: a tool result, or the prompt the frontend submits |
+| extension contributions | the capability registry (a new `Capability::Skill`), with the same rollback rules |
+| reload | the existing lifecycle reload plus a rescan |
+| the marketplace | a trait in the API implemented by the composition layer, which keeps HTTP/process work out of the core, exactly as providers and frontends are kept out |

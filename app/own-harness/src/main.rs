@@ -6,6 +6,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod instructions;
+mod marketplace;
+mod skills;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -63,6 +65,22 @@ struct Args {
     /// Print the instruction files that apply here and exit.
     #[arg(long)]
     list_instructions: bool,
+
+    /// Do not discover skills.
+    #[arg(long)]
+    no_skills: bool,
+
+    /// Extra skill directory, searched before the standard ones (repeatable).
+    #[arg(long = "skills-dir", value_name = "DIR")]
+    skills_dirs: Vec<PathBuf>,
+
+    /// Print the discovered skills and search roots, then exit.
+    #[arg(long)]
+    list_skills: bool,
+
+    /// Where `/skills <name>` installs: `project` (default) or `global`.
+    #[arg(long, value_name = "SCOPE", default_value = "project")]
+    skills_scope: String,
 
     /// Do not load a `.env` file from the working directory.
     #[arg(long)]
@@ -155,9 +173,31 @@ async fn main() -> Result<()> {
         })?),
         None => None,
     };
-    let harness = compose(config, icons, design, instruction_names)
-        .await
-        .context("the harness could not start")?;
+    let scope = match args.skills_scope.as_str() {
+        "project" => harness_api::InstallScope::Project(working_dir.clone()),
+        "global" => harness_api::InstallScope::Global,
+        other => bail!("unknown skills scope `{other}` (use `project` or `global`)"),
+    };
+    if !args.no_skills {
+        let roots = skills::roots(&working_dir, &config_dir, &args.skills_dirs);
+        if args.list_skills {
+            return list_skills(&roots).await;
+        }
+        configure_skills(&mut config, roots, &working_dir, &scope);
+    } else if args.list_skills {
+        println!("skills are disabled with --no-skills");
+        return Ok(());
+    }
+
+    let harness = compose(
+        config,
+        icons,
+        design,
+        instruction_names,
+        Some(scope.clone()),
+    )
+    .await
+    .context("the harness could not start")?;
 
     if args.list_models {
         return list_models(&harness).await;
@@ -181,6 +221,7 @@ async fn compose(
     icons: Option<agent_tui::icons::IconPack>,
     design: Option<Arc<dyn agent_tui::design::Design>>,
     instructions: Vec<String>,
+    skills_scope: Option<harness_api::InstallScope>,
 ) -> Result<Harness> {
     let builder: HarnessBuilder = Harness::builder(config);
 
@@ -207,6 +248,7 @@ async fn compose(
         icons,
         design,
         instructions,
+        skills_scope,
         ..agent_tui::TuiConfig::default()
     });
     let harness = builder
@@ -342,6 +384,75 @@ async fn run_headless(harness: &Harness, prompt: &str) -> Result<()> {
     );
     if let Some(error) = snapshot.error_message {
         bail!("run failed: {error}");
+    }
+    Ok(())
+}
+
+/// Registers skill discovery and the marketplace with the harness configuration.
+fn configure_skills(
+    config: &mut HarnessConfig,
+    roots: Vec<harness_api::SkillRoot>,
+    working_dir: &std::path::Path,
+    scope: &harness_api::InstallScope,
+) {
+    tracing::info!(
+        roots = ?roots.iter().map(|root| root.path.display().to_string()).collect::<Vec<_>>(),
+        "skill roots"
+    );
+    config.skill_roots = roots;
+    tracing::info!(scope = %scope.label(), "skills marketplace");
+    let marketplace = marketplace::SkillsSh::new(working_dir);
+    config.marketplace = Some(Arc::new(marketplace));
+}
+
+/// Prints every discovered skill and the directories that were searched.
+async fn list_skills(roots: &[harness_api::SkillRoot]) -> Result<()> {
+    let bus = Arc::new(harness_core::EventBus::new(16));
+    let runtime = harness_core::SkillRuntime::new(
+        roots.to_vec(),
+        Vec::new(),
+        harness_core::SkillConfig::default(),
+        bus,
+    );
+    runtime.discover().await;
+    println!("skill roots:");
+    for info in skills::describe(roots) {
+        let state = if info.exists { "" } else { " (missing)" };
+        println!("  {:<8} {}{state}", info.source, info.path.display());
+    }
+    let discovered = runtime.list();
+    if discovered.is_empty() {
+        println!("\nno skills found");
+    } else {
+        println!("\n{} skill(s):", discovered.len());
+    }
+    for skill in &discovered {
+        let active = if skill.active { "*" } else { " " };
+        println!(
+            "{active} {:<24} {:<9} {}",
+            skill.name.as_str(),
+            skill.source.label(),
+            skill.description.lines().next().unwrap_or("")
+        );
+        if let Some(root) = &skill.root {
+            println!(
+                "    {} · {}{}",
+                root.display(),
+                skill.resources.summary(),
+                if skill.allowed_tools.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · tools: {}", skill.allowed_tools.join(", "))
+                }
+            );
+        }
+    }
+    let diagnostics = runtime.diagnostics();
+    if !diagnostics.is_empty() {
+        println!("\ndiagnostics:");
+        for diagnostic in diagnostics {
+            println!("  {diagnostic}");
+        }
     }
     Ok(())
 }

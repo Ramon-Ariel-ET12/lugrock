@@ -116,6 +116,8 @@ pub enum CompletionKind {
     Path,
     /// A slash command at the start of the line.
     Command,
+    /// A skill name after `/skill:` or after a `/skills` subcommand.
+    Skill,
 }
 
 /// Open completion list: `@path` entries or slash commands.
@@ -136,6 +138,15 @@ impl Completion {
         self.candidates
             .get(self.selected)
             .map(|candidate| candidate.value.as_str())
+    }
+}
+
+fn first_line_hint(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 70 {
+        line.chars().take(67).collect::<String>() + "..."
+    } else {
+        line.to_string()
     }
 }
 
@@ -177,6 +188,8 @@ pub struct AppState {
     pub design: Arc<dyn Design>,
     /// Instruction files loaded into the prompt, shown in the landing panel.
     pub instructions: Vec<String>,
+    /// Where `/skills <name>` installs, when the composition layer said so.
+    pub skills_scope: Option<harness_api::InstallScope>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -207,6 +220,7 @@ impl AppState {
             palette: ColorPalette::from_env(),
             design: design::from_env(),
             instructions: Vec::new(),
+            skills_scope: None,
             snapshot,
             input: Input::default(),
             scroll: usize::MAX,
@@ -432,6 +446,18 @@ impl AppState {
     /// A line that starts with `/` and holds no space yet completes commands; an
     /// `@token` under the cursor completes paths.
     pub fn refresh_completion(&mut self) {
+        if let Some(candidates) = self.skill_completion() {
+            let selected = self
+                .completion
+                .as_ref()
+                .map_or(0, |open| open.selected.min(candidates.len() - 1));
+            self.completion = Some(Completion {
+                kind: CompletionKind::Skill,
+                candidates,
+                selected,
+            });
+            return;
+        }
         let (kind, candidates) = if let Some(typed) = self.command_token() {
             (
                 CompletionKind::Command,
@@ -459,6 +485,84 @@ impl AppState {
             candidates,
             selected,
         });
+    }
+
+    /// Skill-name candidates for `/skill:<prefix>` and `/skills <sub> <prefix>`.
+    ///
+    /// Only user-invocable skills are offered: activating the others is refused,
+    /// so completing them would build a line that cannot run.
+    fn skill_completion(&self) -> Option<Vec<completion::Candidate>> {
+        let text = self.input.text();
+        if self.input.cursor() != text.chars().count() {
+            return None;
+        }
+        let names = |prefix: &str| -> Vec<completion::Candidate> {
+            let needle = prefix.to_lowercase();
+            let mut candidates = self
+                .snapshot
+                .skills
+                .iter()
+                .filter(|skill| skill.user_invocable)
+                .filter(|skill| skill.name.as_str().to_lowercase().starts_with(&needle))
+                .map(|skill| {
+                    completion::Candidate::command(
+                        format!("/skill:{}", skill.name),
+                        first_line_hint(&skill.description),
+                    )
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| a.value.cmp(&b.value));
+            candidates.truncate(completion::LIMIT);
+            candidates
+        };
+
+        if let Some(rest) = text.strip_prefix("/skill:") {
+            if rest.contains(char::is_whitespace) {
+                return None;
+            }
+            let candidates = names(rest);
+            return (!candidates.is_empty()).then_some(candidates);
+        }
+        let rest = text
+            .strip_prefix("/skills ")
+            .or_else(|| text.strip_prefix("/skill "))?;
+        let mut parts = rest.split_whitespace();
+        let first = parts.next()?;
+        let second = parts.next();
+        if second.is_none() && !rest.ends_with(' ') {
+            // Still typing the subcommand.
+            let needle = first.to_lowercase();
+            let mut candidates = crate::command::SKILLS_SUBCOMMANDS
+                .iter()
+                .filter(|(name, _)| name.starts_with(&needle))
+                .map(|(name, hint)| {
+                    completion::Candidate::command(format!("/skills {name}"), *hint)
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by(|a, b| a.value.cmp(&b.value));
+            return (!candidates.is_empty()).then_some(candidates);
+        }
+        match first {
+            "info" | "update" | "remove" | "rm" | "uninstall" | "show" | "upgrade" => {
+                let prefix = second.unwrap_or("").to_lowercase();
+                let mut values = self
+                    .snapshot
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.as_str())
+                    .filter(|name| name.to_lowercase().starts_with(&prefix))
+                    .map(|name| {
+                        completion::Candidate::command(
+                            format!("/skills {first} {name}"),
+                            "installed skill",
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                values.sort_by(|a, b| a.value.cmp(&b.value));
+                (!values.is_empty()).then_some(values)
+            }
+            _ => None,
+        }
     }
 
     /// What was typed after `/` when the line is still a bare command name.
@@ -513,7 +617,7 @@ impl AppState {
         else {
             return false;
         };
-        if kind == CompletionKind::Command {
+        if matches!(kind, CompletionKind::Command | CompletionKind::Skill) {
             self.input.set(&value);
             self.completion = None;
             return true;

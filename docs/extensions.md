@@ -187,6 +187,49 @@ validation, a bounded head-and-tail output window, a timeout that kills the
 child, cancellation, and structured `details` (`exit_code`, `duration_ms`,
 `truncated`, `stdout_bytes`, `stderr_bytes`).
 
+## 3c. Skills
+
+An extension can contribute skill packages — either a directory to scan or a
+skill defined in memory:
+
+```rust
+struct TeamSkills;
+
+impl SkillProvider for TeamSkills {
+    fn id(&self) -> String {
+        "team-skills".to_string()          // shown as the skill's source
+    }
+
+    fn roots(&self, source: &SkillSource) -> Vec<SkillRoot> {
+        vec![SkillRoot::new("/srv/team/skills", source.clone())]
+    }
+
+    fn skills(&self) -> Vec<InlineSkill> {
+        let metadata = SkillMetadata::new(
+            SkillName::new("deploy")?,
+            "Deploy the service; use when the user says 'ship it'.",
+        );
+        vec![InlineSkill::new(metadata, "Run the deploy script: $ARGUMENTS")]
+    }
+}
+
+async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+    context.register_skill_provider(Arc::new(TeamSkills))
+}
+```
+
+* **Contributed skills are indexed like filesystem ones**, and an extension
+  contribution outranks a project package with the same name, because it is the
+  more explicit choice. The provider's `id()` is the source label; use the
+  extension id so `/skills` names who contributed it.
+* **Discovery is re-run after a reload**, so a provider can start returning
+  different skills (a checkout, a remote list) and the menu follows.
+* **The runtime owns the rules**: invocation flags, argument rendering, the
+  context budget and path resolution are the same for contributed packages. A
+  provider never gains access to the model or the transcript.
+* **Rollback is automatic.** A failed extension loses its providers with its
+  other capabilities, and the next rescan drops what it contributed.
+
 ## 4. Frontends
 
 ```rust

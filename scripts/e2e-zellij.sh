@@ -163,6 +163,26 @@ else
     sed -n '1,5p' "$WORK/instructions.txt"
 fi
 
+# Skills are discovered without credentials too: the repository ships one, so the
+# listing proves project-level discovery, metadata and the resource index.
+note "Checking skill discovery"
+if ( cd "$ROOT" && "$BIN" --list-skills >"$WORK/skills.txt" 2>&1 ); then
+    if grep -q 'harness-e2e' "$WORK/skills.txt"; then
+        pass "Skills listed" "$(grep -m1 'harness-e2e' "$WORK/skills.txt" | cut -c1-72)"
+    else
+        fail "Skills listed" "harness-e2e was not discovered"
+        sed -n '1,12p' "$WORK/skills.txt"
+    fi
+    if grep -q '\.agents/skills/harness-e2e' "$WORK/skills.txt"; then
+        pass "Skill resources indexed" "$(awk '/^  harness-e2e/{found=1; next} found && /^    /{print; exit}' "$WORK/skills.txt" | sed 's/^ *//' | cut -c1-72)"
+    else
+        fail "Skill resources indexed" "the skill's root was not reported"
+    fi
+else
+    fail "Skills listed" "--list-skills failed"
+    sed -n '1,5p' "$WORK/skills.txt"
+fi
+
 # The provider extension reads .env itself; this only checks that a catalog and
 # a model are reachable, without printing the key.
 note "Checking provider access"
@@ -175,6 +195,9 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     skip "Prompt submission" "blocked"
     skip "Token accounting" "blocked"
     skip "Context metrics" "blocked"
+    skip "Skills listed" "blocked"
+    skip "Skill activation" "blocked"
+    skip "Skill tool invocation" "blocked"
     skip "Abort behavior" "blocked"
     skip "Post-abort recovery" "blocked"
     skip "Terminal rendering" "blocked"
@@ -194,7 +217,9 @@ pass "Free model verified" "$FREE_MODEL (catalog marks it free)"
 # --------------------------------------------------------------- the session
 
 note "Starting the temporary session"
-BEFORE_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | sort)"
+# Sessions of this script's own family (`harness-e2e-*`) are not the user's work:
+# a stale one from an interrupted run must not count as "lost" later.
+BEFORE_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | grep -v '^harness-e2e-' | sort)"
 setsid script -qfc "stty rows $ROWS cols $COLS; exec zellij attach -c $SESSION" /dev/null \
     >/dev/null 2>&1 &
 sleep 2
@@ -449,12 +474,47 @@ else
     fail_screen
 fi
 press_enter
-if wait_for "tool: bash" 20; then
+if wait_for "bash (Bash)" 20; then
     pass "Command runs from the menu" "enter ran the completed command"
 else
     fail "Command runs from the menu" "the command did not run"
     fail_screen
 fi
+
+# --------------------------------------------------------------- skills
+note "Activating a skill with arguments"
+wait_idle 30
+type_text "/skill:harness-e2e ping-1234"
+press_enter
+if wait_for "SKILL-E2E:PING-1234" 90; then
+    pass "Skill activation" "/skill:harness-e2e ran and the model followed the instructions"
+else
+    fail "Skill activation" "the skill instructions did not reach the model"
+    fail_screen
+fi
+wait_run 60
+
+note "Listing the active skill"
+send_key "Ctrl u"
+type_text "/skills"
+press_enter
+if wait_for "* harness-e2e" 20; then
+    pass "Skill listed after activation" "$(screen | grep -m1 '\* harness-e2e' | tr -s ' ' | cut -c1-70)"
+else
+    fail "Skill listed after activation" "/skills did not list the skill"
+    fail_screen
+fi
+
+note "Letting the model invoke the skill itself"
+type_text "Use your skill tool to load the harness-e2e skill with marker tool-42, then follow it exactly."
+press_enter
+if wait_for "SKILL-E2E:TOOL-42" 120; then
+    pass "Skill tool invocation" "the model loaded the skill through the skill tool"
+else
+    fail "Skill tool invocation" "the model did not use the skill tool"
+    fail_screen
+fi
+wait_run 60
 
 # -------------------------------------------------------------------- abort
 
@@ -525,7 +585,7 @@ note "Terminating only the temporary session"
 zellij kill-session "$SESSION" >/dev/null 2>&1
 zellij delete-session "$SESSION" >/dev/null 2>&1
 sleep 1
-AFTER_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | sort)"
+AFTER_SESSIONS="$(zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '{print $1}' | grep -v '^harness-e2e-' | sort)"
 MISSING="$(comm -23 <(printf '%s\n' "$BEFORE_SESSIONS") <(printf '%s\n' "$AFTER_SESSIONS") | grep -v '^$' || true)"
 if [[ -z "$MISSING" ]]; then
     pass "Session isolation" "every pre-existing session survived"
