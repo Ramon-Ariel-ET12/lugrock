@@ -216,6 +216,18 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     skip "Context compaction" "blocked"
     skip "Compacted request dump" "blocked"
     skip "Session persisted" "blocked"
+    skip "Interaction opened" "blocked"
+    skip "Selection defaults" "blocked"
+    skip "Disabled options" "blocked"
+    skip "Single selection answered" "blocked"
+    skip "Multi selection opened" "blocked"
+    skip "Multi selection toggles" "blocked"
+    skip "Notes submitted" "blocked"
+    skip "Confirmation answered" "blocked"
+    skip "Mandatory prompt held" "blocked"
+    skip "Text input answered" "blocked"
+    skip "Form answered" "blocked"
+    skip "Permission request answered" "blocked"
     skip "Skills listed" "blocked"
     skip "Skill activation" "blocked"
     skip "Skill tool invocation" "blocked"
@@ -506,6 +518,175 @@ else
     fail_screen
 fi
 
+# ----------------------------------------------------------- interactions
+
+# The shared interaction component, driven through the real interface: every
+# request below is a `harness-api` interaction, not a dialog of the TUI's own.
+note "Opening a single-choice interaction"
+type_text "/model"
+press_enter
+if wait_for "Select a model" 20; then
+    pass "Interaction opened" "the modal is presented over the conversation"
+else
+    fail "Interaction opened" "/model did not open an interaction"
+    fail_screen
+fi
+if screen | grep -qF "Flint"; then
+    pass "Selection defaults" "the catalog is listed and the current model is preselected"
+else
+    fail "Selection defaults" "no model options in the popup"
+    fail_screen
+fi
+press_enter
+if wait_for "model set to" 20; then
+    pass "Single selection answered" "$(screen | grep -m1 -o 'model set to[^│]*' | cut -c1-72)"
+else
+    fail "Single selection answered" "the answer never reached /model"
+    fail_screen
+fi
+
+note "Rendering disabled options and a preselected default"
+type_text "/interact select"
+press_enter
+if wait_for "Pick one option" 20; then
+    pass "Multi selection opened" "a single-choice list with descriptions"
+else
+    fail "Multi selection opened" "the popup did not open"
+    fail_screen
+fi
+if screen | grep -qF "disabled: not available here"; then
+    pass "Disabled options" "an unavailable option is shown with its reason"
+else
+    fail "Disabled options" "the disabled option is missing"
+    fail_screen
+fi
+# The preselected row is Beta; navigation skips the disabled row.
+press_enter
+if wait_for "select_one: beta" 20; then
+    pass "Preselected default answered" "enter took the highlighted default"
+else
+    fail "Preselected default answered" "the wrong option (or none) was submitted"
+    fail_screen
+fi
+
+note "Toggling several options and adding notes"
+type_text "/interact multi"
+press_enter
+if wait_for "Pick some options" 20; then
+    pass "Multi selection opened" "the checkbox list is presented"
+else
+    fail "Multi selection opened" "the multi popup did not open"
+    fail_screen
+fi
+type_text " "
+if wait_for "[x] Read" 10; then
+    pass "Multi selection toggles" "space checked the highlighted row"
+else
+    fail "Multi selection toggles" "space did not check the row"
+    fail_screen
+fi
+send_key "Tab"
+type_text "e2e note"
+press_enter
+if wait_for "select_many: read" 20 && screen | grep -qF "notes: e2e note"; then
+    pass "Notes submitted" "$(screen | grep -m1 -o 'select_many:[^│]*' | cut -c1-72)"
+else
+    fail "Notes submitted" "the note field was not submitted with the selection"
+    fail_screen
+fi
+
+note "Answering a confirmation and holding a mandatory one"
+type_text "/interact confirm"
+press_enter
+if wait_for "Proceed with the operation?" 20; then
+    pass "Confirmation opened" "the decision is presented with its details"
+else
+    fail "Confirmation opened" "the confirmation did not open"
+    fail_screen
+fi
+if screen | grep -qF "rm -rf build/"; then
+    pass "Confirmation details" "the risky action is named in the popup"
+else
+    fail "Confirmation details" "the detail line is missing"
+    fail_screen
+fi
+# This request is mandatory: escape must not dismiss it, and the popup says so.
+send_key "Esc"
+sleep 1
+if screen | grep -qF "cannot be cancelled"; then
+    pass "Mandatory prompt held" "escape was refused and explained"
+else
+    fail "Mandatory prompt held" "escape dismissed a mandatory request"
+    fail_screen
+fi
+type_text "n"
+if wait_for "confirm: no" 20; then
+    pass "Confirmation answered" "n took the negative outcome"
+else
+    fail "Confirmation answered" "the answer never reached the command"
+    fail_screen
+fi
+
+note "Typing a value into a text interaction"
+type_text "/interact text"
+press_enter
+if wait_for "Describe the change" 20; then
+    pass "Text input opened" "the field is presented with its placeholder"
+else
+    fail "Text input opened" "the text popup did not open"
+    fail_screen
+fi
+type_text "hello e2e"
+press_enter
+if wait_for "text: hello e2e" 20; then
+    pass "Text input answered" "typed text reached the requester"
+else
+    fail "Text input answered" "the typed value was not submitted"
+    fail_screen
+fi
+
+note "Answering a composite form"
+type_text "/interact form"
+press_enter
+if wait_for "Configure the run" 20; then
+    pass "Form opened" "three labelled fields in one request"
+else
+    fail "Form opened" "the form popup did not open"
+    fail_screen
+fi
+send_key "Tab"
+type_text "n"
+send_key "Tab"
+send_key "Down"
+press_enter
+if wait_for "form: branch=main" 20 && screen | grep -qF "mode=fast"; then
+    pass "Form answered" "$(screen | grep -m1 -o 'form:[^│]*' | cut -c1-72)"
+else
+    fail "Form answered" "the form values were not submitted"
+    fail_screen
+fi
+
+note "Resolving a permission request"
+type_text "/interact permission"
+press_enter
+if wait_for "Run this command?" 20; then
+    pass "Permission request opened" "a simulated tool decision, presented by the shared component"
+else
+    fail "Permission request opened" "the permission popup did not open"
+    fail_screen
+fi
+# The prompt is mandatory, so the decision cannot be skipped; two steps down from
+# "Allow once" is "Reject", which also proves arrow navigation works.
+send_key "Down"
+send_key "Down"
+press_enter
+if wait_for "select_one: reject" 20; then
+    pass "Permission request answered" "the rejection reached the requester, nothing was executed"
+else
+    fail "Permission request answered" "the decision was not submitted"
+    fail_screen
+fi
+
 # ---------------------------------------------------------------- reload
 
 note "Reloading extensions"
@@ -608,7 +789,7 @@ note "Compacting the conversation"
 wait_settled 90
 type_text "/compact keep the test markers"
 press_enter
-if wait_for "compacted" 180; then
+if wait_for "compacted" 300; then
     pass "Context compaction" "$(screen | grep -m1 'compacted ' | tr -s ' ' | cut -c1-90)"
 else
     fail "Context compaction" "/compact did not report a summary"

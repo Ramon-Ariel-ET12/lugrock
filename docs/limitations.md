@@ -122,6 +122,35 @@ providers.
   wheel, `PageUp`/`PageDown` and the automatic follow of new output. Arrows stay
   on the input line and the completion list.
 
+## Interactions
+
+* **One request is presented at a time.** The runtime keeps any number pending and
+  each resolves independently, but the TUI shows them in core order: a second
+  request waits (visible only after the first is answered) instead of stacking
+  dialogs.
+* **Text fields are single-line.** A text request and the form's text fields take
+  one line; a long value scrolls inside its field rather than wrapping. Long prose
+  belongs in the prompt line, not in an interaction.
+* **No pointer input.** The modal is keyboard-only by design; the mouse wheel is
+  ignored while it is open so the transcript does not scroll behind it.
+* **The frame is measured in terminal columns, not bytes.** A row is padded and
+  clipped to the popup width using `unicode-width`, so CJK and emoji stay inside
+  the frame. A terminal that renders East Asian *ambiguous* glyphs (the `↑↓`,
+  `⏎`, `⇥`, `·` hints) two cells wide may shift the right wall of the hint row by
+  a column; the content and keys are unaffected.
+* **A very small terminal truncates the popup.** The popup is built from real
+  content rows and clamped to the screen; on a terminal shorter than the request
+  needs, the last rows (hints, an error line, the notes field) are cut off rather
+  than shrinking the option list further.
+* **No listener on the contract.** A hook or tool asks and awaits; there is no
+  "interaction started/finished" callback for extensions that want to observe
+  someone else's request.
+* **No web or GUI frontend yet.** The contract, the routing and the events are
+  serializable and frontend-independent, and a non-terminal frontend is covered by
+  tests, but only the Ratatui frontend ships.
+* **The policy `ask` is the only enforcing consumer.** `/model` and `/interact` use
+  the same path; `/interact` presents simulated decisions and executes nothing.
+
 ## Input timing
 
 * **A prompt typed while a run is genuinely working becomes a steering message**

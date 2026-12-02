@@ -21,6 +21,7 @@ pub mod completion;
 pub mod design;
 pub mod format;
 pub mod icons;
+pub mod interaction;
 pub mod keys;
 pub mod layout;
 pub mod palette;
@@ -30,16 +31,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crossterm::event::{Event, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use harness_api::{
-    CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest, Frontend, FrontendApi,
-    FrontendError, FrontendManifest, HarnessEvent, HarnessExtension,
+    CancellationReason, CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest,
+    Frontend, FrontendApi, FrontendError, FrontendManifest, HarnessEvent, HarnessExtension,
+    InteractionEventKind, InteractionKind, InteractionResponse,
 };
 use ratatui::DefaultTerminal;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{AppState, Outcome};
+use crate::app::{ApiHandle, AppState, CommandReport, Outcome};
+use crate::interaction::KeyOutcome;
 use crate::keys::Action;
 
 /// Extension id of this frontend.
@@ -118,6 +121,9 @@ impl AgentTui {
         }
         app.instructions = self.config.instructions.clone();
         app.refresh_commands(api.commands());
+        let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.command_sink = Some(command_tx);
+        app.api = Some(ApiHandle::from(api.clone()));
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -150,9 +156,16 @@ impl AgentTui {
                 }
                 envelope = subscription.recv() => {
                     match envelope {
-                        Some(envelope) => apply_harness_event(&mut app, api.as_ref(), &envelope.event),
+                        Some(envelope) => {
+                            apply_harness_event(&mut app, api.as_ref(), &envelope.event);
+                        }
                         None => return Ok(()),
                     }
+                }
+                Some(report) = command_rx.recv() => {
+                    // A command that asked the user something is only now done;
+                    // its outcome is applied here, on the loop, like an inline one.
+                    apply_command_report(&mut app, api.as_ref(), report).await?;
                 }
                 _ = ticker.tick() => {
                     app.tick = app.tick.wrapping_add(1);
@@ -166,10 +179,10 @@ impl AgentTui {
 #[async_trait]
 impl Frontend for AgentTui {
     fn manifest(&self) -> FrontendManifest {
-        // The renderer for interactions exists in `interaction.rs` but is not
-        // wired into the draw loop yet, so the frontend declares no kinds: a
-        // request is refused explicitly instead of hanging until it times out.
+        // Every kind this component can render. Declaring them is what lets the
+        // runtime route a request here instead of refusing it as unanswerable.
         FrontendManifest::new(FRONTEND_ID, "Agent TUI")
+            .with_interactions(InteractionKind::all().iter().copied())
     }
 
     async fn run(
@@ -239,6 +252,7 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
         .into_iter()
         .map(|provider| (provider.id.to_string(), provider.display_name))
         .collect();
+    app.interactions.sync(api.pending_interactions());
     app
 }
 
@@ -252,7 +266,9 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
 /// terminal usually scrolls.
 pub fn handle_mouse(app: &mut AppState, mouse: crossterm::event::MouseEvent) {
     use crossterm::event::MouseEventKind;
-    if app.completion_open() {
+    // A menu owns the wheel, and so does a request: scrolling behind a modal
+    // would move the transcript under an answer that is still being chosen.
+    if app.completion_open() || app.interactions.is_open() {
         return;
     }
     match mouse.kind {
@@ -268,6 +284,19 @@ pub fn apply_harness_event(app: &mut AppState, api: &dyn FrontendApi, event: &Ha
     if event.as_agent().is_some() || event.as_skill().is_some() {
         app.refresh(api.snapshot());
     }
+    if let HarnessEvent::Interaction(interaction) = event {
+        match interaction.kind {
+            InteractionEventKind::Requested => {
+                // The request is the only popup that may be open: a completion
+                // list behind it would take the keys back as soon as it closed.
+                app.dismiss_completion();
+                app.interactions.requested(interaction.pending.clone());
+            }
+            InteractionEventKind::Resolved => {
+                app.interactions.resolved(&interaction.pending.id);
+            }
+        }
+    }
 }
 
 /// Handles one key press. Returns `true` when the frontend should stop.
@@ -276,6 +305,11 @@ pub async fn handle_key(
     api: &dyn FrontendApi,
     key: KeyEvent,
 ) -> Result<bool, FrontendError> {
+    // An open request owns every key except the two that can always end the
+    // interface: a dialog must never trap the user.
+    if app.interactions.is_open() && !quit_or_abort(key) {
+        return handle_interaction_key(app, api, key).await;
+    }
     // An open completion list owns the arrow keys and Esc; Tab is handled by
     // `Action::Complete` so it also *opens* the list.
     if app.completion_open() {
@@ -329,6 +363,96 @@ pub async fn handle_key(
             return submit(app, api, &text).await;
         }
     }
+}
+
+/// True for the keys that keep their global meaning while a request is open.
+fn quit_or_abort(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'q' | 'd'))
+}
+
+/// Routes one key press into the open request.
+///
+/// The component decides what the key means; this only performs the effect:
+/// submit the answer to the runtime, dismiss the request, or keep it open with the
+/// rejection shown in the popup.
+async fn handle_interaction_key(
+    app: &mut AppState,
+    api: &dyn FrontendApi,
+    key: KeyEvent,
+) -> Result<bool, FrontendError> {
+    // A local picker is answered by the frontend that opened it: the queue keeps
+    // the answer and the loop dispatches it, so it never reaches the runtime.
+    let local = app.interactions.is_local();
+    let Some(open) = app.interactions.open_mut() else {
+        return Ok(false);
+    };
+    let id = open.id().clone();
+    match open.handle_key(key) {
+        KeyOutcome::Redraw => Ok(false),
+        KeyOutcome::Cancel => {
+            if local {
+                app.interactions.close_open();
+                return Ok(false);
+            }
+            match api
+                .cancel_interaction(&id, CancellationReason::User, None)
+                .await
+            {
+                Ok(()) => app.interactions.close_open(),
+                Err(error) => refuse(app, error.to_string()),
+            }
+            Ok(false)
+        }
+        KeyOutcome::Submit(answer) => {
+            if local {
+                app.interactions.store_local_answer(answer);
+                return Ok(false);
+            }
+            match api
+                .respond_interaction(InteractionResponse::new(id, answer))
+                .await
+            {
+                Ok(()) => app.interactions.close_open(),
+                // The runtime is the authority: show why it said no and keep the
+                // request open so it can be answered again.
+                Err(error) => refuse(app, error.to_string()),
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn refuse(app: &mut AppState, reason: String) {
+    if let Some(open) = app.interactions.open_mut() {
+        open.refuse(reason);
+    }
+}
+
+/// Applies a command outcome, from an inline command or a spawned one.
+///
+/// Returns true when the interface should close.
+async fn apply_command_report(
+    app: &mut AppState,
+    api: &dyn FrontendApi,
+    report: CommandReport,
+) -> Result<bool, FrontendError> {
+    app.refresh(api.snapshot());
+    for notice in report.notices {
+        app.record_notice(notice);
+    }
+    if let Some(error) = report.error {
+        app.record_error(error);
+    }
+    if let Some(prompt) = report.prompt
+        && let Err(error) = submit(app, api, &prompt).await
+    {
+        app.record_error(error.to_string());
+    }
+    if report.quit {
+        app.quit = true;
+    }
+    Ok(report.quit)
 }
 
 /// Sends one line to the runtime, or queues it as steering.
@@ -435,29 +559,32 @@ pub async fn handle_command(
                 show_help(app, api);
                 return Ok(false);
             }
-            let outcome = match api.run_command(&name, &arguments).await {
-                Ok(outcome) => outcome,
+            // A command may block on a user interaction, and this loop is what
+            // presents and answers that interaction. So a command never runs
+            // here: it runs on its own task and reports back. Without a channel
+            // (a unit test driving keys directly) it runs inline, which is what
+            // the synchronous command tests want.
+            if let (Some(sink), Some(runtime)) = (app.command_sink.clone(), app.api.clone()) {
+                tokio::spawn(async move {
+                    let report = match runtime.0.run_command(&name, &arguments).await {
+                        Ok(outcome) => CommandReport::from(outcome),
+                        Err(error) => CommandReport {
+                            error: Some(format!("{error} — try /help")),
+                            ..CommandReport::default()
+                        },
+                    };
+                    let _ = sink.send(report);
+                });
+                return Ok(false);
+            }
+            let report = match api.run_command(&name, &arguments).await {
+                Ok(outcome) => CommandReport::from(outcome),
                 Err(error) => {
                     app.record_error(format!("{error} — try /help"));
                     return Ok(false);
                 }
             };
-            app.refresh(api.snapshot());
-            for notice in outcome.notices {
-                app.record_notice(notice);
-            }
-            if let Some(error) = outcome.error {
-                app.record_error(error);
-            }
-            if let Some(prompt) = outcome.prompt
-                && let Err(error) = submit(app, api, &prompt).await
-            {
-                app.record_error(error.to_string());
-            }
-            if outcome.quit {
-                app.quit = true;
-            }
-            Ok(outcome.quit)
+            apply_command_report(app, api, report).await
         }
     }
 }
@@ -506,6 +633,11 @@ mod tests {
         installs: Mutex<Vec<(String, harness_api::InstallScope)>>,
         remove_error: Mutex<Option<harness_api::HarnessError>>,
         sender: Mutex<Option<tokio::sync::mpsc::Sender<harness_api::EventEnvelope>>>,
+        pending_interactions: Mutex<Vec<harness_api::PendingInteraction>>,
+        interaction_responses: Mutex<Vec<harness_api::InteractionResponse>>,
+        interaction_cancels:
+            Mutex<Vec<(harness_api::InteractionId, harness_api::CancellationReason)>>,
+        respond_error: Mutex<Option<harness_api::HarnessError>>,
     }
 
     impl MockRuntime {
@@ -526,6 +658,10 @@ mod tests {
                 installs: Mutex::new(Vec::new()),
                 remove_error: Mutex::new(None),
                 sender: Mutex::new(None),
+                pending_interactions: Mutex::new(Vec::new()),
+                interaction_responses: Mutex::new(Vec::new()),
+                interaction_cancels: Mutex::new(Vec::new()),
+                respond_error: Mutex::new(None),
             })
         }
 
@@ -574,9 +710,56 @@ mod tests {
         fn fail_prompt(&self, error: harness_api::HarnessError) {
             *self.prompt_error.lock().unwrap() = Some(error);
         }
+
+        fn interaction_responses(&self) -> Vec<harness_api::InteractionResponse> {
+            self.interaction_responses.lock().unwrap().clone()
+        }
+
+        fn interaction_cancels(
+            &self,
+        ) -> Vec<(harness_api::InteractionId, harness_api::CancellationReason)> {
+            self.interaction_cancels.lock().unwrap().clone()
+        }
+
+        fn set_pending(&self, pending: Vec<harness_api::PendingInteraction>) {
+            *self.pending_interactions.lock().unwrap() = pending;
+        }
+
+        fn fail_respond(&self, error: harness_api::HarnessError) {
+            *self.respond_error.lock().unwrap() = Some(error);
+        }
     }
 
-    impl harness_api::InteractionHost for MockRuntime {}
+    #[async_trait]
+    impl harness_api::InteractionHost for MockRuntime {
+        async fn respond_interaction(
+            &self,
+            response: harness_api::InteractionResponse,
+        ) -> Result<(), harness_api::HarnessError> {
+            if let Some(error) = self.respond_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            self.interaction_responses.lock().unwrap().push(response);
+            Ok(())
+        }
+
+        async fn cancel_interaction(
+            &self,
+            id: &harness_api::InteractionId,
+            reason: harness_api::CancellationReason,
+            _detail: Option<String>,
+        ) -> Result<(), harness_api::HarnessError> {
+            self.interaction_cancels
+                .lock()
+                .unwrap()
+                .push((id.clone(), reason));
+            Ok(())
+        }
+
+        fn pending_interactions(&self) -> Vec<harness_api::PendingInteraction> {
+            self.pending_interactions.lock().unwrap().clone()
+        }
+    }
 
     #[async_trait]
     impl FrontendApi for MockRuntime {
@@ -2418,6 +2601,329 @@ mod tests {
             fg_of(&buffer, "Provider:"),
             Some(ratatui::style::Color::Rgb(0xcb, 0xa6, 0xf7)),
             "the secondary role still paints the provider line"
+        );
+    }
+
+    // -------------------------------------------------------- interactions
+
+    fn interaction_request(title: &str) -> harness_api::InteractionRequest {
+        harness_api::InteractionRequest::select_one(
+            harness_api::InteractionOrigin::new("test"),
+            title,
+            harness_api::SelectSpec::one(vec![
+                harness_api::InteractionOption::new("first", "First").described("the first one"),
+                harness_api::InteractionOption::new("second", "Second").default_selected(),
+            ]),
+        )
+    }
+
+    fn pending_request(
+        id: &str,
+        request: harness_api::InteractionRequest,
+    ) -> harness_api::PendingInteraction {
+        harness_api::PendingInteraction {
+            id: harness_api::InteractionId::new(id),
+            request,
+            session: Some("session-1".into()),
+            created_at: 0,
+        }
+    }
+
+    fn interaction_event(
+        kind: harness_api::InteractionEventKind,
+        pending: harness_api::PendingInteraction,
+        outcome: Option<harness_api::InteractionOutcome>,
+    ) -> HarnessEvent {
+        HarnessEvent::Interaction(harness_api::InteractionEvent {
+            kind,
+            pending,
+            outcome,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_runtime_request_is_presented_and_answered_from_the_keyboard() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let request = interaction_request("Select a model");
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", request),
+                None,
+            ),
+        );
+        assert!(app.interactions.is_open());
+
+        let screen = render_ascii(&mut app, 100, 30);
+        assert!(screen.contains("Select a model"), "{screen}");
+        assert!(screen.contains("First"), "{screen}");
+        assert!(screen.contains("Second"), "{screen}");
+        assert!(
+            screen.contains("the first one"),
+            "descriptions are rendered"
+        );
+        assert!(screen.contains("move"), "the keys are explained: {screen}");
+
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Enter))
+            .await
+            .expect("key");
+        let responses = runtime.interaction_responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].id.as_str(), "int-1");
+        assert_eq!(
+            responses[0].answer,
+            harness_api::InteractionAnswer::selected("second"),
+            "enter answers the preselected option"
+        );
+        assert!(!app.interactions.is_open(), "the popup closes on an answer");
+    }
+
+    #[tokio::test]
+    async fn escape_dismisses_a_request_without_answering_it() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", interaction_request("pick")),
+                None,
+            ),
+        );
+
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Esc))
+            .await
+            .expect("key");
+        assert!(runtime.interaction_responses().is_empty(), "never answered");
+        assert_eq!(
+            runtime.interaction_cancels(),
+            vec![(
+                harness_api::InteractionId::new("int-1"),
+                harness_api::CancellationReason::User
+            )]
+        );
+        assert!(!app.interactions.is_open());
+    }
+
+    #[tokio::test]
+    async fn a_mandatory_request_keeps_the_popup_open_on_escape() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let request = interaction_request("run the command").without_cancel();
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", request),
+                None,
+            ),
+        );
+
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Esc))
+            .await
+            .expect("key");
+        assert!(app.interactions.is_open(), "a mandatory request stays");
+        assert!(runtime.interaction_cancels().is_empty());
+        assert!(
+            app.interactions
+                .open()
+                .and_then(crate::interaction::OpenInteraction::error)
+                .is_some_and(|error| error.contains("cannot be cancelled"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_requests_are_presented_one_at_a_time() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        for (id, title) in [("int-1", "first"), ("int-2", "second")] {
+            apply_harness_event(
+                &mut app,
+                runtime.as_ref(),
+                &interaction_event(
+                    harness_api::InteractionEventKind::Requested,
+                    pending_request(id, interaction_request(title)),
+                    None,
+                ),
+            );
+        }
+        assert_eq!(
+            app.interactions.open().map(|open| open.id().to_string()),
+            Some("int-1".to_string())
+        );
+        assert_eq!(
+            app.interactions.waiting(),
+            1,
+            "the second waits in core order"
+        );
+
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Enter))
+            .await
+            .expect("key");
+        assert_eq!(
+            app.interactions.open().map(|open| open.id().to_string()),
+            Some("int-2".to_string()),
+            "the next request is presented after the first is answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_frontends_answer_closes_the_popup() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let pending = pending_request("int-1", interaction_request("pick"));
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending.clone(),
+                None,
+            ),
+        );
+        let outcome = harness_api::InteractionOutcome::responded(
+            harness_api::InteractionAnswer::selected("first"),
+        );
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Resolved,
+                pending,
+                Some(outcome),
+            ),
+        );
+        assert!(!app.interactions.is_open(), "the resolved event closes it");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_answer_keeps_the_popup_open_with_the_reason() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.fail_respond(harness_api::HarnessError::Interaction(
+            harness_api::InteractionError::AlreadyResolved {
+                id: harness_api::InteractionId::new("int-1"),
+            },
+        ));
+        let mut app = bootstrap(runtime.as_ref());
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", interaction_request("pick")),
+                None,
+            ),
+        );
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Enter))
+            .await
+            .expect("key");
+        assert!(app.interactions.is_open(), "the request is still waiting");
+        assert!(
+            app.interactions
+                .open()
+                .and_then(crate::interaction::OpenInteraction::error)
+                .is_some_and(|error| error.contains("already resolved"))
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_created_before_the_interface_started_are_presented() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_pending(vec![pending_request(
+            "int-early",
+            interaction_request("waiting since startup"),
+        )]);
+        let app = bootstrap(runtime.as_ref());
+        assert_eq!(
+            app.interactions.open().map(|open| open.id().to_string()),
+            Some("int-early".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_line_does_not_take_keys_while_a_request_is_open() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", interaction_request("pick")),
+                None,
+            ),
+        );
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Char('x')))
+            .await
+            .expect("key");
+        assert!(
+            app.input.text().is_empty(),
+            "the key never reached the prompt"
+        );
+        assert!(runtime.prompts().is_empty());
+        assert!(app.interactions.is_open());
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_still_ends_the_interface_while_a_request_is_open() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", interaction_request("pick")),
+                None,
+            ),
+        );
+        let stop = handle_key(
+            &mut app,
+            runtime.as_ref(),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        )
+        .await
+        .expect("key");
+        assert!(stop, "a dialog must never trap the interface");
+    }
+
+    #[tokio::test]
+    async fn a_spawned_command_reports_back_instead_of_blocking_the_loop() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_outcome(
+            "reload",
+            harness_api::CommandOutcome::notice("reloaded now"),
+        );
+        let mut app = bootstrap(runtime.as_ref());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.command_sink = Some(tx);
+        let api: Arc<dyn FrontendApi> = runtime.clone();
+        app.api = Some(crate::app::ApiHandle(api));
+
+        submit(&mut app, runtime.as_ref(), "/reload").await;
+
+        assert!(
+            app.notices.is_empty(),
+            "the key handler returned before the command ran"
+        );
+        let report = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the command reports back")
+            .expect("a report");
+        apply_command_report(&mut app, runtime.as_ref(), report)
+            .await
+            .expect("applied");
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("reloaded now")),
+            "{:?}",
+            app.notices
         );
     }
 }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 mod designs;
 mod instructions;
+mod interactions;
 mod marketplace;
 mod skills;
 use std::sync::Arc;
@@ -139,7 +140,13 @@ async fn main() -> Result<()> {
         .or_else(|| (!args.no_tui && !args.list_models).then(|| PathBuf::from("own-harness.log")));
     init_tracing(log_target.as_ref(), args.no_tui)?;
 
-    let mut config = HarnessConfig::default();
+    // The interaction consumers live here, not in the core: `/model` and the
+    // `/interact` reference command ask through the public contract like any
+    // extension would.
+    let mut config = HarnessConfig {
+        commands: interactions::commands(),
+        ..HarnessConfig::default()
+    };
     if let Some(prompt) = &args.system_prompt {
         config.system_prompt.clone_from(prompt);
     }

@@ -123,6 +123,25 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     draw_input(frame, input_area, app, &look);
     draw_footer(frame, chunks[chunks.len() - 1], &rows, &look);
     draw_completion(frame, input_area, app, &look);
+    // Last, because it is the modal: it covers the transcript, the prompt and the
+    // footer, and owns the terminal cursor while a text field is being edited.
+    draw_interaction(frame, area, app, &look);
+}
+
+/// Draws the open interaction request, if there is one.
+fn draw_interaction(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
+    let Some(open) = app.interactions.open() else {
+        return;
+    };
+    let popup = open.render(area, look.palette, look.icons);
+    if popup.area.width == 0 || popup.area.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, popup.area);
+    frame.render_widget(Paragraph::new(popup.lines), popup.area);
+    if let Some((x, y)) = popup.cursor {
+        frame.set_cursor_position((x, y));
+    }
 }
 
 fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {

@@ -14,13 +14,14 @@
 //! `InteractionKind` accepts the request and returns an answer; a frontend that
 //! cannot refuses it explicitly, and the command reports that instead of guessing.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_api::{
     Command, CommandContext, CommandDescriptor, CommandOutcome, ConfirmSpec, FormField, FormSpec,
-    InteractionAnswer, InteractionOption, InteractionOrigin, InteractionOutcome, InteractionRequest,
-    InteractionSeverity, ModelId, NotesSpec, OptionId, SelectSpec, TextSpec,
+    InteractionAnswer, InteractionOption, InteractionOrigin, InteractionOutcome,
+    InteractionRequest, InteractionSeverity, ModelId, NotesSpec, OptionId, SelectSpec, TextSpec,
 };
 
 /// Every command this module contributes, in `/help` order.
@@ -70,9 +71,8 @@ impl Command for ModelCommand {
         let request = InteractionRequest::select_one(
             InteractionOrigin::new("/model"),
             "Select a model",
-            SelectSpec::one(options).with_notes(
-                NotesSpec::new().with_placeholder("why this model? (optional)"),
-            ),
+            SelectSpec::one(options)
+                .with_notes(NotesSpec::new().with_placeholder("why this model? (optional)")),
         )
         .with_description(
             "The choice is resolved through the provider registry, exactly like `--model`.",
@@ -87,7 +87,7 @@ impl Command for ModelCommand {
         let Some(selected) = outcome.selected() else {
             return cancelled(&outcome);
         };
-        let Ok(id) = ModelId::parse(selected.as_str()) else {
+        let Some(id) = ModelId::parse(selected.as_str()) else {
             return CommandOutcome::error(format!("/model: `{selected}` is not a model id"));
         };
         match api.set_model(id).await {
@@ -182,7 +182,8 @@ impl Command for InteractCommand {
                                 .described("format and test")
                                 .default_selected(),
                         ],
-                    ),
+                    )
+                    .with_default_option("safe"),
                 ]),
             )
             .with_description("Several fields answered at once."),
@@ -210,7 +211,11 @@ impl Command for InteractCommand {
             }
         };
         let kind = request.kind();
-        match context.api.request_interaction(request, context.cancel.clone()).await {
+        match context
+            .api
+            .request_interaction(request, context.cancel.clone())
+            .await
+        {
             Ok(outcome) => report(kind, &outcome),
             Err(error) => CommandOutcome::error(format!("/interact {kind}: {error}")),
         }
@@ -227,7 +232,7 @@ pub fn report(kind: harness_api::InteractionKind, outcome: &InteractionOutcome) 
         Some(InteractionAnswer::Selected { option, notes }) => {
             let mut text = format!("{kind}: {option}");
             if let Some(notes) = notes {
-                text.push_str(&format!(" · notes: {notes}"));
+                let _ = write!(text, " · notes: {notes}");
             }
             CommandOutcome::notice(text)
         }
@@ -239,14 +244,13 @@ pub fn report(kind: harness_api::InteractionKind, outcome: &InteractionOutcome) 
                 .join(", ");
             let mut text = format!("{kind}: {ids}");
             if let Some(notes) = notes {
-                text.push_str(&format!(" · notes: {notes}"));
+                let _ = write!(text, " · notes: {notes}");
             }
             CommandOutcome::notice(text)
         }
-        Some(InteractionAnswer::Confirmed { accepted }) => CommandOutcome::notice(format!(
-            "{kind}: {}",
-            if *accepted { "yes" } else { "no" }
-        )),
+        Some(InteractionAnswer::Confirmed { accepted }) => {
+            CommandOutcome::notice(format!("{kind}: {}", if *accepted { "yes" } else { "no" }))
+        }
         Some(InteractionAnswer::Text { value }) => {
             CommandOutcome::notice(format!("{kind}: {value}"))
         }
@@ -294,7 +298,11 @@ fn cost_label(cost: harness_api::CostClass) -> &'static str {
 
 fn tokens(count: u64) -> String {
     if count >= 1_000_000 {
-        format!("{}.{:01}m", count / 1_000_000, (count % 1_000_000) / 100_000)
+        format!(
+            "{}.{:01}m",
+            count / 1_000_000,
+            (count % 1_000_000) / 100_000
+        )
     } else if count >= 1000 {
         format!("{}k", count / 1000)
     } else {

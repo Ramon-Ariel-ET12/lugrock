@@ -275,6 +275,69 @@ async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionEr
   registered command shows up in the menu and in `/help` immediately, including
   its aliases, usage row and detail lines.
 
+## 3e. Interactions: asking the user
+
+A component that needs input asks; it does not render a dialog and it does not
+depend on which interface is attached. `docs/interactions.md` is the reference;
+this is the short version.
+
+```rust
+async fn execute(&self, context: CommandContext) -> CommandOutcome {
+    let request = InteractionRequest::select_one(
+        InteractionOrigin::new("/deploy"),
+        "Which environment?",
+        SelectSpec::one(vec![
+            InteractionOption::new("staging", "Staging").default_selected(),
+            InteractionOption::new("production", "Production")
+                .described("live traffic"),
+        ])
+        .with_notes(NotesSpec::new().with_placeholder("why?")),
+    );
+    match context.api.request_interaction(request, context.cancel.clone()).await {
+        Ok(outcome) => match outcome.selected().map(OptionId::as_str) {
+            Some("production") => CommandOutcome::prompt("Deploy to production"),
+            Some(_) => CommandOutcome::prompt("Deploy to staging"),
+            None => CommandOutcome::notice("deploy cancelled"),
+        },
+        Err(error) => CommandOutcome::error(format!("/deploy: {error}")),
+    }
+}
+```
+
+* **five bodies**: `SelectOne`, `SelectMany` (bounded by `min`/`max`), `Confirm`,
+  `Text`, `Form`. Notes are part of a selection, not a separate kind.
+* **typed answers**: `Selected`, `SelectedMany`, `Confirmed`, `Text`, `Form`,
+  `Cancelled`. Options are answered by id.
+* **the runtime validates**: `validate()` refuses a malformed request, and
+  `validate_answer()` is the single decision on whether an answer fits — a
+  frontend that submits something impossible gets a rejection and the request
+  stays pending.
+* **where the host comes from**: a tool gets `ToolCallContext::interactions`, a
+  policy hook gets `BeforeToolCallContext::interactions`, a command gets
+  `CommandContext::api`. All three are `Arc<dyn InteractionHost>`; `None` means
+  "cannot ask" and a security decision must fail closed.
+* **a command may block on an answer**, so a frontend must not run it on its
+  render loop. The TUI spawns the command and applies the outcome from a channel;
+  the interface loop is what presents and answers the request.
+* **unavailable is explicit**: with no frontend attached, or none declaring the
+  kind, the request fails at once (`NoFrontend` / `Unsupported`) instead of waiting.
+
+### Declaring it on a frontend
+
+```rust
+fn manifest(&self) -> FrontendManifest {
+    FrontendManifest::new("my-ui", "My UI")
+        .with_interactions(InteractionKind::all().iter().copied())
+}
+```
+
+Then subscribe (`subscribe_with_replay`) for `HarnessEvent::Interaction`, present
+the `Requested` payload from `pending_interactions()`, and answer with
+`respond_interaction(InteractionResponse::new(id, answer))` or
+`cancel_interaction(&id, CancellationReason::User, None)`. `Resolved` tells every
+other frontend to close its copy. A frontend that declares nothing can still run —
+it just cannot be asked anything.
+
 ## 4. Frontends
 
 ```rust
@@ -290,7 +353,9 @@ trait Frontend: Send + Sync {
 `subscribe_with_replay()`, `prompt()`, `continue_run()`, `steer()`,
 `follow_up()`, `abort()`, `wait_for_idle()`, the queue clears and modes,
 `set_model()`, `models()`, `providers()`, `set_thinking_level()`, `credits()`,
-`extension_states()`, `reload_extensions()`.
+`extension_states()`, `reload_extensions()`, and the interaction half inherited
+from `InteractionHost` (`request_interaction()`, `respond_interaction()`,
+`cancel_interaction()`, `pending_interactions()`).
 
 Things a frontend must not do, and cannot:
 

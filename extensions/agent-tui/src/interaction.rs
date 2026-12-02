@@ -113,11 +113,7 @@ impl OpenInteraction {
             pending,
         };
         match &open.pending.request.body {
-            InteractionBody::SelectOne(spec) => {
-                open.chosen.extend(spec.defaults());
-                open.cursor = default_cursor(&spec.options);
-            }
-            InteractionBody::SelectMany(spec) => {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => {
                 open.chosen.extend(spec.defaults());
                 open.cursor = default_cursor(&spec.options);
             }
@@ -180,6 +176,14 @@ impl OpenInteraction {
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Records why an answer was refused, so the popup can show it.
+    ///
+    /// Used when the runtime rejects a submission the frontend accepted: the
+    /// message belongs on the request, not on the transcript behind it.
+    pub fn refuse(&mut self, reason: impl Into<String>) {
+        self.error = Some(reason.into());
     }
 
     /// The part of the popup the keyboard is in.
@@ -251,8 +255,8 @@ impl OpenInteraction {
             }
             KeyCode::Up => return self.navigate(-1),
             KeyCode::Down => return self.navigate(1),
-            KeyCode::PageUp => return self.navigate(-(VISIBLE_OPTIONS as isize)),
-            KeyCode::PageDown => return self.navigate(VISIBLE_OPTIONS as isize),
+            KeyCode::PageUp => return self.navigate(-VISIBLE_OPTIONS.cast_signed()),
+            KeyCode::PageDown => return self.navigate(VISIBLE_OPTIONS.cast_signed()),
             KeyCode::Char(' ') if self.list_focused() && self.is_multi_select() => {
                 self.toggle_highlighted();
                 return KeyOutcome::Redraw;
@@ -292,9 +296,10 @@ impl OpenInteraction {
                     .collect(),
                 notes: self.notes_value(spec.notes.as_ref()),
             }),
-            InteractionBody::Confirm(spec) => Ok(InteractionAnswer::confirmed(
-                confirm_choice(spec, self.cursor),
-            )),
+            InteractionBody::Confirm(spec) => Ok(InteractionAnswer::confirmed(confirm_choice(
+                spec,
+                self.cursor,
+            ))),
             InteractionBody::Text(_) => Ok(InteractionAnswer::text(self.text.text())),
             InteractionBody::Form(spec) => {
                 let mut values = BTreeMap::new();
@@ -390,14 +395,14 @@ impl OpenInteraction {
                 self.keep_visible(count);
             }
             Focus::Field(index) => {
-                if let Some(FormField {
-                    kind: FormFieldKind::Select { options, .. },
-                    ..
-                }) = self.form_field(index)
-                    && !options.is_empty()
+                let len = match self.form_field(index).map(|field| &field.kind) {
+                    Some(FormFieldKind::Select { options, .. }) => options.len(),
+                    _ => 0,
+                };
+                if len > 0
                     && let Some(state) = self.fields.get_mut(index)
                 {
-                    state.choice = wrap_index(state.choice, delta.signum(), options.len());
+                    state.choice = wrap_index(state.choice, delta.signum(), len);
                 }
             }
             Focus::Text | Focus::Notes => {}
@@ -434,7 +439,9 @@ impl OpenInteraction {
             Focus::Text => Some(&mut self.text),
             Focus::Notes => Some(&mut self.notes),
             Focus::Field(index) => match self.form_field(index)?.kind {
-                FormFieldKind::Text { .. } => self.fields.get_mut(index).map(|state| &mut state.text),
+                FormFieldKind::Text { .. } => {
+                    self.fields.get_mut(index).map(|state| &mut state.text)
+                }
                 FormFieldKind::Select { .. } => None,
             },
             Focus::List => None,
@@ -444,9 +451,10 @@ impl OpenInteraction {
     fn focused_limit(&self) -> Option<usize> {
         match (&self.focus, &self.pending.request.body) {
             (Focus::Text, InteractionBody::Text(spec)) => spec.max_chars,
-            (Focus::Notes, InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec)) => {
-                spec.notes.as_ref().and_then(|notes| notes.max_chars)
-            }
+            (
+                Focus::Notes,
+                InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec),
+            ) => spec.notes.as_ref().and_then(|notes| notes.max_chars),
             (Focus::Field(index), InteractionBody::Form(spec)) => {
                 match spec.fields.get(*index).map(|field| &field.kind) {
                     Some(FormFieldKind::Text { max_chars, .. }) => *max_chars,
@@ -580,14 +588,7 @@ impl OpenInteraction {
                                 text
                             },
                         ),
-                        Span::styled(
-                            if *accepted {
-                                "   (yes)"
-                            } else {
-                                "   (no)"
-                            },
-                            muted,
-                        ),
+                        Span::styled(if *accepted { "   (yes)" } else { "   (no)" }, muted),
                     ]));
                 }
             }
@@ -652,11 +653,7 @@ impl OpenInteraction {
                 }
                 if multi {
                     content.push(Line::from(Span::styled(
-                        format!(
-                            "{} selected{}",
-                            self.chosen.len(),
-                            bounds_hint(Some(spec))
-                        ),
+                        format!("{} selected{}", self.chosen.len(), bounds_hint(Some(spec))),
                         secondary,
                     )));
                 }
@@ -712,7 +709,8 @@ impl OpenInteraction {
                     match &field.kind {
                         FormFieldKind::Text { placeholder, .. } => {
                             let state = self.fields.get(index);
-                            let input = state.map_or_else(Input::default, |state| state.text.clone());
+                            let input =
+                                state.map_or_else(Input::default, |state| state.text.clone());
                             let (line, column) = text_field_row(
                                 &field.label,
                                 &input,
@@ -831,7 +829,8 @@ impl OpenInteraction {
         let cursor = cursor.and_then(|(column, row)| {
             (row < visible_rows).then(|| {
                 (
-                    x + 1 + 1
+                    x + 1
+                        + 1
                         + u16::try_from(column.min(inner_width.saturating_sub(1)))
                             .unwrap_or(u16::MAX),
                     y + 1 + u16::try_from(row).unwrap_or(u16::MAX),
@@ -904,10 +903,20 @@ pub struct RenderedPopup {
 }
 
 /// The interaction queue: one open at a time, the rest waiting in core order.
+///
+/// A *local* interaction is one a frontend opens for itself (a picker it owns)
+/// instead of one the runtime routed to it. It uses the same component and the
+/// same keys, but its answer is collected with [`Queue::take_local_answer`]
+/// rather than submitted to the runtime, so the two paths cannot resolve each
+/// other's requests.
 #[derive(Debug, Default)]
 pub struct Queue {
     pending: Vec<PendingInteraction>,
     open: Option<OpenInteraction>,
+    /// The open interaction was opened by the frontend, not by the runtime.
+    local: bool,
+    /// Answer of a local interaction, for the feature that opened it.
+    local_answer: Option<InteractionAnswer>,
 }
 
 impl Queue {
@@ -932,6 +941,12 @@ impl Queue {
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.open.is_some()
+    }
+
+    /// True when the open interaction was opened by the frontend itself.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.local && self.open.is_some()
     }
 
     /// How many requests wait behind the open one.
@@ -993,7 +1008,36 @@ impl Queue {
     /// interface advance immediately instead of on the next event.
     pub fn close_open(&mut self) {
         self.open = None;
+        self.local = false;
         self.open_next();
+    }
+
+    /// Opens a picker the frontend owns.
+    ///
+    /// Returns false when something is already presented: a local picker never
+    /// covers a request the runtime is waiting on. The picker is answered through
+    /// [`Self::take_local_answer`], not through the interaction host.
+    pub fn open_local(&mut self, pending: PendingInteraction) -> bool {
+        if self.open.is_some() {
+            return false;
+        }
+        self.local_answer = None;
+        self.open = Some(OpenInteraction::new(pending));
+        self.local = true;
+        true
+    }
+
+    /// Stores the answer of a local interaction and closes its popup.
+    pub fn store_local_answer(&mut self, answer: InteractionAnswer) {
+        self.local_answer = Some(answer);
+        self.open = None;
+        self.local = false;
+        self.open_next();
+    }
+
+    /// Takes the answer of a local interaction, if one was submitted.
+    pub fn take_local_answer(&mut self) -> Option<InteractionAnswer> {
+        self.local_answer.take()
     }
 
     fn open_next(&mut self) {
@@ -1002,6 +1046,7 @@ impl Queue {
         }
         let next = self.pending.remove(0);
         self.open = Some(OpenInteraction::new(next));
+        self.local = false;
     }
 }
 
@@ -1028,19 +1073,20 @@ fn step_enabled(options: &[InteractionOption], from: usize, delta: isize) -> usi
     }
     let step = delta.signum();
     let magnitude = delta.unsigned_abs().max(1);
+    let last = options.len().saturating_sub(1).cast_signed();
     let mut index = from;
     for _ in 0..magnitude {
-        let mut next = index as isize;
+        let mut next = index.cast_signed();
         for _ in 0..options.len() {
-            next = (next + step).clamp(0, options.len() as isize - 1);
-            if next == index as isize {
+            next = (next + step).clamp(0, last);
+            if next == index.cast_signed() {
                 break;
             }
-            if options[next as usize].is_enabled() {
+            if options[usize::try_from(next).unwrap_or(0)].is_enabled() {
                 break;
             }
         }
-        index = next as usize;
+        index = usize::try_from(next).unwrap_or(index);
     }
     index
 }
@@ -1049,7 +1095,9 @@ fn wrap_index(current: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    (current as isize + delta).rem_euclid(len as isize) as usize
+    let len = len.cast_signed();
+    let current = current.cast_signed().min(len - 1);
+    usize::try_from((current + delta).rem_euclid(len)).unwrap_or(0)
 }
 
 /// The two confirmation rows and whether each is the positive outcome.
@@ -1130,14 +1178,33 @@ fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-/// A `│ content │` row, padded to the popup's inner width.
-fn framed(line: &Line<'_>, inner_width: usize, wall: Style) -> Line<'static> {
-    let used = line.width();
+/// A `│ content │` row, clipped and padded to the popup's inner width.
+///
+/// Clipping here is what keeps a long hint or a long option label inside the
+/// frame on a narrow terminal: a row wider than the popup would paint over its
+/// right wall and outside the modal.
+fn framed(line: &Line<'static>, inner_width: usize, wall: Style) -> Line<'static> {
     let mut spans = Vec::with_capacity(line.spans.len() + 3);
     spans.push(Span::styled("│ ", wall));
-    spans.extend(line.spans.iter().cloned());
-    if used < inner_width {
-        spans.push(Span::raw(" ".repeat(inner_width - used)));
+    let mut budget = inner_width;
+    for span in &line.spans {
+        if budget == 0 {
+            break;
+        }
+        let width = columns(&span.content);
+        if width <= budget {
+            spans.push(span.clone());
+            budget -= width;
+            continue;
+        }
+        let clipped = truncate(&span.content, budget);
+        if !clipped.is_empty() {
+            spans.push(Span::styled(clipped, span.style));
+        }
+        budget = 0;
+    }
+    if budget > 0 {
+        spans.push(Span::raw(" ".repeat(budget)));
     }
     spans.push(Span::styled(" │", wall));
     Line::from(spans)
@@ -1177,7 +1244,10 @@ fn text_field_row(
                 Modifier::empty()
             }),
         ),
-        Span::styled(prefix.clone(), if focused { focused_label } else { label_style }),
+        Span::styled(
+            prefix.clone(),
+            if focused { focused_label } else { label_style },
+        ),
     ];
     if text.is_empty() {
         if let Some(placeholder) = placeholder {
@@ -1190,7 +1260,10 @@ fn text_field_row(
         let used = value_column + columns(&shown);
         let room = inner.saturating_sub(used + 2);
         if room > 4 {
-            spans.push(Span::styled(format!("  {}", truncate(description, room)), dim));
+            spans.push(Span::styled(
+                format!("  {}", truncate(description, room)),
+                dim,
+            ));
         }
     }
     let cursor_column = value_column + cursor.saturating_sub(offset);
@@ -1200,9 +1273,16 @@ fn text_field_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{
-        FormSpec, InteractionOrigin, InteractionRequest, OptionId, TextSpec,
-    };
+    use harness_api::{FormSpec, InteractionOrigin, InteractionRequest, OptionId, TextSpec};
+
+    /// Options with no preselection, so the list starts on the first row.
+    fn no_defaults() -> Vec<InteractionOption> {
+        vec![
+            InteractionOption::new("free", "Flint").described("free, 262k context"),
+            InteractionOption::new("paid", "Deep").disabled("no credits"),
+            InteractionOption::new("other", "Other"),
+        ]
+    }
 
     fn options() -> Vec<InteractionOption> {
         vec![
@@ -1229,7 +1309,7 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn open(request: InteractionRequest) -> OpenInteraction {
+    fn present(request: InteractionRequest) -> OpenInteraction {
         OpenInteraction::new(pending(request))
     }
 
@@ -1245,7 +1325,7 @@ mod tests {
 
     #[test]
     fn a_single_choice_starts_on_the_default_and_submits_it() {
-        let mut open = open(InteractionRequest::select_one(
+        let mut open = present(InteractionRequest::select_one(
             origin(),
             "pick",
             SelectSpec::one(options()),
@@ -1259,7 +1339,7 @@ mod tests {
 
     #[test]
     fn navigation_skips_disabled_options() {
-        let mut open = open(InteractionRequest::select_one(
+        let mut open = present(InteractionRequest::select_one(
             origin(),
             "pick",
             SelectSpec::one(vec![
@@ -1278,20 +1358,20 @@ mod tests {
 
     #[test]
     fn a_multi_selection_toggles_with_space_and_submits_the_set() {
-        let mut open = open(InteractionRequest::select_many(
+        let mut open = present(InteractionRequest::select_many(
             origin(),
             "pick tools",
-            SelectSpec::many(options()).allows_none(),
+            SelectSpec::many(no_defaults()).allows_none(),
         ));
         press(&mut open, KeyCode::Char(' '));
+        assert_eq!(open.chosen().len(), 1, "space checks the highlighted row");
         press(&mut open, KeyCode::Down);
-        press(&mut open, KeyCode::Down);
+        assert_eq!(open.cursor(), 2, "the disabled row is skipped");
         press(&mut open, KeyCode::Char(' '));
         assert_eq!(open.chosen().len(), 2);
-        // Space on the disabled row is a no-op.
-        press(&mut open, KeyCode::Up);
         press(&mut open, KeyCode::Char(' '));
-        assert_eq!(open.chosen().len(), 2);
+        assert_eq!(open.chosen().len(), 1, "space again unchecks it");
+        press(&mut open, KeyCode::Char(' '));
         match press(&mut open, KeyCode::Enter) {
             KeyOutcome::Submit(InteractionAnswer::SelectedMany { options, .. }) => {
                 assert!(options.contains(&OptionId::new("other")));
@@ -1303,19 +1383,22 @@ mod tests {
 
     #[test]
     fn a_multi_selection_enforces_its_minimum_before_submitting() {
-        let mut open = open(InteractionRequest::select_many(
+        let mut open = present(InteractionRequest::select_many(
             origin(),
             "pick two",
-            SelectSpec::many(options()).bounds(2, Some(2)),
+            SelectSpec::many(no_defaults()).bounds(2, Some(2)),
         ));
         press(&mut open, KeyCode::Char(' '));
         assert!(matches!(
             press(&mut open, KeyCode::Enter),
             KeyOutcome::Redraw
         ));
-        assert!(open.error().is_some_and(|error| error.contains("at least 2")));
+        assert!(
+            open.error()
+                .is_some_and(|error| error.contains("at least 2"))
+        );
         press(&mut open, KeyCode::Down);
-        press(&mut open, KeyCode::Down);
+        assert_eq!(open.cursor(), 2, "the disabled row is skipped");
         press(&mut open, KeyCode::Char(' '));
         assert!(matches!(
             press(&mut open, KeyCode::Enter),
@@ -1330,7 +1413,7 @@ mod tests {
             "approve",
             SelectSpec::one(options()).with_notes(NotesSpec::new().required()),
         );
-        let mut open = open(request);
+        let mut open = present(request);
         press(&mut open, KeyCode::Enter);
         assert!(
             open.error().is_some_and(|error| error.contains("required")),
@@ -1359,14 +1442,14 @@ mod tests {
             "pick",
             SelectSpec::one(options()).with_notes(NotesSpec::new()),
         );
-        let mut open = open(request);
+        let mut open = present(request);
         type_str(&mut open, "abc");
         assert_eq!(open.notes(), "", "the list is focused, not the notes field");
     }
 
     #[test]
     fn a_text_request_edits_one_value_and_requires_it() {
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "describe",
             TextSpec::new("message").optional(),
@@ -1378,17 +1461,19 @@ mod tests {
         ));
         type_str(&mut open, "hi");
         assert_eq!(open.text(), "hi");
-        press(&mut open, KeyCode::Left);
+        press(&mut open, KeyCode::Home);
         press(&mut open, KeyCode::Backspace);
         assert_eq!(open.text(), "hi", "backspace at the start is a no-op");
-        press(&mut open, KeyCode::Home);
         press(&mut open, KeyCode::Delete);
         assert_eq!(open.text(), "i");
+        press(&mut open, KeyCode::End);
+        press(&mut open, KeyCode::Backspace);
+        assert_eq!(open.text(), "");
     }
 
     #[test]
     fn an_empty_required_text_is_refused() {
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "describe",
             TextSpec::new("message"),
@@ -1402,25 +1487,28 @@ mod tests {
 
     #[test]
     fn the_character_limit_is_enforced_while_typing() {
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "short",
             TextSpec::new("value").with_max_chars(3),
         ));
         type_str(&mut open, "abcd");
         assert_eq!(open.text(), "abc");
-        assert!(open.error().is_some_and(|error| error.contains("at most 3")));
+        assert!(
+            open.error()
+                .is_some_and(|error| error.contains("at most 3"))
+        );
     }
 
     #[test]
     fn a_confirmation_answers_both_ways() {
         let spec = ConfirmSpec::new("run it", "do not run").detail("rm -rf build/");
-        let mut open = open(InteractionRequest::confirm(origin(), "run?", spec.clone()));
+        let mut open = present(InteractionRequest::confirm(origin(), "run?", spec.clone()));
         assert_eq!(
             press(&mut open, KeyCode::Enter),
             KeyOutcome::Submit(InteractionAnswer::confirmed(true))
         );
-        let mut open = open(InteractionRequest::confirm(origin(), "run?", spec));
+        let mut open = present(InteractionRequest::confirm(origin(), "run?", spec));
         assert_eq!(
             press(&mut open, KeyCode::Char('n')),
             KeyOutcome::Submit(InteractionAnswer::confirmed(false))
@@ -1430,7 +1518,7 @@ mod tests {
     #[test]
     fn a_dangerous_confirmation_puts_the_safe_choice_first() {
         let spec = ConfirmSpec::new("allow", "reject").dangerous();
-        let mut open = open(InteractionRequest::confirm(origin(), "perm", spec));
+        let mut open = present(InteractionRequest::confirm(origin(), "perm", spec));
         assert_eq!(
             press(&mut open, KeyCode::Enter),
             KeyOutcome::Submit(InteractionAnswer::confirmed(false)),
@@ -1455,7 +1543,7 @@ mod tests {
                 ),
             ]),
         );
-        let mut open = open(request);
+        let mut open = present(request);
         assert_eq!(open.focus(), Focus::Field(0));
         press(&mut open, KeyCode::End);
         type_str(&mut open, "-2");
@@ -1477,7 +1565,7 @@ mod tests {
             "configure",
             FormSpec::new(vec![harness_api::FormField::text("branch", "Branch")]),
         );
-        let mut open = open(request);
+        let mut open = present(request);
         assert!(matches!(
             press(&mut open, KeyCode::Enter),
             KeyOutcome::Redraw
@@ -1492,24 +1580,27 @@ mod tests {
 
     #[test]
     fn escape_cancels_only_when_the_request_allows_it() {
-        let mut open = open(InteractionRequest::select_one(
+        let mut open = present(InteractionRequest::select_one(
             origin(),
             "pick",
             SelectSpec::one(options()),
         ));
         assert_eq!(press(&mut open, KeyCode::Esc), KeyOutcome::Cancel);
 
-        let mut open = open(
+        let mut open = present(
             InteractionRequest::select_one(origin(), "pick", SelectSpec::one(options()))
                 .without_cancel(),
         );
         assert_eq!(press(&mut open, KeyCode::Esc), KeyOutcome::Redraw);
-        assert!(open.error().is_some_and(|error| error.contains("cannot be cancelled")));
+        assert!(
+            open.error()
+                .is_some_and(|error| error.contains("cannot be cancelled"))
+        );
     }
 
     #[test]
     fn ctrl_chords_are_left_to_the_interface() {
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "value",
             TextSpec::new("value"),
@@ -1524,7 +1615,7 @@ mod tests {
         let options = (0..30)
             .map(|index| InteractionOption::new(format!("o{index}"), format!("Option {index}")))
             .collect::<Vec<_>>();
-        let mut open = open(InteractionRequest::select_one(
+        let mut open = present(InteractionRequest::select_one(
             origin(),
             "pick",
             SelectSpec::one(options),
@@ -1535,8 +1626,8 @@ mod tests {
         assert_eq!(open.cursor(), 12);
         assert_eq!(open.scroll(), 3, "the window follows the highlight");
         press(&mut open, KeyCode::PageUp);
-        assert_eq!(open.cursor(), 2);
-        assert_eq!(open.scroll(), 0);
+        assert_eq!(open.cursor(), 2, "a page is ten rows");
+        assert_eq!(open.scroll(), 2, "the highlight is the first visible row");
     }
 
     #[test]
@@ -1553,7 +1644,10 @@ mod tests {
             session: None,
             created_at: 0,
         });
-        assert_eq!(queue.open().map(|open| open.id().to_string()), Some("int-1".into()));
+        assert_eq!(
+            queue.open().map(|open| open.id().to_string()),
+            Some("int-1".into())
+        );
         assert_eq!(queue.waiting(), 1);
         queue.resolved(&InteractionId::new("int-1"));
         assert_eq!(
@@ -1581,7 +1675,7 @@ mod tests {
     #[test]
     fn render_marks_the_highlight_the_chosen_options_and_the_descriptions() {
         let palette = ColorPalette::default_dark();
-        let open = open(InteractionRequest::select_many(
+        let open = present(InteractionRequest::select_many(
             origin(),
             "pick tools",
             SelectSpec::many(vec![
@@ -1598,9 +1692,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("pick tools"), "{text}");
-        assert!(text.contains("[x] Bash"), "the default is a checked row:\n{text}");
+        assert!(
+            text.contains("[x] Bash"),
+            "the default is a checked row:\n{text}"
+        );
         assert!(text.contains("[ ] Read"), "{text}");
-        assert!(text.contains("read files"), "descriptions are shown:\n{text}");
+        assert!(
+            text.contains("read files"),
+            "descriptions are shown:\n{text}"
+        );
         assert!(text.contains("disabled: read-only mode"), "{text}");
         assert!(text.contains("1 selected"), "{text}");
         assert!(text.contains("esc cancel"), "{text}");
@@ -1616,36 +1716,57 @@ mod tests {
     #[test]
     fn render_shows_the_focused_text_field_and_its_cursor() {
         let palette = ColorPalette::default_dark();
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "describe the change",
             TextSpec::new("message").with_placeholder("one line"),
         ));
         let popup = open.render(Rect::new(0, 0, 80, 30), &palette, IconPack::Ascii);
-        let text = popup.lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("describe the change"), "{text}");
         assert!(text.contains("message"), "{text}");
-        assert!(text.contains("one line"), "the placeholder is shown:\n{text}");
+        assert!(
+            text.contains("one line"),
+            "the placeholder is shown:\n{text}"
+        );
         assert!(popup.cursor.is_some(), "the text field owns the cursor");
 
         type_str(&mut open, "hello");
         let popup = open.render(Rect::new(0, 0, 80, 30), &palette, IconPack::Ascii);
-        let text = popup.lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("hello"), "{text}");
-        assert!(!text.contains("one line"), "the placeholder is gone:\n{text}");
+        assert!(
+            !text.contains("one line"),
+            "the placeholder is gone:\n{text}"
+        );
     }
 
     #[test]
     fn render_reports_a_refused_submission_inside_the_popup() {
         let palette = ColorPalette::default_dark();
-        let mut open = open(InteractionRequest::text(
+        let mut open = present(InteractionRequest::text(
             origin(),
             "value",
             TextSpec::new("value"),
         ));
         press(&mut open, KeyCode::Enter);
         let popup = open.render(Rect::new(0, 0, 80, 30), &palette, IconPack::Ascii);
-        let text = popup.lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("! "), "the error is shown:\n{text}");
         assert!(text.contains("required"), "{text}");
     }
@@ -1653,7 +1774,7 @@ mod tests {
     #[test]
     fn render_fits_the_screen() {
         let palette = ColorPalette::default_dark();
-        let open = open(InteractionRequest::select_one(
+        let open = present(InteractionRequest::select_one(
             origin(),
             "pick",
             SelectSpec::one(options()),
@@ -1662,5 +1783,72 @@ mod tests {
         assert!(popup.area.width <= 30);
         assert!(popup.area.height <= 8);
         assert_eq!(popup.lines.len(), usize::from(popup.area.height));
+    }
+    #[test]
+    fn a_local_picker_keeps_its_answer_out_of_the_runtime_path() {
+        let mut queue = Queue::new();
+        let picked = present(InteractionRequest::select_one(
+            origin(),
+            "switch session",
+            SelectSpec::one(no_defaults()),
+        ));
+        assert!(queue.open_local(picked.pending.clone()));
+        assert!(queue.is_local());
+        assert!(
+            !queue.open_local(pending(InteractionRequest::text(
+                origin(),
+                "second",
+                TextSpec::new("value")
+            ))),
+            "a local picker never covers a request that is already open"
+        );
+
+        let Some(open) = queue.open_mut() else {
+            panic!("the picker is open");
+        };
+        press(open, KeyCode::Down);
+        match press(open, KeyCode::Enter) {
+            KeyOutcome::Submit(answer) => queue.store_local_answer(answer),
+            other => panic!("expected an answer, got {other:?}"),
+        }
+        assert!(!queue.is_open());
+        assert!(!queue.is_local());
+        assert_eq!(
+            queue.take_local_answer(),
+            Some(InteractionAnswer::selected("other")),
+            "the answer is collected by the feature, not submitted to the runtime"
+        );
+        assert_eq!(queue.take_local_answer(), None, "it is taken once");
+    }
+
+    #[test]
+    fn a_dismissed_local_picker_stores_nothing() {
+        let mut queue = Queue::new();
+        assert!(queue.open_local(pending(InteractionRequest::text(
+            origin(),
+            "local",
+            TextSpec::new("value")
+        ))));
+        queue.close_open();
+        assert_eq!(queue.take_local_answer(), None);
+    }
+    #[test]
+    fn a_narrow_popup_clips_long_rows_inside_its_frame() {
+        let palette = ColorPalette::default_dark();
+        let open = present(InteractionRequest::select_many(
+            origin(),
+            "pick tools",
+            SelectSpec::many(no_defaults()).with_notes(NotesSpec::new()),
+        ));
+        for width in [28u16, 34, 60] {
+            let popup = open.render(Rect::new(0, 0, width, 20), &palette, IconPack::Ascii);
+            for line in &popup.lines {
+                assert_eq!(
+                    columns(&line.to_string()),
+                    usize::from(popup.area.width),
+                    "at {width} columns every row is the popup width: {line:?}"
+                );
+            }
+        }
     }
 }

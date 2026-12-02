@@ -198,6 +198,29 @@ command says so.
 ./target/debug/own-harness --skills-scope global  # install user-wide
 ```
 
+## Interactions
+
+Every question the interface asks goes through one frontend-independent contract:
+a model or provider picker, a multi-select, a confirmation, a text prompt, a
+composite form, and the guardrails permission prompt. The runtime owns the request
+lifecycle (ids, session context, pending queue, validation, cancellation,
+timeouts) and any frontend renders it; the Ratatui modal is the first
+implementation. `/model` selects from the live catalog through it, and `/interact`
+presents each kind as a reference consumer:
+
+```bash
+/model                     # single choice over the provider catalogs
+/interact multi            # checkbox list with notes
+/interact confirm          # a mandatory yes/no with its details
+/interact text             # a text input
+/interact form             # three fields in one request
+/interact permission       # a simulated tool decision (nothing is executed)
+```
+
+Keys inside the modal: `↑`/`↓` move, `space` toggles, `Tab`/`Shift+Tab` change
+field, `Enter` submits, `Esc` dismisses (unless the request is mandatory).
+[`docs/interactions.md`](docs/interactions.md) is the reference.
+
 ## Designs
 
 The frontend is **design-agnostic**: it hands one block of conversation (a user
@@ -415,6 +438,7 @@ newest output.
 | [docs/guardrails.md](docs/guardrails.md) | security gateway, modes, rules, Bash analysis, sandbox, limits |
 | [docs/skills.md](docs/skills.md) | skill package format, discovery, invocation, marketplace |
 | [docs/designs.md](docs/designs.md) | designing the prompt, the messages and the modal |
+| [docs/interactions.md](docs/interactions.md) | the frontend-agnostic interaction contract, its lifecycle and the TUI component |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |

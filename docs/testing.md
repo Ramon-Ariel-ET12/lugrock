@@ -64,9 +64,17 @@ and the skill contract — name
 validation (rejects uppercase, empty, leading/trailing separators, over-long),
 argument rendering (`$ARGUMENTS`, `$1`/`${2}`, `{{key}}`, quoted spaces, the
 append-when-no-placeholder rule, missing positional values), `/skill:` parsing,
-and source precedence.
+and source precedence. `src/interaction.rs` (12) covers the interaction
+contract: a single choice accepts exactly one enabled option, notes are refused
+when the request has none, a multi-selection honours its bounds and rejects
+duplicates, required notes are enforced, a disabled option cannot be answered, a
+malformed request (empty options, blank title, duplicate ids, everything disabled,
+an impossible minimum) is refused before it is offered, a text request enforces
+required and length, a form checks every field and refuses unknown keys and
+unreachable options, a confirmation reports both outcomes, a mandatory request
+refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core` (140)
+### `harness-core` (162)
 
 | File | What it proves |
 |---|---|
@@ -77,6 +85,7 @@ and source precedence.
 | `src/extension.rs` (6) | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
 | `harness-api/src/frontmatter.rs` (6, now in the public contract so Guardrails uses the same reader) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
 | `src/skills/discovery.rs` (8) | a package is indexed with its scripts/references/assets/other, a directory without `SKILL.md` is not an error, a broken package is reported and skipped, project beats user and the loser is recorded, the earlier root wins within one level, required vs optional roots, unknown metadata is preserved, and `Bash(npx --no-install playwright:*)`-style specs split whole and normalise to tool names |
+| `tests/interaction.rs` (22) | the contract through the public API with plain (non-TUI) frontends: a request reaches a frontend and the answer reaches the requester; two independent frontends consume it and both are told when one answers; an invalid answer is refused and the request stays pending; a duplicate answer, an unknown id, a mandatory request's dismissal, a timeout, a run abort, shutdown and a frontend that exits are all rejected or resolved explicitly; several requests resolve independently and out of order; a malformed request never reaches a frontend; one session cannot resolve another session's request; a late frontend replays the pending request; the origin and session survive; required notes are enforced by the runtime; a policy-shaped hook denies a tool call through an interaction (the tool never runs) and allows the next one; and a tool asks the user mid-call and uses the answer |
 | `tests/state_init.rs` (5) | zero-extension build, initial state, model selection through the registry, credits, tool-loadout announcement |
 | `tests/event_order.rs` (5) | exact event sequences for prompt, tool round trip, provider failure; one `agent_end`, last |
 | `tests/streaming.rs` (6) | partial growth, reasoning content, usage accumulation, context from the latest response, priced estimate, pending tools, updates before end |
@@ -110,7 +119,7 @@ and source precedence.
 | `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (127)
+### `agent-tui` (160)
 
 | Module | What it proves |
 |---|---|
@@ -125,7 +134,8 @@ and source precedence.
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (10) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound; a bare slash offers every command with its description, and command prefixes filter with prefix matches first |
 | `command.rs` (4) | `/name arguments` becomes a named invocation (unknown names are reported by the runtime, not here), and `/skill:<name>` keeps the name and arguments apart, with an unusable name reported as a skill error |
-| `lib.rs` (54) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |
+| `interaction.rs` (22) | the reusable component without a terminal: a single choice starts on its default and submits it; navigation skips disabled rows and stops at the ends; a multi-select toggles with space, submits the set and refuses one below its minimum; required notes block a submit and then travel with the answer, while typing with the list focused edits nothing; a text request edits one value (home/backspace/delete at both ends), refuses an empty required value and enforces the character limit in place; both confirmation outcomes work and a `dangerous` confirmation puts the safe row first; a form moves between fields, submits their values, enforces a required one, and changes a select field with the arrows; escape cancels only when allowed; Ctrl chords stay with the interface; a long list scrolls a ten-row window that follows the highlight; a late request waits behind the open one and a duplicate announcement is presented once; and the renderer marks the highlight, the checks, the descriptions, the disabled reasons and the focused field with its cursor, shows a refused submit inside the popup, keeps every row exactly the popup width, and clamps to a small screen |
+| `lib.rs` (74) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |
 
 ## Live smoke (needs credentials)
 
@@ -212,6 +222,20 @@ the sensitive refusal while `explain cat Cargo.toml` shows an allow,
 `/guardrails mode plan` switches the mode and `explain touch new-file.txt` then
 refuses the workspace write, and `/guardrails mode auto` restores it.
 
+Interaction rows drive the shared component through the real interface: `/model`
+opens a single choice over the live catalog with the current model preselected,
+`/interact select` shows a disabled option with its reason and a preselected
+default, `/interact multi` checks a row with space and submits it together with
+text typed into the notes field reached with `Tab`, `/interact confirm` shows its
+detail line and refuses `Esc` (the request is mandatory, and the popup says so)
+before `n` answers, `/interact text` types a value, `/interact form` tabs through
+three fields and changes a select field with the arrow keys, and
+`/interact permission` presents a simulated tool decision that is answered by
+moving two rows down to `Reject` — which also proves arrow navigation, because a
+broken cursor would have submitted `Allow once`. Nothing is executed by those
+commands: they exercise the presentation and the answer path, and the policy's own
+`ask` uses the same path (`tests/guardrails_end_to_end.rs` covers the enforcement).
+
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing
 panel that fills the empty screen, the registered tool being listed, a real tool
@@ -227,7 +251,7 @@ session isolation) plus the ones it needs for this build: **extension reload**,
 **reload keeps provider and model**, **second reload**, **tool registered**,
 **tool call rendered**, **tool executed**, **tool result in transcript**,
 **tool survives reload**, **reloaded tool result rendered**, **command menu**,
-**command completion**, **command runs from the menu**, **skills listed**,
+**command completion**, **command runs from the menu**, **skills listed**, **interaction opened**, **selection defaults**, **single selection answered**, **disabled options**, **preselected default answered**, **multi selection opened**, **multi selection toggles**, **notes submitted**, **confirmation opened**, **confirmation details**, **mandatory prompt held**, **confirmation answered**, **text input opened**, **text input answered**, **form opened**, **form answered**, **permission request opened**, **permission request answered**, **skills listed**,
 **skill resources indexed**, **skill activation**, **skill listed after
 activation**, **skill tool invocation**, **guardrails policy shown**,
 **guardrails sandbox reported**, **denied command explained**, **sensitive file

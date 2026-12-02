@@ -104,6 +104,47 @@ crates/harness-core/src/policy.rs  PolicyGate (merge + ask flow), SessionWorkspa
   session with the same id, and cleanup that never touches a live peer. Policies
   receive it as `ExecutionContext` and never inspect another session.
 
+## Interactions: asking the user without knowing the interface
+
+A component that needs input describes it; the runtime routes it to whichever
+frontend can render it and validates the answer. Nothing in that path is
+terminal-specific.
+
+```text
+crates/harness-api/src/interaction.rs   InteractionRequest/Answer/Outcome, InteractionHost
+crates/harness-core/src/interaction.rs  InteractionHub: ids, pending, routing, validation, cancellation
+```
+
+* **Contract in the API crate.** `InteractionRequest` (title, description, an
+  `InteractionBody` — `SelectOne`, `SelectMany`, `Confirm`, `Text`, `Form` —,
+  severity, `allow_cancel`, `timeout_ms`) and `InteractionAnswer` are typed and
+  serializable. Options have stable ids; answers carry ids, never labels.
+* **Asking is a trait.** `InteractionHost` has `request_interaction`,
+  `respond_interaction`, `cancel_interaction` and `pending_interactions`;
+  `FrontendApi` extends it, so a frontend has both halves while a tool, a policy
+  hook or a command gets an `Arc<dyn InteractionHost>` and can only ask.
+* **The hub owns the lifecycle.** One process-unique id per request, a channel per
+  request (they resolve independently and out of order), and only the runtime
+  validates: `validate()` refuses a malformed request before any frontend sees it,
+  `validate_answer()` decides whether an answer fits.
+* **Capabilities, not guessing.** A frontend declares the kinds it can present in
+  `FrontendManifest::interactions`. A request whose kind nobody declared fails at
+  once (`Unsupported`/`NoFrontend`) instead of waiting for an answer that cannot
+  come.
+* **No answer is never an approval.** Dismissal, timeout, run abort, reload and
+  shutdown resolve as `Cancelled(reason)`. The guardrails `ask` treats every
+  non-answer as a refusal.
+* **Delivery is the ordinary event bus.** `HarnessEvent::Interaction` carries
+  `Requested` and `Resolved`, so it is ordered and replayed like every other
+  event; `pending_interactions()` covers a frontend that starts late.
+* **The requester does not block the interface.** A command that asks runs on its
+  own task; the TUI's render loop is what presents and answers the request.
+
+The TUI side is one component (`extensions/agent-tui/src/interaction.rs`): a queue
+(one open, the rest in core order), a pure key state machine, and one renderer
+drawn last as a modal. Frontend-local pickers reuse it through
+`Queue::open_local`. `docs/interactions.md` is the reference.
+
 ## Public state and commands
 
 `AgentSnapshot` is the complete observable state, produced by the runtime and
@@ -120,6 +161,7 @@ steer()               follow_up()            clear_steering_queue()
 clear_follow_up_queue()  clear_all_queues()  set_steering_mode()  set_follow_up_mode()
 set_model()           models()               providers()          set_thinking_level()
 credits()             extension_states()
+request_interaction() respond_interaction()  cancel_interaction() pending_interactions()
 ```
 
 There is deliberately no accessor for runtime internals, no way to mutate the

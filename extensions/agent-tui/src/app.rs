@@ -10,6 +10,7 @@ use harness_api::{AgentSnapshot, AgentStatus, RunId};
 use crate::completion;
 use crate::design::{self, Design};
 use crate::icons::IconPack;
+use crate::interaction;
 use crate::keys::Action;
 use crate::palette::ColorPalette;
 
@@ -164,6 +165,55 @@ pub enum Outcome {
     Quit,
 }
 
+/// The loop's handle to the runtime, for the work it moves off the render loop.
+///
+/// A command that blocks on an interaction must not run under `handle_key`, so
+/// the loop keeps its own `Arc` here to hand one to the spawned task. It is
+/// plumbing, not state the interface renders.
+#[derive(Clone)]
+pub struct ApiHandle(pub Arc<dyn harness_api::FrontendApi>);
+
+impl std::fmt::Debug for ApiHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiHandle")
+    }
+}
+
+impl From<Arc<dyn harness_api::FrontendApi>> for ApiHandle {
+    fn from(api: Arc<dyn harness_api::FrontendApi>) -> Self {
+        Self(api)
+    }
+}
+
+/// What a command that ran on its own task reports back to the loop.
+///
+/// A command may block on a user interaction, so it never runs on the loop that
+/// renders that interaction: the loop hands it to a task and applies the report
+/// when it arrives. The fields are exactly what a frontend does with a
+/// [`harness_api::CommandOutcome`], so both paths share one applier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandReport {
+    /// Lines to append to the transcript.
+    pub notices: Vec<String>,
+    /// A failure to show instead of the notices.
+    pub error: Option<String>,
+    /// A prompt to submit as if the user had typed it.
+    pub prompt: Option<String>,
+    /// Ask the interface to close.
+    pub quit: bool,
+}
+
+impl From<harness_api::CommandOutcome> for CommandReport {
+    fn from(outcome: harness_api::CommandOutcome) -> Self {
+        Self {
+            notices: outcome.notices,
+            error: outcome.error,
+            prompt: outcome.prompt,
+            quit: outcome.quit,
+        }
+    }
+}
+
 /// Everything the interface renders, plus interaction state.
 #[derive(Debug)]
 pub struct AppState {
@@ -197,6 +247,13 @@ pub struct AppState {
     pub commands: Vec<harness_api::CommandDescriptor>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
+    /// Interaction requests waiting for an answer, and the one presented.
+    pub interactions: interaction::Queue,
+    /// Channel a spawned command reports on. `None` runs commands inline, which
+    /// is what a unit test that drives keys directly wants.
+    pub command_sink: Option<tokio::sync::mpsc::UnboundedSender<CommandReport>>,
+    /// The loop's runtime handle, for commands it moves off the render loop.
+    pub api: Option<ApiHandle>,
     /// When the active run started, for the elapsed counter.
     pub run_started: Option<Instant>,
     /// Run id the elapsed counter belongs to.
@@ -234,6 +291,9 @@ impl AppState {
             root,
             completion: None,
             providers: BTreeMap::new(),
+            interactions: interaction::Queue::new(),
+            command_sink: None,
+            api: None,
             run_started: run_id.as_ref().map(|_| Instant::now()),
             run_id,
             tick: 0,
