@@ -202,20 +202,21 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   674 passed, 0 failed
+cargo test --workspace                                   699 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 51, `harness-core` 229, `command-code-provider-no-official`
-62 (43 unit + 19 HTTP integration), `guardrails` 117 (107 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 184, `own-harness` 31 (21 + 10 end-to-end
+Test distribution (measured with `cargo test -p <crate>`, summing every test
+binary): `harness-api` 52, `harness-core` 229, `command-code-provider-no-official`
+62 (43 unit + 19 HTTP integration), `guardrails` 117 (107 unit + 2 launcher unit +
+8 real-Landlock integration), `agent-tui` 200, `own-harness` 39 (29 + 10 end-to-end
 through the real runtime and the `bash` tool registered by guardrails).
 
 ### Sessions and the selector
 
 ```text
 cargo test -p harness-core --test sessions             15 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                186 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
+cargo test -p agent-tui                                200 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
 ./scripts/e2e-sessions-zellij.sh                       14 passed, 0 failed (real TUI, scripted provider)
 ```
 
@@ -254,8 +255,8 @@ no unsafe code                      clean
 
 ```text
 cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
-cargo test -p harness-api --lib                        51 passed, including the interaction contract
-cargo test -p agent-tui                                193 passed (queue, block layout, keys, selector)
+cargo test -p harness-api --lib                        52 passed, including the interaction contract
+cargo test -p agent-tui                                200 passed (queue, block layout, keys, selector)
 ```
 
 An interaction is a request the *runtime* makes and *a frontend* answers: one
