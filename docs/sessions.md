@@ -64,6 +64,23 @@ the footer (the bottom of the screen), so the prompt line is not drawn under it.
 ────────────────────────────────────────────────────────────────────
 ```
 
+## What a session remembers
+
+A session file carries the transcript, the compaction checkpoint, **the model and
+the reasoning level**. Entering it restores all four, so a session comes back the
+way it was left:
+
+* the model is re-resolved through the provider registry on entry; a model the
+  catalog no longer offers keeps the current one and logs a warning instead of
+  failing the resume;
+* `/model` asks for the model *and* the reasoning effort (one picker each) and
+  writes both to the session immediately, so closing the interface without
+  sending a prompt still keeps the choice;
+* the footer shows `Model: <name> · thinking <level>` while a level is set;
+* **`↑`/`↓`** recall the prompts this session already sent — seeded from the
+  transcript on entry, so a resumed session can repeat an earlier line without
+  retyping it. `↓` past the newest entry restores whatever was being typed.
+
 ## The two tabs
 
 | Tab | Rows |

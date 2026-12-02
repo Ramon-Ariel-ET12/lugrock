@@ -422,7 +422,7 @@ mod tests {
 
     fn model(pricing: Option<ModelPricing>) -> ModelInfo {
         ModelInfo {
-            id: ModelId::new("command-code", "recursive/flint-v1.0:free"),
+            id: ModelId::new("command-code", "stealth/glyph-cluster:free"),
             display_name: "Flint".into(),
             api_format: ApiFormat::OpenAiChatCompletions,
             context_window: 262_144,
@@ -448,10 +448,10 @@ mod tests {
 
     #[test]
     fn model_id_roundtrip() {
-        let id = ModelId::parse("command-code/recursive/flint-v1.0:free").expect("parses");
+        let id = ModelId::parse("command-code/stealth/glyph-cluster:free").expect("parses");
         assert_eq!(id.provider.as_str(), "command-code");
-        assert_eq!(id.model, "recursive/flint-v1.0:free");
-        assert_eq!(id.to_string(), "command-code/recursive/flint-v1.0:free");
+        assert_eq!(id.model, "stealth/glyph-cluster:free");
+        assert_eq!(id.to_string(), "command-code/stealth/glyph-cluster:free");
         assert!(ModelId::parse("no-slash").is_none());
     }
 

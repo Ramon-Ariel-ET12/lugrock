@@ -258,6 +258,17 @@ pub struct AppState {
     pub providers: BTreeMap<String, String>,
     /// Interaction requests waiting for an answer, and the one presented.
     pub interactions: interaction::Queue,
+    /// Prompt history: what was typed in this session, oldest first.
+    ///
+    /// Seeded from the transcript on startup, so a resumed session can recall
+    /// what it sent before, and appended on every submit.
+    pub history: Vec<String>,
+    /// Position while walking the history; `None` means the line is the draft.
+    history_index: Option<usize>,
+    /// What was being typed before the walk started, restored by going forward.
+    history_draft: String,
+    /// Messages already folded into the history.
+    history_seen: usize,
     /// The mode in effect, when an extension offers modes (Guardrails does).
     ///
     /// Kept beside the snapshot because it is read through the mode contract, not
@@ -294,7 +305,7 @@ impl AppState {
     #[must_use]
     pub fn with_root(snapshot: AgentSnapshot, root: PathBuf) -> Self {
         let run_id = snapshot.run_id.clone();
-        Self {
+        let mut state = Self {
             icons: IconPack::from_env(),
             palette: ColorPalette::from_env(),
             design: design::from_env(),
@@ -309,6 +320,10 @@ impl AppState {
             completion: None,
             providers: BTreeMap::new(),
             interactions: interaction::Queue::new(),
+            history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            history_seen: 0,
             mode: None,
             command_sink: None,
             api: None,
@@ -317,7 +332,81 @@ impl AppState {
             tick: 0,
             quit: false,
             local_picker: None,
+        };
+        // A resumed session starts with the prompts it already sent.
+        state.seed_history(&state.snapshot.clone());
+        state
+    }
+
+    /// Folds user messages the interface has not seen yet into the history.
+    ///
+    /// Attachments are stripped back to what was typed, so recalling an entry
+    /// does not paste a `<attached …>` block into the prompt line.
+    pub fn seed_history(&mut self, snapshot: &AgentSnapshot) {
+        let messages = snapshot.messages.clone();
+        if messages.len() <= self.history_seen {
+            self.history_seen = messages.len();
+            return;
         }
+        for message in messages.iter().skip(self.history_seen) {
+            let harness_api::Message::User(user) = message else {
+                continue;
+            };
+            let composed = user
+                .content
+                .iter()
+                .filter_map(|content| content.as_text())
+                .collect::<Vec<_>>()
+                .join("");
+            let (typed, _attachments) = crate::attach::split(&composed);
+            self.record_prompt(&typed);
+        }
+        self.history_seen = messages.len();
+    }
+
+    /// Remembers a submitted line, skipping blanks and repeats.
+    pub fn record_prompt(&mut self, line: &str) {
+        let line = line.trim();
+        self.history_index = None;
+        self.history_draft.clear();
+        if line.is_empty() || self.history.last().is_some_and(|last| last == line) {
+            return;
+        }
+        self.history.push(line.to_string());
+    }
+
+    /// Recalls the previous entry, keeping the draft to come back to.
+    fn history_previous(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let index = match self.history_index {
+            None => {
+                self.history_draft = self.input.text();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(index) => index - 1,
+        };
+        self.history_index = Some(index);
+        self.input.set(&self.history[index]);
+        self.completion = None;
+    }
+
+    /// Walks forward again, restoring the draft past the newest entry.
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            self.history_index = Some(index + 1);
+            self.input.set(&self.history[index + 1]);
+        } else {
+            self.history_index = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.input.set(&draft);
+        }
+        self.completion = None;
     }
 
     /// Replaces the snapshot and tracks run boundaries for the elapsed counter.
@@ -330,6 +419,7 @@ impl AppState {
             }
         }
         self.snapshot = snapshot;
+        self.seed_history(&self.snapshot.clone());
     }
 
     /// Elapsed seconds of the active run.
@@ -442,7 +532,9 @@ impl AppState {
                     return Outcome::None;
                 }
                 self.error = None;
-                Outcome::Submit(self.input.take())
+                let line = self.input.take();
+                self.record_prompt(&line);
+                Outcome::Submit(line)
             }
             Action::Abort => Outcome::Abort,
             Action::Quit => {
@@ -467,6 +559,14 @@ impl AppState {
             }
             Action::ScrollToBottom => {
                 self.scroll_back = 0;
+                Outcome::None
+            }
+            Action::HistoryPrevious => {
+                self.history_previous();
+                Outcome::None
+            }
+            Action::HistoryNext => {
+                self.history_next();
                 Outcome::None
             }
             Action::ClearInput => {
@@ -804,6 +904,92 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(AgentSnapshot::empty())
+    }
+
+    fn user(text: &str) -> harness_api::Message {
+        harness_api::Message::User(harness_api::UserMessage {
+            content: vec![harness_api::Content::text(text)],
+            timestamp: 0,
+        })
+    }
+
+    #[test]
+    fn the_prompt_history_walks_back_and_restores_the_draft() {
+        let mut state = state();
+        state.record_prompt("first");
+        state.record_prompt("second");
+        state.record_prompt("second");
+        assert_eq!(
+            state.history,
+            vec!["first", "second"],
+            "repeats are dropped"
+        );
+
+        state.input.set("a draft");
+        state.apply(&Action::HistoryPrevious);
+        assert_eq!(state.input.text(), "second");
+        state.apply(&Action::HistoryPrevious);
+        assert_eq!(state.input.text(), "first");
+        state.apply(&Action::HistoryPrevious);
+        assert_eq!(state.input.text(), "first", "it stops at the oldest");
+        state.apply(&Action::HistoryNext);
+        assert_eq!(state.input.text(), "second");
+        state.apply(&Action::HistoryNext);
+        assert_eq!(
+            state.input.text(),
+            "a draft",
+            "going past the newest restores what was being typed"
+        );
+        state.apply(&Action::HistoryNext);
+        assert_eq!(state.input.text(), "a draft", "and stays there");
+    }
+
+    #[test]
+    fn an_empty_history_leaves_the_line_alone() {
+        let mut state = state();
+        state.input.set("typing");
+        state.apply(&Action::HistoryPrevious);
+        assert_eq!(state.input.text(), "typing");
+        state.apply(&Action::HistoryNext);
+        assert_eq!(state.input.text(), "typing");
+    }
+
+    #[test]
+    fn a_resumed_transcript_seeds_the_history_without_attachments() {
+        let mut snapshot = AgentSnapshot::empty();
+        snapshot.messages = std::sync::Arc::new(vec![
+            user("first question"),
+            user(
+                "<attached path=\"src/main.rs\" kind=\"file\" summary=\"1 file\">\nlet x = 1;\n</attached>\nread this\n",
+            ),
+        ]);
+        let mut state = AppState::with_root(snapshot, std::path::PathBuf::from("."));
+        assert_eq!(
+            state.history,
+            vec!["first question", "read this"],
+            "the resumed session's prompts are recalled, without the attachment body"
+        );
+        state.apply(&Action::HistoryPrevious);
+        assert_eq!(state.input.text(), "read this");
+
+        // The same transcript folding again does not duplicate anything.
+        let snapshot = state.snapshot.clone();
+        state.seed_history(&snapshot);
+        assert_eq!(state.history.len(), 2);
+    }
+
+    #[test]
+    fn submitting_a_prompt_records_it() {
+        let mut state = state();
+        state.input.set("run the tests");
+        match state.apply(&Action::Submit) {
+            Outcome::Submit(text) => assert_eq!(text, "run the tests"),
+            other => panic!("expected a submission, got {other:?}"),
+        }
+        assert_eq!(state.history, vec!["run the tests"]);
+        state.input.set("   ");
+        state.apply(&Action::Submit);
+        assert_eq!(state.history.len(), 1, "a blank line is not history");
     }
 
     #[test]

@@ -334,6 +334,22 @@ impl HarnessBuilder {
             match store.load(&session_id) {
                 Ok(Some(file)) => {
                     let restored = agent.restore_session(&file);
+                    // A session is its settings too: re-entering it must come back
+                    // with the model and the reasoning level it was left with.
+                    if let Some(model_id) = file.model.clone() {
+                        if let Some((_, model)) = registry.find_model(&model_id).await {
+                            agent.set_model(model);
+                        } else {
+                            tracing::warn!(
+                                session = %session_id,
+                                model = %model_id,
+                                "the session's model is no longer offered; keeping the default"
+                            );
+                        }
+                    }
+                    if let Some(thinking) = file.thinking {
+                        agent.set_thinking_level(thinking);
+                    }
                     tracing::info!(
                         session = %session_id,
                         messages = restored,
@@ -372,16 +388,25 @@ impl HarnessBuilder {
         // offers none. Failures are per-provider and never block the build.
         registry.catalog().await;
 
-        if let Some(model) = registry.default_model().await {
-            tracing::info!(
-                provider = %model.id.provider,
-                model = %model.id.model,
-                cost_class = ?model.cost_class,
-                "default model selected"
-            );
-            agent.set_model(model);
-        } else {
-            tracing::warn!("no provider registered a model; the harness starts without a model");
+        // A session that came back with its own model keeps it: the default is
+        // only for a harness that has no model yet.
+        if agent.snapshot().model.is_none() {
+            match registry.default_model().await {
+                Some(model) => {
+                    tracing::info!(
+                        provider = %model.id.provider,
+                        model = %model.id.model,
+                        cost_class = ?model.cost_class,
+                        "default model selected"
+                    );
+                    agent.set_model(model);
+                }
+                None => {
+                    tracing::warn!(
+                        "no provider registered a model; the harness starts without a model"
+                    );
+                }
+            }
         }
 
         let commands = extensions.commands();
@@ -557,6 +582,9 @@ async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, 
         && set_model(inner, model).await.is_err()
     {
         tracing::warn!(session = %id, "the session's model is no longer offered; keeping the current one");
+    }
+    if let Some(thinking) = file.thinking {
+        inner.agent.set_thinking_level(thinking);
     }
     {
         let context = ExecutionContext::new(id, &workspace, inner.workspace.path());
@@ -1066,7 +1094,20 @@ async fn set_model(inner: &Arc<Inner>, id: ModelId) -> Result<ModelInfo, Harness
     };
     inner.agent.set_model(model.clone());
     refresh_credits(inner).await;
+    // Persist the choice right away: a session entered later must come back with
+    // the model it was last given, not the one it started with.
+    persist_settings(inner);
     Ok(model)
+}
+
+/// Writes the session's settings (model, reasoning level) when a session exists.
+///
+/// Best effort: a failure is logged, never surfaced — a model change must not
+/// fail because the session directory is read-only.
+fn persist_settings(inner: &Arc<Inner>) {
+    if let Err(error) = inner.agent.save_session() {
+        tracing::warn!(%error, "the session settings could not be written");
+    }
 }
 
 async fn refresh_credits(inner: &Arc<Inner>) {
@@ -1340,6 +1381,9 @@ impl FrontendApi for AgentHandle {
 
     fn set_thinking_level(&self, level: ThinkingLevel) {
         self.inner.agent.set_thinking_level(level);
+        // The level is part of the session: re-entering it must show the same
+        // model and the same effort, even if no prompt was sent afterwards.
+        persist_settings(&self.inner);
     }
 
     async fn credits(&self) -> Option<AccountCredits> {

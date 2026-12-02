@@ -126,8 +126,9 @@ flat list.
   session selector passes a disabled placeholder row per tab.
 
 Three consumers use this component today: `/model` ships a search line and one
-section per provider (a second provider arrives as a second heading), `/mode` is
-a plain single choice over the modes an extension offers, and the session selector
+section per provider (a second provider arrives as a second heading) and follows
+the model choice with a reasoning-effort picker, `/mode` is a plain single choice
+over the modes an extension offers, and the session selector
 ([docs/sessions.md](sessions.md)) ships tabs, a search line and a disabled
 placeholder row per empty tab. `/mode` and `Shift+Tab` read the same list through
 `FrontendApi::modes()`, so a new mode appears in both without a code change.

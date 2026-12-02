@@ -321,12 +321,13 @@ impl Agent {
         let Some(store) = store else {
             return Ok(None);
         };
-        let (messages, compaction, model) = {
+        let (messages, compaction, model, thinking) = {
             let state = self.lock_state();
             (
                 state.messages.to_vec(),
                 state.compaction.clone(),
                 state.model.as_ref().map(|model| model.id.clone()),
+                Some(state.thinking_level),
             )
         };
         let mut file = crate::session::SessionFile::new(
@@ -335,6 +336,7 @@ impl Agent {
             messages,
             compaction,
             model,
+            thinking,
         );
         // The session's workspace is the one the runtime is operating in: the
         // policy gate carries the execution context, which resume keeps current.
@@ -489,6 +491,7 @@ impl Agent {
                 (*messages).clone(),
                 Some(checkpoint.clone()),
                 Some(model.id.clone()),
+                Some(self.lock_state().thinking_level),
             );
             store.save(&file).map_err(CompactionError::Storage)?;
         }

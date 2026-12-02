@@ -603,7 +603,11 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
         FooterRow::Split {
             left: format!("{} Provider: {provider}", icons.of(Icon::Provider)),
             left_role: palette::role::SECONDARY,
-            right: format!("{} Model: {model}", icons.of(Icon::Model)),
+            right: format!(
+                "{} Model: {model}{}",
+                icons.of(Icon::Model),
+                thinking_suffix(snapshot.thinking_level)
+            ),
             right_role: palette::role::SECONDARY,
             right_aligned: false,
         },
@@ -710,6 +714,15 @@ pub fn footer_text(app: &AppState) -> Vec<String> {
         }
     }
     lines
+}
+
+/// ` · thinking high`, or nothing when no reasoning is requested.
+fn thinking_suffix(level: harness_api::ThinkingLevel) -> String {
+    if level == harness_api::ThinkingLevel::Off {
+        String::new()
+    } else {
+        format!(" · thinking {}", level.as_str())
+    }
 }
 
 fn usage_line(icons: IconPack, snapshot: &harness_api::AgentSnapshot) -> String {

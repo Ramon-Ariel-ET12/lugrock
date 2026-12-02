@@ -342,6 +342,73 @@ async fn resuming_restores_the_transcript_the_id_and_the_workspace() {
 }
 
 #[tokio::test]
+async fn resuming_restores_the_model_and_the_reasoning_level() {
+    let root = temp_root("settings");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let mut file = store.create("tuned", workspace.clone()).expect("create");
+    file.messages = vec![message("hello from a previous run")];
+    file.model = Some(ModelId::new("mock", "priced"));
+    file.thinking = Some(ThinkingLevel::High);
+    store.save(&file).expect("save");
+
+    let current = root.join("current");
+    std::fs::create_dir_all(&current).expect("current");
+    let harness = start(Vec::new(), {
+        let root = root.clone();
+        let current = current.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("current".into());
+            config.working_dir = Some(current.clone());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+
+    harness
+        .handle
+        .resume_session("tuned")
+        .await
+        .expect("resume");
+    let snapshot = harness.handle.snapshot();
+    assert_eq!(
+        snapshot.model.map(|model| model.id),
+        Some(ModelId::new("mock", "priced")),
+        "the session's model comes back"
+    );
+    assert_eq!(
+        snapshot.thinking_level,
+        ThinkingLevel::High,
+        "and so does the reasoning level"
+    );
+
+    // A change made after resuming is written immediately, so leaving the
+    // interface without a prompt still keeps the settings for the next entry.
+    harness
+        .handle
+        .set_model(ModelId::new("mock", "main"))
+        .await
+        .expect("model");
+    harness.handle.set_thinking_level(ThinkingLevel::Low);
+    let stored = store.load("tuned").expect("load").expect("exists");
+    assert_eq!(
+        stored.model,
+        Some(ModelId::new("mock", "main")),
+        "the model is saved as soon as it is chosen"
+    );
+    assert_eq!(
+        stored.thinking,
+        Some(ThinkingLevel::Low),
+        "and so is the reasoning level"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn a_session_whose_workspace_is_gone_is_refused_not_redirected() {
     let root = temp_root("gone");
     let store = SessionStore::new(&root);

@@ -251,7 +251,10 @@ WANT_ROW="$(awk -v id="$WANT_ID" 'NR>1 && $1==id' "$WORK/models.txt")"
 if [[ -n "$WANT_ROW" && "$(printf '%s' "$WANT_ROW" | cut -c88-96 | tr -d ' ')" == "free" ]]; then
     FREE_MODEL="$WANT_ID"
 else
-    FREE_MODEL="$(awk 'NR>1 && substr($0,88,9) ~ /free/' "$WORK/models.txt" | head -1 | awk '{print $1}')"
+    # Fall back to Glyph Cluster before any other free row: the other free model
+    # can be marked free while its tier is exhausted.
+    FREE_MODEL="$(awk 'NR>1 && substr($0,88,9) ~ /free/' "$WORK/models.txt" | awk '{print $1}' | grep 'glyph-cluster' | head -1)"
+    FREE_MODEL="${FREE_MODEL:-$(awk 'NR>1 && substr($0,88,9) ~ /free/' "$WORK/models.txt" | head -1 | awk '{print $1}')}"
 fi
 printf 'Selected model: %s\n' "${FREE_MODEL:-<none>}"
 if [[ -z "$FREE_MODEL" ]]; then

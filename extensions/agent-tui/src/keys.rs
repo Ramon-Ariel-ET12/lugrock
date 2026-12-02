@@ -44,6 +44,10 @@ pub enum Action {
     /// `Esc`: close a menu, interrupt a run, or open the session picker when
     /// pressed twice in a row.
     Escape,
+    /// Up: recall the previous prompt from this session's history.
+    HistoryPrevious,
+    /// Down: walk forward through the history, then back to the draft.
+    HistoryNext,
     /// `Alt+C`: copy the prompt line to the clipboard.
     CopyInput,
     /// Delete the word before the cursor.
@@ -86,6 +90,11 @@ pub fn action_for(key: KeyEvent, _running: bool) -> Action {
         KeyCode::End => Action::End,
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
+        // The vertical arrows belong to the input line, not to the transcript:
+        // they walk what was typed before (a terminal reports the wheel as
+        // arrows, which is why the wheel does not scroll the conversation).
+        KeyCode::Up => Action::HistoryPrevious,
+        KeyCode::Down => Action::HistoryNext,
         KeyCode::Tab => Action::Complete,
         // Everything else, arrows included, does nothing: in the alternate screen
         // a terminal reports the mouse wheel as arrow keys, so arrow scrolling
@@ -170,10 +179,14 @@ mod tests {
     fn scrolling_keys_map_to_scroll_actions() {
         assert_eq!(
             action_for(key(KeyCode::Up), false),
-            Action::None,
-            "arrows leave the transcript alone; the wheel does not get to scroll it"
+            Action::HistoryPrevious,
+            "arrows walk the prompt history; they never scroll the transcript"
         );
-        assert_eq!(action_for(key(KeyCode::Down), false), Action::None);
+        assert_eq!(
+            action_for(key(KeyCode::Down), false),
+            Action::HistoryNext,
+            "the vertical arrows walk the prompt history"
+        );
         assert_eq!(action_for(key(KeyCode::PageUp), false), Action::PageUp);
         assert_eq!(action_for(key(KeyCode::PageDown), false), Action::PageDown);
         assert_eq!(action_for(ctrl('e'), false), Action::ScrollToBottom);

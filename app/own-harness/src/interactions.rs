@@ -6,13 +6,14 @@
 //! present a single choice refuses the request explicitly and the command reports
 //! that instead of guessing.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_api::{
     Command, CommandContext, CommandDescriptor, CommandOutcome, InteractionOption,
     InteractionOrigin, InteractionOutcome, InteractionRequest, ModelId, NotesSpec, SelectSection,
-    SelectSpec,
+    SelectSpec, ThinkingLevel,
 };
 
 /// Every command this module contributes, in `/help` order.
@@ -100,17 +101,80 @@ impl Command for ModelCommand {
         let Some(id) = ModelId::parse(selected.as_str()) else {
             return CommandOutcome::error(format!("/model: `{selected}` is not a model id"));
         };
-        match api.set_model(id).await {
-            Ok(model) => {
-                let notes = notes_of(&outcome);
-                let suffix = notes.map_or_else(String::new, |notes| format!(" — {notes}"));
-                CommandOutcome::notice(format!(
-                    "model set to {} ({}){suffix}",
-                    model.display_name, model.id
-                ))
-            }
-            Err(error) => CommandOutcome::error(format!("/model: {error}")),
+        let model = match api.set_model(id).await {
+            Ok(model) => model,
+            Err(error) => return CommandOutcome::error(format!("/model: {error}")),
+        };
+        // The effort travels with the model in a session, so choosing a model is
+        // choosing both. The level is asked for every model: the catalog does not
+        // publish which ones reason, and a model that cannot ignores it.
+        let mut thinking = None;
+        if let Some(level) = ask_thinking_level(api, context.cancel.clone()).await {
+            api.set_thinking_level(level);
+            thinking = Some(level);
         }
+        let notes = notes_of(&outcome);
+        let mut report = format!("model set to {} ({})", model.display_name, model.id);
+        if let Some(level) = thinking {
+            let _ = write!(report, " · thinking {}", level.as_str());
+        }
+        if let Some(notes) = notes {
+            let _ = write!(report, " — {notes}");
+        }
+        CommandOutcome::notice(report)
+    }
+}
+
+/// Asks for the reasoning level, when the model the user just picked can reason.
+///
+/// `None` means "leave it as it is": a dismissed prompt must not silently change
+/// how hard the model thinks.
+async fn ask_thinking_level(
+    api: &std::sync::Arc<dyn harness_api::FrontendApi>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<ThinkingLevel> {
+    let current = api.snapshot().thinking_level;
+    let options = ThinkingLevel::ALL
+        .iter()
+        .map(|level| {
+            let name = level.as_str();
+            let mut option =
+                InteractionOption::new(name, capitalised(name)).described(describe(*level));
+            if *level == current {
+                option = option.default_selected();
+            }
+            option
+        })
+        .collect::<Vec<_>>();
+    let request = InteractionRequest::select_one(
+        InteractionOrigin::new("/model"),
+        "Reasoning effort",
+        SelectSpec::one(options),
+    )
+    .with_description(
+        "How much thinking the model spends before it answers; a model that cannot reason ignores it.",
+    );
+    let outcome = api.request_interaction(request, cancel).await.ok()?;
+    let selected = outcome.selected()?;
+    selected.as_str().parse().ok()
+}
+
+fn capitalised(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+fn describe(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "answer without reasoning",
+        ThinkingLevel::Minimal => "the smallest reasoning budget",
+        ThinkingLevel::Low => "a short look before answering",
+        ThinkingLevel::Medium => "the usual effort (a good default)",
+        ThinkingLevel::High => "think harder; slower and costlier",
+        ThinkingLevel::XHigh => "very deep reasoning, on models that allow it",
+        ThinkingLevel::Max => "the largest budget a model allows",
     }
 }
 

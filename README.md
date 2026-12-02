@@ -252,7 +252,9 @@ a tool decision:
 ```
 
 The mode is shown in the footer and **`Shift+Tab`** cycles it, so the security
-profile is one keystroke away without opening anything.
+profile is one keystroke away without opening anything. `/model` asks for the
+model and then for the reasoning effort; both are kept in the session, and
+**`↑`/`↓`** walk the prompts this session already sent.
 
 Models are grouped under a provider heading and the list has a search line, so a
 large catalog stays navigable: type to filter (label, id, description or the

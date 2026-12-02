@@ -58,6 +58,9 @@ pub struct SessionFile {
     /// Active model when the file was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelId>,
+    /// Requested reasoning level when the file was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<harness_api::ThinkingLevel>,
     /// The complete transcript, system message first.
     pub messages: Vec<Message>,
     /// The compaction checkpoint currently in use, if any.
@@ -73,6 +76,7 @@ impl SessionFile {
         messages: Vec<Message>,
         compaction: Option<CompactionCheckpoint>,
         model: Option<ModelId>,
+        thinking: Option<harness_api::ThinkingLevel>,
     ) -> Self {
         let title = title_of(&messages);
         Self {
@@ -83,6 +87,7 @@ impl SessionFile {
             created_at: 0,
             updated_at: harness_api::now_millis(),
             model,
+            thinking,
             messages,
             compaction,
         }
@@ -234,7 +239,7 @@ impl SessionStore {
             // the first save derives it from the transcript instead of keeping
             // the placeholder forever.
             title: String::new(),
-            ..SessionFile::new(id, Vec::new(), None, None)
+            ..SessionFile::new(id, Vec::new(), None, None, None)
         };
         self.save(&file)?;
         Ok(file)
@@ -446,6 +451,7 @@ mod tests {
             vec![user("fix the parser"), user("world")],
             Some(checkpoint("the summary", 1)),
             Some(ModelId::new("mock", "m")),
+            Some(harness_api::ThinkingLevel::High),
         );
         file.workspace = PathBuf::from("/tmp/project");
         store.save(&file).expect("saves");
@@ -453,6 +459,11 @@ mod tests {
         assert_eq!(back.messages, file.messages);
         assert_eq!(back.compaction, file.compaction);
         assert_eq!(back.title, "fix the parser");
+        assert_eq!(
+            back.thinking,
+            Some(harness_api::ThinkingLevel::High),
+            "the reasoning level travels with the session"
+        );
         let meta = store.meta("s1").expect("meta").expect("exists");
         assert_eq!(meta.title, "fix the parser");
         assert_eq!(meta.messages, 2);

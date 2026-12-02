@@ -985,7 +985,7 @@ mod tests {
         }
 
         async fn models(&self) -> Vec<ModelInfo> {
-            vec![model_info("recursive/flint-v1.0:free".into())]
+            vec![model_info("stealth/glyph-cluster:free".into())]
         }
 
         fn providers(&self) -> Vec<ProviderMetadata> {
@@ -1178,7 +1178,7 @@ mod tests {
             let snapshot = self.snapshot();
             Ok(harness_api::ReloadReport {
                 extensions: snapshot.extensions.clone(),
-                models: vec![model_info("recursive/flint-v1.0:free".into())],
+                models: vec![model_info("stealth/glyph-cluster:free".into())],
                 tools: snapshot.tools.clone(),
                 model: snapshot.model,
                 duration_ms: 42,
@@ -1236,7 +1236,7 @@ mod tests {
     fn snapshot_with(model: bool) -> AgentSnapshot {
         let mut snapshot = AgentSnapshot::empty();
         if model {
-            snapshot.model = Some(model_info("recursive/flint-v1.0:free".into()));
+            snapshot.model = Some(model_info("stealth/glyph-cluster:free".into()));
         }
         snapshot
     }
@@ -1696,7 +1696,7 @@ mod tests {
         let mut partial = AssistantMessage::pending(
             harness_api::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
-            "recursive/flint-v1.0:free",
+            "stealth/glyph-cluster:free",
             ThinkingLevel::Off,
         );
         partial.content.push(Content::text("HARNESS_OK"));
@@ -3268,6 +3268,73 @@ mod tests {
             pending,
             outcome,
         })
+    }
+
+    #[tokio::test]
+    async fn up_recalls_what_was_sent_and_a_resumed_session_starts_with_it() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        for character in "run the tests".chars() {
+            handle_key(&mut app, runtime.as_ref(), key(KeyCode::Char(character)))
+                .await
+                .expect("key");
+        }
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Enter))
+            .await
+            .expect("key");
+        assert_eq!(runtime.prompts(), vec!["run the tests".to_string()]);
+        assert!(app.input.text().is_empty(), "the line is cleared");
+
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Up))
+            .await
+            .expect("key");
+        assert_eq!(
+            app.input.text(),
+            "run the tests",
+            "up brings back what was sent"
+        );
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Down))
+            .await
+            .expect("key");
+        assert!(app.input.text().is_empty(), "down returns to the draft");
+
+        // A resumed session knows its prompts before anything is typed: the
+        // history is seeded from the transcript the session restored.
+        let mut snapshot = snapshot_with(true);
+        snapshot.messages = std::sync::Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::User(harness_api::UserMessage {
+                content: vec![Content::text("earlier prompt")],
+                timestamp: 0,
+            }),
+        ]);
+        let runtime = MockRuntime::new(snapshot);
+        let mut app = bootstrap(runtime.as_ref());
+        assert_eq!(app.history, vec!["earlier prompt"]);
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Up))
+            .await
+            .expect("key");
+        assert_eq!(app.input.text(), "earlier prompt");
+    }
+
+    #[tokio::test]
+    async fn an_open_completion_list_still_owns_the_vertical_arrows() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.record_prompt("a previous prompt");
+        app.completion = Some(app::Completion {
+            kind: app::CompletionKind::Path,
+            candidates: vec![completion::Candidate::path("@src/main.rs")],
+            selected: 0,
+        });
+        handle_key(&mut app, runtime.as_ref(), key(KeyCode::Up))
+            .await
+            .expect("key");
+        assert!(
+            app.input.text().is_empty(),
+            "up moved the menu, not the history: {:?}",
+            app.input.text()
+        );
     }
 
     #[tokio::test]

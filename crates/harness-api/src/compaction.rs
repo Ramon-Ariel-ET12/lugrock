@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn provider_ids_round_trip_through_the_checkpoint_model() {
-        let id = ModelId::new("command-code", "recursive/flint-v1.0:free");
+        let id = ModelId::new("command-code", "stealth/glyph-cluster:free");
         let provider: ProviderId = id.provider.clone();
         assert_eq!(provider.as_str(), "command-code");
     }
