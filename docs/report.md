@@ -8,13 +8,27 @@ frontend with pluggable designs, and the `bash` tool. The core owns execution,
 state, events and runtime behaviour; providers, user interfaces and tools arrive
 as extensions through the public API.
 
+### Guardrails (security extension)
+
+A mandatory tool-call gateway and the policy on it. The runtime consults every
+registered policy before any tool executes; the strictest decision wins, so no
+policy can widen another. Guardrails adds `plan` and `auto` modes, allow/ask/deny
+rules merged from the user and workspace configuration, a Bash analyzer built on
+a real parser (`brush-parser`) with a substitution safety net, a sensitive-file
+floor with content sniffing, output redaction, a per-session `0700` scratch
+directory owned by the core with an ownership lock, and a Landlock launcher
+(`own-harness-sandbox`) that confines writes and can deny TCP/UDP. A composition
+that requires a policy (`require_tool_policy`) refuses tool calls when none is
+installed. `docs/guardrails.md` is the design document; the limits are listed
+there rather than softened.
+
 ### Workspace
 
 ```text
 crates/harness-api/                             2.8k LOC   public contract, no I/O
 crates/harness-core/                            7.4k LOC   runtime, extension host, tests
 extensions/command-code-provider-no-official/   4.5k LOC   provider extension, tests
-extensions/tool-bash/                           0.9k LOC   tool extension, tests
+extensions/guardrails/                          8.0k LOC   security extension: policy, bash tool, analyzer, launcher, tests
 extensions/agent-tui/                           6.0k LOC   frontend, designs, layout, tests
 app/own-harness/                                0.3k LOC   composition binary
 docs/ + scripts/                                2.9k lines architecture, mapping, gates, E2E
@@ -188,13 +202,14 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   382 passed, 0 failed
+cargo test --workspace                                   599 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 17, `harness-core` 140 (35 unit + 105 integration
-across 14 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 127, `own-harness` 18.
+Test distribution: `harness-api` 51, `harness-core` 214, `command-code-provider-no-official`
+62 (43 unit + 19 HTTP integration), `guardrails` 116 (106 unit + 2 launcher unit + 8
+real-Landlock integration), `agent-tui` 128, `own-harness` 28 (18 + 10 end-to-end
+through the real runtime and the `bash` tool registered by guardrails).
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -204,10 +219,34 @@ harness-core                        no reqwest eventsource-stream ratatui crosst
 harness-api                         no harness-core reqwest ratatui crossterm
 agent-tui                           no harness-core reqwest command-code-provider-no-official
 command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
+guardrails                          no harness-core reqwest ratatui crossterm
+                                    command-code-provider-no-official agent-tui
 no extension names in crates/       clean
 extensions never reference harness-core  clean
 no unsafe code                      clean
 ```
+
+### Guardrails
+
+```text
+cargo test -p guardrails                              116 passed (106 unit, 2 launcher, 8 real Landlock)
+cargo test -p harness-core --test policy_gateway      12 passed (the gateway through the public API)
+cargo test -p harness-core --lib policy               10 passed (merge + session workspace)
+cargo test -p own-harness --test guardrails_end_to_end 10 passed (real runtime + policy + bash + redaction)
+./target/debug/own-harness-sandbox --probe            landlock fully enforced
+```
+
+The launcher tests spawn the real `own-harness-sandbox`: a write inside the
+granted root succeeds, a write outside it fails with `EACCES` and the file is not
+created, `/dev/null` keeps working, `--no-network` refuses a TCP connection, and
+`--env` reaches the child. The end-to-end test drives the shipped code with a
+scripted provider: an allowed command writes its proof file, a denied command
+never executes (the disposable workspace survives), `.env` is neither read nor
+shown, an approved outside write runs while a rejected one does not, a dismissal
+is reported as "no approval" rather than a rejection, plan mode refuses the
+workspace and allows inspection, an AWS-shaped token in the output is redacted
+before the model sees it, two live sessions with the same id never share a temp
+file, and `/guardrails` answers through the public command surface.
 
 ### Real API integration (free model only)
 
@@ -243,7 +282,8 @@ cost is claimed.
 
 Executed with `./scripts/e2e-zellij.sh`. The run recorded below is one full
 execution (repeated afterwards with the same result, reload in 128 ms instead of
-116 ms); the script asserts on `zellij action dump-screen` output, not on logs.
+116 ms; the final run with the Guardrails rows below passed every row, reload in
+93 ms); the script asserts on `zellij action dump-screen` output, not on logs.
 
 ```text
 Zellij version: zellij 0.46.1
@@ -263,6 +303,15 @@ Prompt submission: PASS
 Token accounting: PASS
 Context metrics: PASS
 Landing panel: PASS
+Guardrails policy shown: PASS
+Guardrails sandbox reported: PASS
+Denied command explained: PASS
+Sensitive file explained: PASS
+Allowed command explained: PASS
+Approval decision explained: PASS
+Mode switch: PASS
+Plan mode refuses writes: PASS
+Mode restored: PASS
 Path completion: PASS
 File attachment: PASS
 Extension reload: PASS
@@ -275,10 +324,11 @@ Terminal rendering: PASS
 Clean shutdown: PASS
 ```
 
-Full row list from that run:
+Full row list from the Guardrails run (all 54 rows passed):
 
 ```text
-Instructions listed                        PASS project  /home/ramon-ariel-et12/Projects/own-harness/AGENTS.md · 2277 
+CHECK                                      RESULT
+Instructions listed                        PASS project  /home/ramon-ariel-et12/Projects/own-harness/AGENTS.md · 2435 
 Config directory                           PASS /home/ramon-ariel-et12/.config/own-harness
 Skills listed                              PASS   harness-e2e              project   Verification skill for the own-harn
 Skill resources indexed                    PASS /home/ramon-ariel-et12/Projects/own-harness/.agents/skills/harness-e2e ·
@@ -287,7 +337,7 @@ TUI initialization                         PASS interface rendered
 Provider initialization                    PASS Command Code registered
 Provider and model displayed               PASS Flint
 Landing panel                              PASS empty state uses the space: guidance, keys and session facts
-Tool registered                            PASS the tool extension contributed bash before the first prompt
+Tool registered                            PASS guardrails contributed bash before the first prompt
 Free model confirmed by the runtime        PASS cost_class=VerifiedFree
 Path completion                            PASS tab completed @Cargo.t to @Cargo.toml
 Clear input                                PASS ctrl+u emptied the line (enter sent nothing)
@@ -296,15 +346,24 @@ Streaming                                  PASS observed the Streaming state
 Conversation rendering                     PASS answer rendered and the run settled
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
-Token accounting                           PASS input=2,397
-Context metrics                            PASS Context: 2,434 / 262,144 (0.93%)
+Token accounting                           PASS input=2,546
+Context metrics                            PASS Context: 2,641 / 262,144 (1.01%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Instructions reach the model               PASS it answered from AGENTS.md
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-1ZDlpq/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /home/ramon-ariel-et12/Projects/own-harness/target/e2e-tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 106 model(s), model Flint (159 ms)
+Guardrails policy shown                    PASS mode auto (built-in) · Normal development inside the workspace, with the
+Guardrails sandbox reported                PASS sandbox: preferred (landlock fully enforced)
+Denied command explained                   PASS rm -rf / is refused by delete.critical
+Sensitive file explained                   PASS reading .env is refused
+Allowed command explained                  PASS reading Cargo.toml is allowed
+Approval decision explained                PASS a write outside the workspace asks first
+Mode switch                                PASS plan selected for the session
+Plan mode refuses writes                   PASS touch is refused in plan mode
+Mode restored                              PASS auto selected again
+Extension reload                           PASS reloaded 4 extension(s), 106 model(s), model Flint (115 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
@@ -323,6 +382,8 @@ Post-abort recovery                        PASS a second prompt streamed and set
 Terminal rendering                         PASS no escape artefacts in the rendered screen
 Clean shutdown                             PASS terminal restored; the shell accepts input again
 Session isolation                          PASS every pre-existing session survived
+
+All checks passed.
 ```
 
 ### What each row actually exercised

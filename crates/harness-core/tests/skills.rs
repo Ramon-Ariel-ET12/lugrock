@@ -678,6 +678,9 @@ impl SkillToolHandle<'_> {
                 args,
                 cancel: tokio_util::sync::CancellationToken::new(),
                 on_update: harness_api::ToolUpdateSink::noop(),
+                interactions: None,
+                sandbox: None,
+                working_dir: std::path::PathBuf::from("/tmp"),
             },
         )
         .await

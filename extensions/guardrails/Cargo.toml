@@ -1,0 +1,32 @@
+[package]
+name = "guardrails"
+description = "Security extension: modes, rules, bash analysis and a mandatory tool-call policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harness-api.workspace = true
+async-trait.workspace = true
+brush-parser = "0.5"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "rt"] }
+thiserror.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+rustix = { version = "1", features = ["thread"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[[bin]]
+name = "own-harness-sandbox"
+path = "src/bin/own-harness-sandbox.rs"
+
+[lints]
+workspace = true

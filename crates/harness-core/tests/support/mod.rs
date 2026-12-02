@@ -29,7 +29,7 @@ pub fn model(id: &str) -> ModelInfo {
         id: ModelId::new("mock", id),
         display_name: format!("Mock {id}"),
         api_format: ApiFormat::OpenAiChatCompletions,
-        context_window: 1_000,
+        context_window: 200_000,
         max_output_tokens: Some(256),
         supports_reasoning: true,
         supported_modalities: vec![Modality::Text],
@@ -192,8 +192,10 @@ impl MockProvider {
     /// Creates a provider serving one model.
     #[must_use]
     pub fn new(scripts: Vec<TurnScript>) -> Arc<Self> {
+        let mut tiny = model("tiny");
+        tiny.context_window = 1_000;
         Arc::new(Self {
-            models: vec![model("main"), priced_model("priced")],
+            models: vec![model("main"), priced_model("priced"), tiny],
             default_model: Some(ModelId::new("mock", "main")),
             scripts: Mutex::new(scripts),
             requests: Mutex::new(Vec::new()),
@@ -640,7 +642,7 @@ impl EventLog {
             .into_iter()
             .filter_map(|event| match event {
                 HarnessEvent::Agent(event) => Some(event),
-                HarnessEvent::Extension(_) | HarnessEvent::Skill(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -696,6 +698,9 @@ pub fn agent_event_name(event: &AgentEvent) -> String {
             format!("tool_update:{tool_name}")
         }
         AgentEvent::ToolExecutionEnd { tool_name, .. } => format!("tool_end:{tool_name}"),
+        AgentEvent::CompactionStart { .. } => "compaction_start".into(),
+        AgentEvent::CompactionEnd { .. } => "compaction_end".into(),
+        AgentEvent::CompactionFailed { .. } => "compaction_failed".into(),
     }
 }
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::compaction::{CompactionCheckpoint, CompactionReason, CompactionState};
 use crate::extension::{ExtensionStage, ExtensionState};
 use crate::ids::RunId;
 use crate::message::{AssistantMessage, Message, ToolResultMessage};
@@ -121,6 +122,9 @@ pub struct AgentSnapshot {
     /// Every discovered skill, with its activation state.
     #[serde(default)]
     pub skills: Vec<crate::skills::SkillState>,
+    /// Active compaction checkpoint, when older turns were summarized away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionState>,
 }
 
 impl AgentSnapshot {
@@ -145,6 +149,7 @@ impl AgentSnapshot {
             queues: QueueSnapshot::default(),
             extensions: Vec::new(),
             skills: Vec::new(),
+            compaction: None,
         }
     }
 
@@ -249,6 +254,37 @@ pub enum AgentEvent {
         /// Partial result.
         partial: Arc<ToolResult>,
     },
+    /// A compaction started; no request may run until it settles.
+    CompactionStart {
+        /// Why it runs.
+        reason: CompactionReason,
+        /// Generation the new checkpoint will carry.
+        generation: u32,
+        /// Messages the summary will cover.
+        messages: usize,
+    },
+    /// A compaction committed a checkpoint.
+    CompactionEnd {
+        /// Why it ran.
+        reason: CompactionReason,
+        /// The committed checkpoint.
+        checkpoint: Arc<CompactionCheckpoint>,
+        /// Messages replaced by the summary.
+        messages_compacted: usize,
+        /// Messages kept verbatim.
+        messages_kept: usize,
+        /// Estimated request tokens after compaction.
+        tokens_after: Option<u64>,
+        /// How long it took.
+        duration_ms: u64,
+    },
+    /// A compaction failed; the previous context is still in use.
+    CompactionFailed {
+        /// Why it was attempted.
+        reason: CompactionReason,
+        /// Failure text.
+        error: String,
+    },
     /// A tool call finished.
     ToolExecutionEnd {
         /// Call id.
@@ -302,7 +338,12 @@ pub struct ExtensionEvent {
 }
 
 /// Any event a subscriber can observe.
+///
+/// The interaction variant is the largest; boxing it would change the public
+/// event shape for a size win on a value that is cloned once per subscriber
+/// send, so the enum stays plain.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum HarnessEvent {
     /// Agent runtime event.
     Agent(AgentEvent),
@@ -310,6 +351,8 @@ pub enum HarnessEvent {
     Extension(ExtensionEvent),
     /// Skill discovery or activation event.
     Skill(crate::skills::SkillEvent),
+    /// Interaction request lifecycle event.
+    Interaction(crate::interaction::InteractionEvent),
 }
 
 impl HarnessEvent {
@@ -336,6 +379,15 @@ impl HarnessEvent {
     pub fn as_skill(&self) -> Option<&crate::skills::SkillEvent> {
         match self {
             Self::Skill(event) => Some(event),
+            _ => None,
+        }
+    }
+
+    /// Borrows the interaction payload.
+    #[must_use]
+    pub fn as_interaction(&self) -> Option<&crate::interaction::InteractionEvent> {
+        match self {
+            Self::Interaction(event) => Some(event),
             _ => None,
         }
     }

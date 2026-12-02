@@ -166,10 +166,10 @@ impl AgentTui {
 #[async_trait]
 impl Frontend for AgentTui {
     fn manifest(&self) -> FrontendManifest {
-        FrontendManifest {
-            id: FRONTEND_ID.to_string(),
-            name: "Agent TUI".to_string(),
-        }
+        // The renderer for interactions exists in `interaction.rs` but is not
+        // wired into the draw loop yet, so the frontend declares no kinds: a
+        // request is refused explicitly instead of hanging until it times out.
+        FrontendManifest::new(FRONTEND_ID, "Agent TUI")
     }
 
     async fn run(
@@ -575,6 +575,8 @@ mod tests {
             *self.prompt_error.lock().unwrap() = Some(error);
         }
     }
+
+    impl harness_api::InteractionHost for MockRuntime {}
 
     #[async_trait]
     impl FrontendApi for MockRuntime {
@@ -1218,6 +1220,8 @@ mod tests {
     #[tokio::test]
     async fn commands_rejected_by_the_runtime_are_shown() {
         struct FailingRuntime(Arc<MockRuntime>);
+
+        impl harness_api::InteractionHost for FailingRuntime {}
 
         #[async_trait]
         impl FrontendApi for FailingRuntime {

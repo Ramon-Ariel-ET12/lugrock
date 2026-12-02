@@ -402,7 +402,58 @@ impl AppState {
                 }
                 Outcome::None
             }
-            Action::None => Outcome::None,
+            // The two-press behaviours (`Ctrl+C` again quits, `Esc` again opens
+            // the session picker) are not implemented yet; one press keeps the
+            // previous meaning so interrupt and quit still work.
+            Action::ClearOrQuit => {
+                if self.is_running() {
+                    Outcome::Abort
+                } else {
+                    Outcome::Quit
+                }
+            }
+            Action::Escape => {
+                if self.is_running() {
+                    Outcome::Abort
+                } else {
+                    Outcome::None
+                }
+            }
+            Action::DeleteWordBack => {
+                let chars = self.input.buffer_chars();
+                let cursor = self.input.cursor();
+                let mut start = cursor;
+                while start > 0 && chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                while start > 0 && !chars[start - 1].is_whitespace() {
+                    start -= 1;
+                }
+                if start < cursor {
+                    self.input.replace_range(start, cursor, "");
+                    self.completion = None;
+                }
+                Outcome::None
+            }
+            Action::DeleteWordForward => {
+                let chars = self.input.buffer_chars();
+                let cursor = self.input.cursor();
+                let mut end = cursor;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+                while end < chars.len() && !chars[end].is_whitespace() {
+                    end += 1;
+                }
+                if end > cursor {
+                    self.input.replace_range(cursor, end, "");
+                    self.completion = None;
+                }
+                Outcome::None
+            }
+            // New shortcuts whose features (clipboard, session picker) are not
+            // implemented yet: consume the key instead of inserting a character.
+            Action::CopyInput | Action::OpenSessions | Action::None => Outcome::None,
         }
     }
 

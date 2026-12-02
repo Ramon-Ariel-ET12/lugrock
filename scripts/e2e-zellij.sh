@@ -89,6 +89,22 @@ wait_idle() { # timeout_seconds
     wait_for "Status: Idle" "$1" >/dev/null 2>&1 || true
 }
 
+wait_settled() { # timeout_seconds
+    # "Idle" alone is not enough: a finished prompt can still be between turns, and
+    # "Status: Idle" is also the state the moment a prompt is sent. Require the
+    # state to hold for a second before a row types into the prompt.
+    local deadline
+    deadline=$(( $(date +%s) + $1 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if screen | grep -qF "Status: Idle"; then
+            sleep 1
+            screen | grep -qF "Status: Idle" && return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 wait_run() { # timeout_seconds
     # Waits for the lifecycle of a just-submitted prompt: it must be seen working
     # (streaming or running tools) and then idle. A prompt typed while a run is
@@ -197,6 +213,9 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     skip "Context metrics" "blocked"
     skip "Command registry" "blocked"
     skip "Request dump" "blocked"
+    skip "Context compaction" "blocked"
+    skip "Compacted request dump" "blocked"
+    skip "Session persisted" "blocked"
     skip "Skills listed" "blocked"
     skip "Skill activation" "blocked"
     skip "Skill tool invocation" "blocked"
@@ -231,7 +250,7 @@ if ! zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$SE
 fi
 
 note "Launching the harness"
-type_text "cd $ROOT && $BIN --log-file $WORK/harness.log; echo APP_EXITED"
+type_text "cd $ROOT && $BIN --log-file $WORK/harness.log --session-id e2e-$$ --session-dir $WORK/sessions; echo APP_EXITED"
 press_enter
 
 if wait_for "Provider:" 40; then
@@ -371,7 +390,9 @@ fi
 # The proof is the file the shell wrote, not the model's claim: a hallucinated
 # answer cannot create it.
 note "Asking the model to run a command"
-TOOL_PROOF="$WORK/tool-proof.txt"
+# The proof file lives inside the workspace: plan/auto refuse (or ask about) a
+# write outside it, and the row is about the tool running, not about approvals.
+TOOL_PROOF="$ROOT/target/e2e-tool-proof.txt"
 rm -f "$TOOL_PROOF"
 # 123457 can only appear if the shell actually evaluated the arithmetic: the
 # prompt carries "123456+1", so the sum proves the result reached the screen.
@@ -399,6 +420,89 @@ if wait_for "123457" 15; then
     pass "Tool result in transcript" "the computed result reached the screen"
 else
     fail "Tool result in transcript" "the tool result is not rendered"
+    fail_screen
+fi
+
+# ------------------------------------------------------------ guardrails
+
+note "Inspecting the security policy"
+type_text "/guardrails"
+press_enter
+# The mode is the last line of the notice block, so it stays on screen when the
+# rest of the block scrolls; "session grants" proves the whole command ran.
+if wait_for "session grants:" 20 && screen | grep -qF "mode auto"; then
+    pass "Guardrails policy shown" "$(screen | grep -m1 -o 'mode auto.*' | cut -c1-72)"
+else
+    fail "Guardrails policy shown" "/guardrails did not report the active mode"
+    fail_screen
+fi
+if screen | grep -qF "sandbox:"; then
+    pass "Guardrails sandbox reported" "$(screen | grep -m1 -o 'sandbox:.*' | cut -c1-72)"
+else
+    fail "Guardrails sandbox reported" "the sandbox status line is missing"
+fi
+
+# Explaining is the honest way to prove enforcement without executing anything.
+type_text "/guardrails explain rm -rf /"
+press_enter
+if wait_for "delete.critical" 20; then
+    pass "Denied command explained" "rm -rf / is refused by delete.critical"
+else
+    fail "Denied command explained" "no deny for rm -rf /"
+    fail_screen
+fi
+
+type_text "/guardrails explain cat .env"
+press_enter
+if wait_for "deny:sensitive" 20 || screen | grep -qF "sensitive"; then
+    pass "Sensitive file explained" "reading .env is refused"
+else
+    fail "Sensitive file explained" "no sensitive deny for .env"
+    fail_screen
+fi
+
+type_text "/guardrails explain cat Cargo.toml"
+press_enter
+if wait_for "mode auto · allow" 20; then
+    pass "Allowed command explained" "reading Cargo.toml is allowed"
+else
+    fail "Allowed command explained" "reading Cargo.toml was not allowed"
+    fail_screen
+fi
+
+# The ask path, without needing a live prompt: the decision itself is visible.
+type_text "/guardrails explain echo x > /tmp/e2e-outside.txt"
+press_enter
+if wait_for "mode auto · ask" 20; then
+    pass "Approval decision explained" "a write outside the workspace asks first"
+else
+    fail "Approval decision explained" "no ask for a write outside the workspace"
+    fail_screen
+fi
+
+note "Switching the security mode"
+type_text "/guardrails mode plan"
+press_enter
+if wait_for "mode set to `plan`" 20; then
+    pass "Mode switch" "plan selected for the session"
+else
+    fail "Mode switch" "/guardrails mode plan did not confirm"
+    fail_screen
+fi
+type_text "/guardrails explain touch new-file.txt"
+press_enter
+if wait_for "write.workspace" 20; then
+    pass "Plan mode refuses writes" "touch is refused in plan mode"
+else
+    fail "Plan mode refuses writes" "no write refusal in plan mode"
+    fail_screen
+fi
+type_text "/guardrails mode auto"
+press_enter
+if wait_for "mode set to `auto`" 20; then
+    pass "Mode restored" "auto selected again"
+else
+    fail "Mode restored" "/guardrails mode auto did not confirm"
     fail_screen
 fi
 
@@ -430,7 +534,8 @@ fi
 # The reload recomposes the tool set; a second command proves it still runs.
 note "Running a command after the reload"
 wait_idle 30
-RELOAD_PROOF="$WORK/reload-proof.txt"
+# Inside the workspace: an outside write is refused (or asks) by the policy.
+RELOAD_PROOF="$ROOT/target/e2e-reload-proof.txt"
 rm -f "$RELOAD_PROOF"
 type_text "You must call the bash tool, not answer from memory. Run exactly: echo survived-the-reload > $RELOAD_PROOF; echo \$((765432+1))"
 press_enter
@@ -487,11 +592,53 @@ note "Listing the command surface"
 wait_idle 30
 type_text "/help"
 press_enter
+if ! wait_for "/context" 20; then
+    # A notice block can be cut by the viewport on a busy transcript; ask again.
+    type_text "/help"
+    press_enter
+fi
 if wait_for "/context" 20 && screen | grep -qF "/context"; then
     pass "Command registry" "/help lists the runtime's commands, /context included"
 else
     fail "Command registry" "/help did not list the registered commands"
     fail_screen
+fi
+
+note "Compacting the conversation"
+wait_settled 90
+type_text "/compact keep the test markers"
+press_enter
+if wait_for "compacted" 180; then
+    pass "Context compaction" "$(screen | grep -m1 'compacted ' | tr -s ' ' | cut -c1-90)"
+else
+    fail "Context compaction" "/compact did not report a summary"
+    fail_screen
+fi
+wait_run 60
+
+note "Checking that the compacted context is what gets sent"
+send_key "Ctrl u"
+type_text "/context"
+press_enter
+if wait_for "request written to" 30; then
+    DUMP="$(sed -n 's/.*request written to \([^ ]*\).*/\1/p' "$WORK/screen.txt" 2>/dev/null | tail -1)"
+    if [[ -n "$DUMP" && -f "$DUMP" ]] && grep -q 'compaction-summary' "$DUMP"; then
+        pass "Compacted request dump" "the request carries the summary instead of the covered messages"
+    else
+        fail "Compacted request dump" "the dump has no compaction summary"
+        fail_screen
+    fi
+else
+    fail "Compacted request dump" "/context did not report a file"
+    fail_screen
+fi
+
+note "Checking that the session was persisted"
+SESSION_FILE="$(ls "$WORK"/sessions/e2e-$$/session.json 2>/dev/null | head -1)"
+if [[ -n "$SESSION_FILE" && -f "$SESSION_FILE" ]] && grep -q '"compaction"' "$SESSION_FILE" && grep -q '"messages"' "$SESSION_FILE"; then
+    pass "Session persisted" "$(basename "$(dirname "$SESSION_FILE")")/session.json holds the transcript and its checkpoint"
+else
+    fail "Session persisted" "no session file with a checkpoint under $WORK/sessions"
 fi
 
 note "Dumping what is sent to the model"

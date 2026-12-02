@@ -10,10 +10,12 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use harness_api::{
-    AgentEvent, AgentHooks, AgentSnapshot, AssistantMessage, CompletionRequest, ExtensionEvent,
-    HarnessError, HarnessEvent, Message, ModelInfo, ProviderEvent, QueueMode, QueueSnapshot,
-    RunEndReason, RunId, StopReason, SystemMessage, ThinkingLevel, Tool, ToolCall, ToolDeclaration,
-    ToolResultMessage, TurnContext, TurnDecision,
+    AgentEvent, AgentHooks, AgentSnapshot, AssistantMessage, CompactionCheckpoint,
+    CompactionConfig, CompactionError, CompactionOutcome, CompactionReason, CompactionState,
+    CompletionRequest, ContextBudget, ExtensionEvent, HarnessError, HarnessEvent, Message,
+    ModelInfo, ProviderEvent, QueueMode, QueueSnapshot, RunEndReason, RunId, StopReason,
+    SystemMessage, ThinkingLevel, Tool, ToolCall, ToolDeclaration, ToolResultMessage, TurnContext,
+    TurnDecision, estimate_tokens, is_context_overflow_text,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -21,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event_bus::EventBus;
 use crate::extension::ExtensionHost;
+use crate::policy::PolicyGate;
 use crate::queue::PendingQueue;
 use crate::registry::ProviderRegistry;
 use crate::state::{AgentState, declared_tools};
@@ -82,7 +85,6 @@ struct RunState {
 }
 
 /// The agent runtime.
-#[derive(Debug)]
 pub struct Agent {
     state: Mutex<AgentState>,
     bus: Arc<EventBus>,
@@ -96,12 +98,35 @@ pub struct Agent {
     extensions: Arc<ExtensionHost>,
     /// Skills, when the harness has a skill subsystem.
     skills: Mutex<Option<Arc<crate::skills::SkillRuntime>>>,
+    /// The interaction surface handed to hooks and tools, so a policy can ask
+    /// the user without knowing which interface answers.
+    interactions: Mutex<Option<Arc<dyn harness_api::InteractionHost>>>,
+    /// The mandatory tool-call gateway. Set after extensions register their
+    /// policies, refreshed on reload.
+    policy: Mutex<Option<Arc<PolicyGate>>>,
+    /// Compaction behaviour and thresholds.
+    compaction: CompactionConfig,
+    /// Held for the duration of one compaction, so two never interleave.
+    compaction_lock: tokio::sync::Mutex<()>,
+    /// Where the transcript and its checkpoint are persisted, when configured.
+    session: Mutex<Option<crate::session::SessionStore>>,
 }
 
 #[async_trait::async_trait]
 impl EmitSink for Agent {
     async fn emit(&self, event: AgentEvent) {
         Agent::dispatch(self, event).await;
+    }
+}
+
+impl std::fmt::Debug for Agent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agent")
+            .field("state", &self.state)
+            .field("hooks", &self.hooks)
+            .field("settings", &self.settings)
+            .field("interactions", &self.interactions().is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -118,6 +143,7 @@ impl Agent {
         settings: RuntimeSettings,
         steering_mode: QueueMode,
         follow_up_mode: QueueMode,
+        compaction: CompactionConfig,
     ) -> Arc<Self> {
         let (idle, _) = watch::channel(false);
         Arc::new(Self {
@@ -132,6 +158,11 @@ impl Agent {
             idle,
             extensions,
             skills: Mutex::new(None),
+            interactions: Mutex::new(None),
+            policy: Mutex::new(None),
+            compaction: compaction.sanitized(),
+            compaction_lock: tokio::sync::Mutex::new(()),
+            session: Mutex::new(None),
         })
     }
 
@@ -163,6 +194,447 @@ impl Agent {
             .skills
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runtime);
+    }
+
+    /// Attaches the interaction surface for hooks and tools.
+    pub fn set_interactions(&self, interactions: Arc<dyn harness_api::InteractionHost>) {
+        *self
+            .interactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(interactions);
+    }
+
+    /// The interaction surface, when the harness has one.
+    #[must_use]
+    pub fn interactions(&self) -> Option<Arc<dyn harness_api::InteractionHost>> {
+        self.interactions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches the tool-call policy gateway.
+    pub fn set_policy(&self, policy: Arc<PolicyGate>) {
+        *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
+    }
+
+    /// The tool-call policy gateway, when one was attached.
+    #[must_use]
+    pub fn policy(&self) -> Option<Arc<PolicyGate>> {
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    // ------------------------------------------------------- compaction
+
+    /// The compaction configuration in force.
+    #[must_use]
+    pub fn compaction_config(&self) -> &CompactionConfig {
+        &self.compaction
+    }
+
+    /// Attaches the session store compaction checkpoints are persisted to.
+    pub fn set_session_store(&self, store: crate::session::SessionStore) {
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+    }
+
+    /// Restores a persisted session.
+    ///
+    /// The leading system message of the live state wins: project instructions,
+    /// the tool loadout and the skill menu may have changed since the file was
+    /// written, and a resumed session must see the prompt that is current now.
+    /// Everything after it comes from the file. A checkpoint whose range no
+    /// longer fits the transcript is dropped rather than applied.
+    pub fn restore_session(&self, file: &crate::session::SessionFile) -> usize {
+        let mut state = self.lock_state();
+        let start = usize::from(matches!(file.messages.first(), Some(Message::System(_))));
+        let leading = state.messages.first().cloned();
+        let mut restored: Vec<Message> = leading.into_iter().collect();
+        restored.extend(file.messages[start..].iter().cloned());
+        if restored.len() < 2 {
+            return 0;
+        }
+        let checkpoint = file.compaction.clone().filter(|checkpoint| {
+            checkpoint.covered_messages > 0 && 1 + checkpoint.covered_messages < restored.len()
+        });
+        state.messages = Arc::new(restored);
+        state.compaction = checkpoint;
+        state.last_context_tokens = None;
+        state.messages.len()
+    }
+
+    /// Context pressure of the next request, when the model publishes a window.
+    #[must_use]
+    pub fn context_budget(&self) -> Option<ContextBudget> {
+        let state = self.lock_state();
+        state.context_budget(&self.compaction)
+    }
+
+    /// The active checkpoint, projected for snapshots.
+    #[must_use]
+    pub fn compaction_state(&self) -> Option<CompactionState> {
+        let state = self.lock_state();
+        state
+            .compaction
+            .as_ref()
+            .map(|checkpoint| CompactionState::of(checkpoint, state.messages.len()))
+    }
+
+    /// Writes the transcript and its checkpoint, when a store is configured.
+    pub fn save_session(&self) -> Result<Option<std::path::PathBuf>, String> {
+        let store = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(store) = store else {
+            return Ok(None);
+        };
+        let (messages, compaction, model) = {
+            let state = self.lock_state();
+            (
+                state.messages.to_vec(),
+                state.compaction.clone(),
+                state.model.as_ref().map(|model| model.id.clone()),
+            )
+        };
+        let file = crate::session::SessionFile::new(
+            self.settings
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "session".to_string()),
+            messages,
+            compaction,
+            model,
+        );
+        store.save(&file)?;
+        Ok(Some(store.root().to_path_buf()))
+    }
+
+    /// Reclaims context space by summarizing the older part of the transcript.
+    ///
+    /// `Manual` runs even when automatic compaction is switched off, because the
+    /// user asked for it; `Automatic` and `Overflow` respect the switch. The
+    /// transcript itself is never modified: only the checkpoint changes, so the
+    /// original history stays resumable and inspectable.
+    pub async fn compact(
+        &self,
+        reason: CompactionReason,
+        focus: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<CompactionOutcome, HarnessError> {
+        let result = self.compact_inner(reason, focus, cancel).await;
+        if let Err(error) = &result {
+            self.dispatch(AgentEvent::CompactionFailed {
+                reason,
+                error: error.to_string(),
+            })
+            .await;
+        }
+        result
+    }
+
+    async fn compact_inner(
+        &self,
+        reason: CompactionReason,
+        focus: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<CompactionOutcome, HarnessError> {
+        let _guard = self
+            .compaction_lock
+            .try_lock()
+            .map_err(|_| CompactionError::Busy)?;
+        let config = self.compaction.clone();
+        if !config.enabled && reason != CompactionReason::Manual {
+            return Err(CompactionError::Disabled.into());
+        }
+        let (messages, model, previous, tools) = {
+            let state = self.lock_state();
+            if reason == CompactionReason::Manual && state.is_streaming {
+                // `/compact` while a run is active would summarize a transcript
+                // that is still growing; the user waits for the run instead.
+                return Err(CompactionError::Busy.into());
+            }
+            (
+                state.messages.clone(),
+                state.model.clone(),
+                state.compaction.clone(),
+                state.declarations(),
+            )
+        };
+        let model = model.ok_or_else(|| {
+            CompactionError::NoModel("no model is selected for this session".to_string())
+        })?;
+        let plan = crate::compaction::plan(&config, &model, &messages, previous.as_ref())
+            .ok_or(CompactionError::NothingToCompact)?;
+        let generation = previous
+            .as_ref()
+            .map_or(1, |checkpoint| checkpoint.generation + 1);
+        self.dispatch(AgentEvent::CompactionStart {
+            reason,
+            generation,
+            messages: plan.covered_messages,
+        })
+        .await;
+
+        let started = Instant::now();
+        let request = crate::compaction::summary_request(
+            &config,
+            &model,
+            &messages,
+            &plan,
+            previous.as_ref(),
+            focus.as_deref(),
+            self.settings.session_id.clone(),
+        );
+        let (raw, usage) = self.summarize(request, cancel).await?;
+        let summary = crate::compaction::validate_summary(&config, &raw)?;
+
+        // The projection after this checkpoint, so the reported and displayed
+        // context figure is the one the next request will actually use.
+        let mut projected: Vec<Message> = Vec::with_capacity(messages.len());
+        if let Some(system) = messages.first() {
+            projected.push(system.clone());
+        }
+        projected.push(
+            CompactionCheckpoint {
+                generation,
+                summary: summary.clone(),
+                covered_messages: plan.covered_messages,
+                created_at: u64::try_from(harness_api::now_millis()).unwrap_or(0),
+                model: None,
+                tokens_before: None,
+                tokens_after: None,
+                estimated: true,
+                focus: None,
+            }
+            .summary_message(),
+        );
+        projected.extend_from_slice(&messages[plan.keep_from..]);
+        let tokens_after = estimate_tokens(&projected, &tools);
+
+        let checkpoint = CompactionCheckpoint {
+            generation,
+            summary,
+            covered_messages: plan.covered_messages,
+            created_at: u64::try_from(harness_api::now_millis()).unwrap_or(0),
+            model: Some(model.id.clone()),
+            tokens_before: Some(plan.tokens_before),
+            tokens_after: Some(tokens_after),
+            estimated: true,
+            focus: focus.clone(),
+        };
+
+        // Persist first: a compaction that cannot be written must not report
+        // success, and the in-memory context stays on its previous checkpoint.
+        if let Some(store) = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            let file = crate::session::SessionFile::new(
+                self.settings
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| "session".to_string()),
+                (*messages).clone(),
+                Some(checkpoint.clone()),
+                Some(model.id.clone()),
+            );
+            store.save(&file).map_err(CompactionError::Storage)?;
+        }
+
+        {
+            let mut state = self.lock_state();
+            if 1 + checkpoint.covered_messages >= state.messages.len() {
+                return Err(CompactionError::Stale(
+                    "the transcript shrank while the summary was generated".to_string(),
+                )
+                .into());
+            }
+            state.set_compaction(checkpoint.clone(), tokens_after);
+            let cost = state
+                .model
+                .as_ref()
+                .and_then(|model| model.estimate_cost(&usage));
+            state.usage.add(&usage, cost);
+        }
+
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.dispatch(AgentEvent::CompactionEnd {
+            reason,
+            checkpoint: Arc::new(checkpoint.clone()),
+            messages_compacted: plan.covered_messages,
+            messages_kept: messages.len() - plan.keep_from,
+            tokens_after: Some(tokens_after),
+            duration_ms,
+        })
+        .await;
+        Ok(CompactionOutcome {
+            checkpoint,
+            messages_compacted: plan.covered_messages,
+            messages_kept: messages.len() - plan.keep_from,
+            tokens_before: Some(plan.tokens_before),
+            tokens_after: Some(tokens_after),
+            estimated: true,
+            duration_ms,
+            reason,
+        })
+    }
+
+    /// Runs the summarization request and returns its text and usage.
+    async fn summarize(
+        &self,
+        request: CompletionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(String, harness_api::Usage), HarnessError> {
+        use futures::StreamExt as _;
+        let mut stream = self
+            .registry
+            .stream(request, cancel.clone())
+            .await
+            .map_err(|error| CompactionError::Provider(error.to_string()))?;
+        let mut text = String::new();
+        let mut usage = harness_api::Usage::default();
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(CompactionError::Provider("cancelled".to_string()).into());
+                }
+                next = stream.next() => next,
+            };
+            let Some(event) = event else { break };
+            match event {
+                ProviderEvent::Done { message } => {
+                    if text.trim().is_empty() {
+                        text = message.text_content();
+                    }
+                    usage = message.usage;
+                    break;
+                }
+                ProviderEvent::Error { message } => {
+                    let error = message
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "the summarizer failed".to_string());
+                    return Err(CompactionError::Provider(error).into());
+                }
+                _ => {}
+            }
+        }
+        if text.trim().is_empty() {
+            return Err(CompactionError::EmptySummary.into());
+        }
+        Ok((text, usage))
+    }
+
+    /// Compacts before a request when the context reached the threshold.
+    pub async fn maybe_auto_compact(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<CompactionOutcome> {
+        if !self.compaction.enabled || cancel.is_cancelled() {
+            return None;
+        }
+        let budget = self.context_budget()?;
+        if !budget.over_threshold(&self.compaction) {
+            return None;
+        }
+        tracing::info!(
+            tokens = budget.tokens,
+            limit = budget.input_limit,
+            percent = budget.percent,
+            "context threshold reached; compacting before the next request"
+        );
+        match self
+            .compact(CompactionReason::Automatic, None, cancel)
+            .await
+        {
+            Ok(outcome) => Some(outcome),
+            Err(error) => {
+                tracing::warn!(%error, "automatic compaction failed; sending the full context");
+                None
+            }
+        }
+    }
+
+    /// Sends one request, compacting and retrying once on an explicit overflow.
+    async fn stream_assistant_response(
+        self: &Arc<Self>,
+        run: &mut RunState,
+        transcript: &mut Vec<Message>,
+        new_messages: &mut Vec<Message>,
+    ) -> Result<Arc<AssistantMessage>, HarnessError> {
+        let first = self.request_once(run, transcript, new_messages).await?;
+        if !first.is_failure() {
+            return Ok(first);
+        }
+        let text = first.error_message.clone().unwrap_or_default();
+        if !self.compaction.enabled
+            || !is_context_overflow_text(&text)
+            || run.cancel.is_cancelled()
+            || self.compaction_lock.try_lock().is_err()
+            || transcript.len() < 3
+        {
+            return Ok(first);
+        }
+        tracing::info!("the provider reported a context overflow; compacting and retrying once");
+        self.discard_message(transcript, new_messages, &first);
+        if let Err(error) = self
+            .compact(CompactionReason::Overflow, None, &run.cancel)
+            .await
+        {
+            // Compaction failed: the original failure is what the user gets.
+            tracing::warn!(%error, "overflow recovery could not compact");
+            self.restore_message(transcript, new_messages, first.clone())
+                .await;
+            return Ok(first);
+        }
+        self.request_once(run, transcript, new_messages).await
+    }
+
+    /// Removes a message that was appended by a failed attempt.
+    fn discard_message(
+        &self,
+        transcript: &mut Vec<Message>,
+        new_messages: &mut Vec<Message>,
+        message: &Arc<AssistantMessage>,
+    ) {
+        let target = Message::Assistant((**message).clone());
+        if transcript.last().is_some_and(|last| *last == target) {
+            transcript.pop();
+        }
+        if new_messages.last().is_some_and(|last| *last == target) {
+            new_messages.pop();
+        }
+        let mut state = self.lock_state();
+        if state.messages.last().is_some_and(|last| *last == target) {
+            Arc::make_mut(&mut state.messages).pop();
+        }
+        drop(state);
+    }
+
+    /// Puts a discarded failure message back when recovery gave up.
+    async fn restore_message(
+        &self,
+        transcript: &mut Vec<Message>,
+        new_messages: &mut Vec<Message>,
+        message: Arc<AssistantMessage>,
+    ) {
+        let restored = Message::Assistant((*message).clone());
+        transcript.push(restored.clone());
+        new_messages.push(restored.clone());
+        emit_message(self, restored).await;
     }
 
     /// The skill subsystem, when one is attached.
@@ -288,6 +760,9 @@ impl Agent {
             AgentEvent::AgentEnd { .. } => {
                 state.streaming_message = None;
             }
+            AgentEvent::CompactionEnd { checkpoint, .. } => {
+                state.compaction = Some((**checkpoint).clone());
+            }
             AgentEvent::TurnStart { turn_index } => {
                 state.turn_index = *turn_index;
             }
@@ -335,7 +810,11 @@ impl Agent {
                     },
                 );
             }
-            AgentEvent::ToolExecutionUpdate { .. } => {}
+            // A failed compaction is reported as an event, not as a failed run:
+            // the turn that triggered it still proceeds on the full context.
+            AgentEvent::ToolExecutionUpdate { .. }
+            | AgentEvent::CompactionStart { .. }
+            | AgentEvent::CompactionFailed { .. } => {}
             AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
                 state.pending_tool_calls.remove(tool_call_id);
             }
@@ -558,6 +1037,9 @@ impl Agent {
             state.pending_tool_calls.clear();
             state.run_id = None;
         }
+        if let Err(error) = self.save_session() {
+            tracing::warn!(%error, "session not persisted");
+        }
         *self
             .active
             .lock()
@@ -766,6 +1248,14 @@ impl Agent {
 
                 if !calls.is_empty() {
                     let tools: Vec<Arc<dyn Tool>> = self.lock_state().tools.clone();
+                    let policy = self.policy();
+                    // Tools resolve a call's directory against the session's
+                    // workspace, not the process cwd: a resumed session may have
+                    // been started somewhere else.
+                    let working_dir = policy.as_ref().map_or_else(
+                        || std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                        |gate| gate.context().working_dir.clone(),
+                    );
                     let context = ToolRunContext {
                         tools: &tools,
                         hooks: &self.hooks,
@@ -773,6 +1263,9 @@ impl Agent {
                         emit: Arc::clone(self) as Arc<dyn EmitSink>,
                         assistant: message.clone(),
                         transcript: Arc::new(transcript.clone()),
+                        interactions: self.interactions(),
+                        policy: policy.as_deref(),
+                        working_dir: &working_dir,
                     };
                     // A "length" stop means the output was cut off, so every tool
                     // call may carry truncated arguments: fail them all.
@@ -853,19 +1346,28 @@ impl Agent {
         Ok(reason)
     }
 
-    async fn stream_assistant_response(
+    /// Sends exactly one request; the failure it returns is part of the
+    /// transcript, so a caller decides whether to keep it.
+    async fn request_once(
         self: &Arc<Self>,
         run: &mut RunState,
         transcript: &mut Vec<Message>,
         new_messages: &mut Vec<Message>,
     ) -> Result<Arc<AssistantMessage>, HarnessError> {
-        let (tools, thinking_level) = {
+        // The threshold is checked here, at the one boundary where the previous
+        // turn is complete: never mid-tool-call, never mid-stream.
+        self.maybe_auto_compact(&run.cancel).await;
+        let (tools, thinking_level, messages) = {
             let state = self.lock_state();
-            (state.declarations(), state.thinking_level)
+            (
+                state.declarations(),
+                state.thinking_level,
+                state.project_messages(transcript),
+            )
         };
         let request = CompletionRequest {
             model: run.model.clone(),
-            messages: transcript.clone(),
+            messages,
             tools,
             thinking_level,
             max_output_tokens: run.max_output_tokens,

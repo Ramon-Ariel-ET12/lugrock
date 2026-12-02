@@ -78,7 +78,7 @@ async fn initial_state_seeds_prompt_tools_and_default_model() {
 async fn model_selection_goes_through_the_registry() {
     let ready = start(vec![], |_| {}).await;
     let models = ready.handle.models().await;
-    assert_eq!(models.len(), 2, "both catalog models are visible");
+    assert_eq!(models.len(), 3, "every catalog model is visible");
 
     let selected = ready
         .handle

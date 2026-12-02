@@ -40,6 +40,9 @@ pub enum CapabilityKind {
     Skills,
     /// Slash commands a frontend can run.
     Commands,
+    /// Tool-call policies: the mandatory security gateway every tool call
+    /// passes before it executes.
+    Policy,
     /// Persistence backends (reserved).
     Storage,
     /// Context providers (reserved).
@@ -58,6 +61,7 @@ impl fmt::Display for CapabilityKind {
             Self::Tools => "tools",
             Self::Skills => "skills",
             Self::Commands => "commands",
+            Self::Policy => "policy",
             Self::Storage => "storage",
             Self::Context => "context",
             Self::Middleware => "middleware",
@@ -242,6 +246,8 @@ pub enum Capability {
     Skill(Arc<dyn crate::skills::SkillProvider>),
     /// A slash command.
     Command(Arc<dyn crate::commands::Command>),
+    /// A tool-call policy, consulted for every tool invocation.
+    Policy(Arc<dyn crate::policy::ToolPolicy>),
 }
 
 impl fmt::Debug for Capability {
@@ -264,6 +270,7 @@ impl fmt::Debug for Capability {
                 .debug_tuple("Command")
                 .field(&command.descriptor().name)
                 .finish(),
+            Self::Policy(policy) => f.debug_tuple("Policy").field(&policy.id()).finish(),
         }
     }
 }
@@ -278,6 +285,7 @@ impl Capability {
             Self::Tool(_) => CapabilityKind::Tools,
             Self::Skill(_) => CapabilityKind::Skills,
             Self::Command(_) => CapabilityKind::Commands,
+            Self::Policy(_) => CapabilityKind::Policy,
         }
     }
 }
@@ -327,6 +335,20 @@ pub trait ExtensionRegistrar: Send + Sync {
         Err(ExtensionError::Registration(format!(
             "this registrar does not accept commands (`{}`)",
             command.descriptor().name
+        )))
+    }
+    /// Registers a tool-call policy.
+    ///
+    /// Policies are additive: every registered policy evaluates every tool call
+    /// and the strictest decision wins, so registering one never removes
+    /// another. Their ids share one namespace.
+    fn register_policy(
+        &self,
+        policy: Arc<dyn crate::policy::ToolPolicy>,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Registration(format!(
+            "this registrar does not accept policies (`{}`)",
+            policy.id()
         )))
     }
     /// Registers any capability.
@@ -405,6 +427,14 @@ impl ExtensionContext {
         self.registrar.register_command(command)
     }
 
+    /// Registers a tool-call policy.
+    pub fn register_policy(
+        &self,
+        policy: Arc<dyn crate::policy::ToolPolicy>,
+    ) -> Result<(), ExtensionError> {
+        self.registrar.register_policy(policy)
+    }
+
     /// Registers any other capability.
     pub fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         self.registrar.register_capability(capability)
@@ -436,6 +466,54 @@ pub struct FrontendManifest {
     pub id: String,
     /// Display name.
     pub name: String,
+    /// Interaction kinds this frontend can present.
+    ///
+    /// The runtime refuses a request whose kind no attached frontend declares,
+    /// instead of waiting for an answer that cannot come. A frontend that
+    /// declares nothing can still run: it just cannot be asked anything.
+    #[serde(default)]
+    pub interactions: Vec<crate::interaction::InteractionKind>,
+}
+
+impl FrontendManifest {
+    /// A frontend that presents no interactions.
+    #[must_use]
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            interactions: Vec::new(),
+        }
+    }
+
+    /// Declares one interaction kind.
+    #[must_use]
+    pub fn with_interaction(mut self, kind: crate::interaction::InteractionKind) -> Self {
+        if !self.interactions.contains(&kind) {
+            self.interactions.push(kind);
+        }
+        self
+    }
+
+    /// Declares several interaction kinds.
+    #[must_use]
+    pub fn with_interactions(
+        mut self,
+        kinds: impl IntoIterator<Item = crate::interaction::InteractionKind>,
+    ) -> Self {
+        for kind in kinds {
+            if !self.interactions.contains(&kind) {
+                self.interactions.push(kind);
+            }
+        }
+        self
+    }
+
+    /// True when this frontend declared it can present `kind`.
+    #[must_use]
+    pub fn supports(&self, kind: crate::interaction::InteractionKind) -> bool {
+        self.interactions.contains(&kind)
+    }
 }
 
 /// A user interface driven by the harness public API.
@@ -456,8 +534,13 @@ pub trait Frontend: Send + Sync {
 ///
 /// There is deliberately no accessor for runtime internals, no way to mutate
 /// transcript state directly, and no handle to tasks or queues.
+///
+/// The interaction half comes from [`crate::interaction::InteractionHost`]: a
+/// frontend answers the requests the runtime routes to it, and can also ask — a
+/// frontend that opens a picker of its own uses the same contract instead of a
+/// private dialog.
 #[async_trait]
-pub trait FrontendApi: Send + Sync {
+pub trait FrontendApi: crate::interaction::InteractionHost {
     /// Current state snapshot.
     fn snapshot(&self) -> AgentSnapshot;
 
@@ -577,6 +660,38 @@ pub trait FrontendApi: Send + Sync {
     /// The skills marketplace, when the composition layer provided one.
     fn marketplace(&self) -> Option<crate::marketplace::SharedMarketplace> {
         None
+    }
+
+    /// Context pressure of the next request, when the model publishes a window.
+    ///
+    /// The figure is a local estimate of the projected transcript, not a
+    /// cumulative token count: it is what the next request would send.
+    fn context_budget(&self) -> Option<crate::compaction::ContextBudget> {
+        None
+    }
+
+    /// The active compaction checkpoint, when older turns were summarized.
+    fn compaction(&self) -> Option<crate::compaction::CompactionState> {
+        None
+    }
+
+    /// Reclaims context space by summarizing the older part of the conversation.
+    ///
+    /// `focus` is optional guidance for the summary (`/compact focus on …`).
+    /// Automatic and overflow compaction are configured by the composition layer;
+    /// this entry point is the user's explicit request.
+    async fn compact(
+        &self,
+        _focus: Option<String>,
+    ) -> Result<crate::compaction::CompactionOutcome, HarnessError> {
+        Err(HarnessError::Compaction(
+            crate::compaction::CompactionError::Disabled,
+        ))
+    }
+
+    /// Writes the session now, when a store is configured.
+    async fn save_session(&self) -> Result<Option<std::path::PathBuf>, HarnessError> {
+        Ok(None)
     }
 
     /// Every slash command a frontend may run, in registration order.

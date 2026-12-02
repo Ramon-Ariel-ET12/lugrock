@@ -216,8 +216,16 @@ async fn a_harness_without_tools_has_no_tools_section() {
             _ => None,
         })
         .flatten()
-        .count();
-    assert_eq!(sections, 0, "nothing to say, so nothing is said");
+        .collect::<Vec<_>>();
+    assert!(
+        !sections.iter().any(|(name, _)| name.as_str() == "tools"),
+        "no tools, no tools section: {sections:?}"
+    );
+    assert_eq!(
+        sections.len(),
+        1,
+        "the runtime still names the workspace: {sections:?}"
+    );
 }
 
 #[tokio::test]

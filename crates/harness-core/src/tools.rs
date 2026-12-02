@@ -7,11 +7,14 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::FutureExt;
 use harness_api::{
-    AgentEvent, AgentHooks, AssistantMessage, BeforeToolCallResult, Message, Tool, ToolCall,
-    ToolCallContext, ToolExecutionMode, ToolResult, ToolResultMessage, ToolUpdateSink,
+    AgentEvent, AgentHooks, AssistantMessage, BeforeToolCallResult, Message, SandboxSpec, Tool,
+    ToolCall, ToolCallContext, ToolExecutionMode, ToolRequest, ToolResult, ToolResultMessage,
+    ToolUpdateSink,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+use crate::policy::{GateOutcome, PolicyGate};
 
 /// Where the loop publishes events. Implemented by the runtime and by test
 /// harnesses that need to observe a loop without a full harness.
@@ -29,6 +32,8 @@ pub struct PreparedToolCall {
     pub tool: Arc<dyn Tool>,
     /// Validated arguments.
     pub args: Value,
+    /// The OS-level boundary the policy requires for this call, if any.
+    pub sandbox: Option<SandboxSpec>,
 }
 
 impl std::fmt::Debug for PreparedToolCall {
@@ -37,6 +42,10 @@ impl std::fmt::Debug for PreparedToolCall {
             .field("tool_call", &self.tool_call)
             .field("tool", &self.tool.descriptor().name)
             .field("args", &self.args)
+            .field(
+                "sandbox",
+                &self.sandbox.as_ref().map(|spec| spec.label.as_str()),
+            )
             .finish()
     }
 }
@@ -77,6 +86,16 @@ pub struct ToolRunContext<'a> {
     pub assistant: Arc<AssistantMessage>,
     /// Transcript at the time the batch starts.
     pub transcript: Arc<Vec<Message>>,
+    /// The interaction surface, when the harness has one.
+    pub interactions: Option<Arc<dyn harness_api::InteractionHost>>,
+    /// The mandatory security gateway, when the harness has one.
+    ///
+    /// It is consulted for every call on this path, before the tool runs. The
+    /// gateway being present is the normal case; its absence means the embedding
+    /// built no policy gate at all.
+    pub policy: Option<&'a PolicyGate>,
+    /// The session's working directory, handed to every tool call.
+    pub working_dir: &'a std::path::Path,
 }
 
 enum Preparation {
@@ -260,6 +279,7 @@ async fn prepare(ctx: &ToolRunContext<'_>, call: &ToolCall) -> Preparation {
             tool_call: call.clone(),
             args: call.arguments.clone(),
             messages: ctx.transcript.clone(),
+            interactions: ctx.interactions.clone(),
         };
         let decision = hook
             .before_tool_call(&hook_context, ctx.cancel.clone())
@@ -281,10 +301,31 @@ async fn prepare(ctx: &ToolRunContext<'_>, call: &ToolCall) -> Preparation {
         }
     }
 
+    // The security gateway runs after the hooks and before anything executes.
+    // A hook may block; it can never approve past the gateway.
+    let sandbox = if let Some(gate) = ctx.policy {
+        let request = ToolRequest::new(call.name.clone(), call.arguments.clone());
+        match gate
+            .check(&request, ctx.interactions.as_ref(), ctx.cancel)
+            .await
+        {
+            GateOutcome::Allow { sandbox, .. } => sandbox,
+            GateOutcome::Block { message, .. } => {
+                return Preparation::Immediate(ToolResult::error(message));
+            }
+        }
+    } else {
+        None
+    };
+    if ctx.cancel.is_cancelled() {
+        return Preparation::Immediate(ToolResult::error("Operation aborted"));
+    }
+
     Preparation::Prepared(PreparedToolCall {
         tool_call: call.clone(),
         tool,
         args: call.arguments.clone(),
+        sandbox,
     })
 }
 
@@ -323,6 +364,9 @@ async fn execute_prepared(
         args: prepared.args.clone(),
         cancel: ctx.cancel.clone(),
         on_update: sink,
+        interactions: ctx.interactions.clone(),
+        sandbox: prepared.sandbox.clone(),
+        working_dir: ctx.working_dir.to_path_buf(),
     };
     let executed = AssertUnwindSafe(prepared.tool.execute(call_context))
         .catch_unwind()

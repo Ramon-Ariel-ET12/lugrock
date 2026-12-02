@@ -40,7 +40,7 @@ async fn the_harness_registers_its_commands_for_every_frontend() {
     registered.sort();
     assert_eq!(
         registered,
-        vec!["context", "quit", "reload", "skills", "tools"]
+        vec!["compact", "context", "quit", "reload", "skills", "tools"]
     );
 
     let descriptors = harness.handle().commands();

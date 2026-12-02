@@ -181,6 +181,27 @@ pub struct ToolCallContext {
     pub cancel: CancellationToken,
     /// Partial-result sink, scoped to this call.
     pub on_update: ToolUpdateSink,
+    /// The interaction surface, for tools that ask the user (`ask_user`).
+    ///
+    /// `None` when the runtime has no interaction hub; a tool that needs an
+    /// answer must treat `None` as "cannot ask" and fail closed.
+    pub interactions: Option<Arc<dyn crate::interaction::InteractionHost>>,
+    /// The OS-level boundary the active policy requires for this call.
+    ///
+    /// A tool that spawns a process must apply it: spawn
+    /// `<launcher> <launcher_args…> -- <program> <args…>` instead of the
+    /// program directly, and report a launcher failure as an error result
+    /// rather than running unconstrained. `None` means the policy requires no
+    /// boundary; it never means "ignore the decision".
+    pub sandbox: Option<crate::policy::SandboxSpec>,
+    /// The session's working directory: the canonical workspace root the runtime
+    /// authorized for this run.
+    ///
+    /// A tool that spawns a process or resolves a relative path uses it when the
+    /// call names no directory of its own, so a session resumed from another
+    /// workspace operates there instead of in the directory the process happened
+    /// to start in.
+    pub working_dir: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for ToolCallContext {
@@ -189,6 +210,11 @@ impl std::fmt::Debug for ToolCallContext {
             .field("tool_call_id", &self.tool_call_id)
             .field("args", &self.args)
             .field("on_update", &self.on_update)
+            .field("interactions", &self.interactions.is_some())
+            .field(
+                "sandbox",
+                &self.sandbox.as_ref().map(|spec| spec.label.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }

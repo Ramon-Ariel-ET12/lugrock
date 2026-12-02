@@ -8,12 +8,16 @@
 #![forbid(unsafe_code)]
 
 pub mod commands;
+pub mod compaction;
 mod context_dump;
 mod event_bus;
 mod extension;
 mod harness;
+mod interaction;
+mod policy;
 mod queue;
 mod registry;
+pub mod session;
 pub mod skills;
 mod state;
 mod tools;
@@ -21,13 +25,20 @@ mod tools;
 #[path = "loop.rs"]
 mod agent_loop;
 
-pub use commands::{ContextCommand, ReloadCommand, SkillsCommand, ToolsCommand, builtin_commands};
+pub use commands::{
+    CompactCommand, ContextCommand, ReloadCommand, SkillsCommand, ToolsCommand, builtin_commands,
+};
+pub use compaction::{CompactionPlan, SUMMARY_INSTRUCTIONS, plan, summary_request};
 pub use context_dump::request_markdown;
 pub use event_bus::EventBus;
 pub use extension::{ExtensionHost, Registrar};
 pub use harness::{AgentHandle, DEFAULT_SYSTEM_PROMPT, Harness, HarnessBuilder, HarnessConfig};
+pub use harness_api::{ActiveSession, SessionMeta};
+pub use interaction::{InteractionHub, InteractionSupport};
+pub use policy::{GateOutcome, PolicyGate, SessionError, SessionWorkspace};
 pub use queue::PendingQueue;
 pub use registry::{ProviderRegistry, RegisteredProvider};
+pub use session::{SessionFile, SessionStore, is_active};
 pub use skills::{
     ChainedBeforeToolCall, SKILL_TOOL_NAME, SkillCaller, SkillConfig, SkillRuntime, SkillTool,
     SkillToolGuard,

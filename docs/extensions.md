@@ -50,7 +50,8 @@ context.cancel            cancelled when the harness shuts down
 context.register_provider(Arc<dyn Provider>)
 context.register_frontend(Arc<dyn Frontend>)
 context.register_tool(Arc<dyn Tool>)
-context.register_capability(Capability)   // forward-compatible slot
+context.register_policy(Arc<dyn ToolPolicy>)   // the security gateway
+context.register_capability(Capability)        // forward-compatible slot
 ```
 
 ## 2. Register it
@@ -182,7 +183,7 @@ The contract is deliberately small, because the runtime owns the hard parts:
   the wire `tools` array still answers "yes, I have bash" because of it, and a
   reload replaces the section instead of leaving stale guidance behind.
 
-`extensions/tool-bash/src/bash.rs` is the reference implementation: argument
+`extensions/guardrails/src/shell.rs` is the reference implementation: argument
 validation, a bounded head-and-tail output window, a timeout that kills the
 child, cancellation, and structured `details` (`exit_code`, `duration_ms`,
 `truncated`, `stdout_bytes`, `stderr_bytes`).
@@ -321,7 +322,7 @@ Do not test it through the core. Test the extension's own contracts:
 * frontend: implement `FrontendApi` as a mock runtime, feed snapshots and events,
   and render into `ratatui::backend::TestBackend`;
 * extension lifecycle: implement `ExtensionRegistrar` yourself and assert what
-  `initialize` registers (`extensions/tool-bash/src/lib.rs` does exactly this);
+  `initialize` registers (`extensions/guardrails/src/lib.rs` does exactly this);
 * tool: call `execute` with a `ToolCallContext` and assert the result, including
   cancellation, timeouts, and malformed arguments.
 
@@ -329,7 +330,44 @@ Do not test it through the core. Test the extension's own contracts:
 the `#[cfg(test)]` module in `extensions/agent-tui/src/lib.rs` are the reference
 implementations of those three patterns.
 
-## 6. Adding a new capability category later
+## 6. A policy: controlling tool calls
+
+A `ToolPolicy` is consulted for **every** tool call, on the one execution path,
+before the tool runs. It returns `allow`, `ask` (the runtime asks the user) or
+`deny`, and it can require an OS-level boundary by returning a `SandboxSpec` from
+`sandbox()`. `ask` is presented through the interaction contract, so a policy
+never renders anything; a missing answer is a refusal.
+
+```rust
+use async_trait::async_trait;
+use harness_api::{ExecutionContext, PolicyDecision, ToolPolicy, ToolRequest};
+
+#[derive(Debug)]
+struct NoWrites;
+
+#[async_trait]
+impl ToolPolicy for NoWrites {
+    fn id(&self) -> &str { "no-writes" }
+
+    async fn evaluate(&self, request: &ToolRequest, context: &ExecutionContext)
+        -> PolicyDecision
+    {
+        // Only an example: the real analyzer lives in `extensions/guardrails`.
+        if request.tool == "bash" && request.argument("command").is_some_and(|c| c.contains(">")) {
+            return PolicyDecision::deny("no-writes", "this policy refuses redirections");
+        }
+        let _ = context;   // session id, workspace root, scratch directory
+        PolicyDecision::Allow
+    }
+}
+```
+
+Registration is `context.register_policy(Arc::new(NoWrites))`. Several policies
+can be registered: the runtime takes the strictest decision, so a policy cannot
+loosen another one. A policy is the security boundary's *decision*, not its
+enforcement — see [guardrails.md](guardrails.md) for the OS-level half.
+
+## 7. Adding a new capability category later
 
 The registry stores a `Capability` enum (`#[non_exhaustive]`). Providers,
 frontends and tools are implementable today; storage backends, context

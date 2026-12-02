@@ -39,38 +39,45 @@ pub enum Action {
     Complete,
     /// Clear the input line.
     ClearInput,
+    /// `Ctrl+C`: clear the line, or quit when pressed twice in a row.
+    ClearOrQuit,
+    /// `Esc`: close a menu, interrupt a run, or open the session picker when
+    /// pressed twice in a row.
+    Escape,
+    /// `Alt+C`: copy the prompt line to the clipboard.
+    CopyInput,
+    /// Delete the word before the cursor.
+    DeleteWordBack,
+    /// Delete the word after the cursor.
+    DeleteWordForward,
+    /// Open the session picker.
+    OpenSessions,
     /// Nothing to do.
     None,
 }
 
 /// Maps a key event to an action.
 ///
-/// `running` selects the meaning of `Enter`-adjacent shortcuts: `Esc` and
-/// `Ctrl+C` abort a run, and `Ctrl+C` quits only when nothing is running, so a
-/// single key can never both abort and exit.
+/// The interface owns the ambiguous ones: `Esc` and `Ctrl+C` are single presses
+/// whose meaning depends on a second press and on whether a run is active, so
+/// they map to [`Action::Escape`] and [`Action::ClearOrQuit`] and the application
+/// decides.
 #[must_use]
-pub fn action_for(key: KeyEvent, running: bool) -> Action {
+pub fn action_for(key: KeyEvent, _running: bool) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
-        KeyCode::Char('c') if ctrl => {
-            if running {
-                Action::Abort
-            } else {
-                Action::Quit
-            }
-        }
+        KeyCode::Char('c') if alt => Action::CopyInput,
+        KeyCode::Char('c') if ctrl => Action::ClearOrQuit,
+        KeyCode::Char('w') | KeyCode::Backspace if ctrl => Action::DeleteWordBack,
+        KeyCode::Delete if ctrl => Action::DeleteWordForward,
         KeyCode::Char('q' | 'd') if ctrl => Action::Quit,
         KeyCode::Char('u') if ctrl => Action::ClearInput,
         KeyCode::Char('e') if ctrl => Action::ScrollToBottom,
+        KeyCode::Char('s') if ctrl => Action::OpenSessions,
         KeyCode::Char(character) => Action::Insert(character),
         KeyCode::Enter => Action::Submit,
-        KeyCode::Esc => {
-            if running {
-                Action::Abort
-            } else {
-                Action::None
-            }
-        }
+        KeyCode::Esc => Action::Escape,
         KeyCode::Backspace => Action::Backspace,
         KeyCode::Delete => Action::Delete,
         KeyCode::Left => Action::Left,
@@ -80,6 +87,10 @@ pub fn action_for(key: KeyEvent, running: bool) -> Action {
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Tab => Action::Complete,
+        // Everything else, arrows included, does nothing: in the alternate screen
+        // a terminal reports the mouse wheel as arrow keys, so arrow scrolling
+        // would make the wheel scroll the conversation behind an open completion
+        // list.
         _ => Action::None,
     }
 }
@@ -106,15 +117,34 @@ mod tests {
     }
 
     #[test]
-    fn escape_and_ctrl_c_abort_only_while_running() {
-        assert_eq!(action_for(key(KeyCode::Esc), true), Action::Abort);
-        assert_eq!(action_for(ctrl('c'), true), Action::Abort);
-        assert_eq!(action_for(key(KeyCode::Esc), false), Action::None);
+    fn escape_and_ctrl_c_are_decided_by_the_application() {
+        // One press means interrupt (Esc) or clear (Ctrl+C); the second press,
+        // within the window, means sessions or quit.
+        assert_eq!(action_for(key(KeyCode::Esc), true), Action::Escape);
+        assert_eq!(action_for(key(KeyCode::Esc), false), Action::Escape);
+        assert_eq!(action_for(ctrl('c'), true), Action::ClearOrQuit);
+        assert_eq!(action_for(ctrl('c'), false), Action::ClearOrQuit);
+    }
+
+    #[test]
+    fn word_edits_copy_and_sessions_have_their_own_keys() {
+        assert_eq!(action_for(ctrl('w'), false), Action::DeleteWordBack);
         assert_eq!(
-            action_for(ctrl('c'), false),
-            Action::Quit,
-            "ctrl+c exits when there is nothing to abort"
+            action_for(
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+                false
+            ),
+            Action::DeleteWordBack
         );
+        assert_eq!(
+            action_for(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL), false),
+            Action::DeleteWordForward
+        );
+        assert_eq!(
+            action_for(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), false),
+            Action::CopyInput
+        );
+        assert_eq!(action_for(ctrl('s'), false), Action::OpenSessions);
     }
 
     #[test]

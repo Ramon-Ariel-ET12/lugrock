@@ -1,5 +1,11 @@
 //! The `bash` tool: one shell command per call.
 //!
+//! It lives in the guardrails extension on purpose: the component that decides
+//! whether a command may run is the component that runs it. The runtime still
+//! enforces the decision first (the gateway runs before this tool), and the
+//! kernel boundary the policy computed arrives here as
+//! [`harness_api::ToolCallContext::sandbox`].
+//!
 //! Design decisions that a user of the tool should know:
 //!
 //! * **A failing command is an error result.** `is_error` is set when the exit
@@ -21,7 +27,9 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
-use harness_api::{Tool, ToolCallContext, ToolDescriptor, ToolExecutionMode, ToolResult};
+use harness_api::{
+    SandboxSpec, Tool, ToolCallContext, ToolDescriptor, ToolExecutionMode, ToolResult,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -268,15 +276,31 @@ async fn drain<R: AsyncRead + Unpin>(
 async fn run(
     args: &Args,
     config: &BashConfig,
+    sandbox: Option<&SandboxSpec>,
     cancel: &CancellationToken,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
     let head_limit = config.max_output_bytes * 3 / 5;
     let tail_limit = config.max_output_bytes - head_limit;
-    let mut command = Command::new(&config.shell);
+    // A policy that imposed an OS-level boundary hands it over as a launcher:
+    // the child runs `<launcher> <args…> -- shell -c command`, the launcher
+    // applies the restriction to itself and execs the shell. A launcher failure
+    // is reported, never traded for an unconstrained run.
+    let mut command = if let Some(spec) = sandbox {
+        let mut sandboxed = Command::new(&spec.launcher);
+        sandboxed
+            .args(&spec.launcher_args)
+            .arg("--")
+            .arg(&config.shell)
+            .arg("-c")
+            .arg(&args.command);
+        sandboxed
+    } else {
+        let mut plain = Command::new(&config.shell);
+        plain.arg("-c").arg(&args.command);
+        plain
+    };
     command
-        .arg("-c")
-        .arg(&args.command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -387,7 +411,10 @@ fn render(outcome: &Outcome, limit: usize) -> String {
 
     match outcome.exit_code {
         Some(0) => {}
-        Some(code) => text.push_str(&format!("\n[exit code {code}]")),
+        Some(code) => {
+            use std::fmt::Write as _;
+            let _ = write!(text, "\n[exit code {code}]");
+        }
         None => text.push_str("\n[terminated by signal]"),
     }
     text
@@ -465,8 +492,19 @@ impl Tool for BashTool {
             Ok(cwd) => cwd,
             Err(error) => return ToolResult::error(error),
         };
+        // A call with no directory runs in the session's workspace, not in
+        // whatever directory the harness process happened to start in.
+        if args.cwd.is_none() {
+            args.cwd = match validate_cwd(Some(ctx.working_dir.clone())) {
+                Ok(cwd) => cwd,
+                Err(error) => return ToolResult::error(error),
+            };
+        }
 
-        match run(&args, &self.config, &ctx.cancel).await {
+        let sandbox = ctx.sandbox.as_ref();
+        // Boxed because the child-process machinery inside `run` makes the
+        // future large; the lint is about stack pressure, not behaviour.
+        match Box::pin(run(&args, &self.config, sandbox, &ctx.cancel)).await {
             Ok(outcome) => {
                 let text = render(&outcome, self.config.max_output_bytes);
                 let is_error = outcome.exit_code != Some(0);
@@ -481,6 +519,7 @@ impl Tool for BashTool {
                         "stderr_bytes": outcome.stderr.total,
                         "truncated": outcome.stdout.elided() + outcome.stderr.elided() > 0,
                         "timed_out": false,
+                        "sandbox": sandbox.map(|spec| spec.label.clone()),
                     })),
                     is_error,
                     terminate: false,
@@ -493,6 +532,7 @@ impl Tool for BashTool {
                 result.details = Some(json!({
                     "command": args.command,
                     "aborted": aborted,
+                    "sandbox": sandbox.map(|spec| spec.label.clone()),
                 }));
                 result
             }
@@ -519,6 +559,11 @@ mod tests {
             args,
             cancel: CancellationToken::new(),
             on_update: ToolUpdateSink::noop(),
+            interactions: None,
+            sandbox: None,
+            // Tests keep the process directory as the session directory; the
+            // fallback itself has its own test.
+            working_dir: std::env::current_dir().unwrap_or_else(|_| "/".into()),
         }
     }
 
@@ -573,6 +618,36 @@ mod tests {
         let result = run_args(json!({"command": "true"})).await;
         assert!(!result.is_error);
         assert_eq!(result.text_content(), "(no output)");
+    }
+
+    #[tokio::test]
+    async fn the_session_directory_is_the_default() {
+        let dir = std::env::temp_dir();
+        let mut ctx = context(json!({"command": "pwd"}));
+        ctx.working_dir = dir.clone();
+        let result = tool().execute(ctx).await;
+        assert!(!result.is_error, "{}", result.text_content());
+        assert_eq!(
+            std::fs::canonicalize(result.text_content().trim()).ok(),
+            std::fs::canonicalize(&dir).ok()
+        );
+        assert_eq!(
+            result.details.expect("details")["cwd"],
+            dir.display().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_session_directory_is_reported_not_ignored() {
+        let mut ctx = context(json!({"command": "true"}));
+        ctx.working_dir = std::path::PathBuf::from("/nonexistent/own-harness-session");
+        let result = tool().execute(ctx).await;
+        assert!(result.is_error);
+        assert!(
+            result.text_content().contains("not usable"),
+            "{}",
+            result.text_content()
+        );
     }
 
     #[tokio::test]

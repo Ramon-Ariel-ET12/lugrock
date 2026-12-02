@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use harness_api::{
-    AccountCredits, AgentSnapshot, AgentStatus, ContextUsage, ExtensionState, Message, ModelInfo,
+    AccountCredits, AgentSnapshot, AgentStatus, CompactionCheckpoint, CompactionConfig,
+    CompactionState, ContextBudget, ContextUsage, ExtensionState, Message, ModelInfo,
     PendingToolCall, QueueSnapshot, RunId, SystemMessage, ThinkingLevel, Tool, ToolDeclaration,
-    ToolDescriptor, Usage, UsageTotals,
+    ToolDescriptor, Usage, UsageTotals, estimate_tokens, input_limit,
 };
 
 /// State owned by the runtime. Never handed out directly; callers see
@@ -40,6 +41,8 @@ pub struct AgentState {
     pub run_id: Option<RunId>,
     /// Cached account credits.
     pub credits: Option<AccountCredits>,
+    /// The compaction checkpoint in use, when older turns were summarized.
+    pub compaction: Option<CompactionCheckpoint>,
 }
 
 impl std::fmt::Debug for AgentState {
@@ -94,6 +97,7 @@ impl AgentState {
             turn_index: 0,
             run_id: None,
             credits: None,
+            compaction: None,
         }
     }
 
@@ -187,6 +191,10 @@ impl AgentState {
             queues,
             extensions,
             skills,
+            compaction: self
+                .compaction
+                .as_ref()
+                .map(|checkpoint| CompactionState::of(checkpoint, self.messages.len())),
         }
     }
 
@@ -203,6 +211,65 @@ impl AgentState {
         if usage.context_tokens() > 0 {
             self.last_context_tokens = Some(usage.context_tokens());
         }
+    }
+
+    /// The messages actually sent to the model.
+    ///
+    /// With a checkpoint, the covered prefix is replaced by its summary message;
+    /// the rest of the transcript is sent verbatim, so a message that arrived
+    /// while a summary was generated is kept. The stored transcript is never
+    /// modified by compaction.
+    #[must_use]
+    pub fn request_transcript(&self) -> Vec<Message> {
+        self.project_messages(&self.messages)
+    }
+
+    /// Projects one transcript through the active checkpoint.
+    #[must_use]
+    pub fn project_messages(&self, messages: &[Message]) -> Vec<Message> {
+        let Some(checkpoint) = &self.compaction else {
+            return messages.to_vec();
+        };
+        let covered = checkpoint.covered_messages;
+        if covered == 0 || 1 + covered >= messages.len() {
+            // Nothing to project, or the checkpoint covers messages this
+            // transcript does not have: send what is there.
+            return messages.to_vec();
+        }
+        let mut projected = Vec::with_capacity(messages.len() - covered);
+        if let Some(system) = messages.first() {
+            projected.push(system.clone());
+        }
+        projected.push(checkpoint.summary_message());
+        projected.extend_from_slice(&messages[1 + covered..]);
+        projected
+    }
+
+    /// Context pressure of the next request.
+    ///
+    /// The transcript is measured through the checkpoint, so the number reflects
+    /// what compaction already reclaimed. The figure is an estimate; a provider's
+    /// reported prompt tokens replace it after the next response.
+    #[must_use]
+    pub fn context_budget(&self, config: &CompactionConfig) -> Option<ContextBudget> {
+        let model = self.model.as_ref()?;
+        let limit = input_limit(model, config)?;
+        let projections = self.request_transcript();
+        let tokens = estimate_tokens(&projections, &self.declarations());
+        Some(ContextBudget {
+            window: model.context_window,
+            input_limit: limit,
+            tokens,
+            estimated: true,
+            #[allow(clippy::cast_precision_loss)]
+            percent: (tokens as f64 / limit as f64) * 100.0,
+        })
+    }
+
+    /// Installs a committed checkpoint and refreshes context accounting.
+    pub fn set_compaction(&mut self, checkpoint: CompactionCheckpoint, tokens_after: u64) {
+        self.compaction = Some(checkpoint);
+        self.last_context_tokens = Some(tokens_after);
     }
 
     /// Sets the executable tool set.

@@ -41,12 +41,18 @@ pub enum HarnessError {
     /// No command answers to that name.
     #[error("unknown command `/{0}`")]
     UnknownCommand(String),
+    /// Context compaction failed; the previous context is still in use.
+    #[error(transparent)]
+    Compaction(#[from] crate::compaction::CompactionError),
     /// The skills marketplace failed.
     #[error(transparent)]
     Marketplace(#[from] crate::marketplace::MarketplaceError),
     /// A frontend failed.
     #[error(transparent)]
     Frontend(#[from] FrontendError),
+    /// A user interaction was refused or cannot be presented.
+    #[error(transparent)]
+    Interaction(#[from] crate::interaction::InteractionError),
     /// The run was cancelled.
     #[error("run cancelled")]
     Cancelled,

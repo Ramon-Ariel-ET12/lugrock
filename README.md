@@ -17,10 +17,10 @@ frontend contracts moved out into the extension API.
    │ extensions/              │     │ extensions/agent-tui     │
    │ command-code-provider-   │     │ ratatui + crossterm      │
    │ no-official (reqwest)    │     │ frontend only            │
-   ├──────────────────────────┤     ├──────────────────────────┤
-   │ extensions/tool-bash     │     │                          │
-   │ the `bash` tool          │     │                          │
-   └────────────┬─────────────┘     └───────────┬──────────────┘
+   ├──────────────────────────┤     └───────────┬──────────────┘
+   │ extensions/guardrails    │                 │
+   │ policy + the `bash` tool │                 │
+   └────────────┬─────────────┘                 │
                 │  all depend only on           │
                 └───────────────┬───────────────┘
                      ┌──────────▼──────────┐
@@ -63,6 +63,78 @@ One call is one `bash -c` invocation with stdin closed, `PAGER=cat` and
 `GIT_TERMINAL_PROMPT=0` so nothing hangs waiting for input. Output is captured
 head-and-tail (the middle is elided with a byte count), the child is killed on
 timeout or abort, and a non-zero exit code is reported in the result.
+
+Every call passes a **mandatory security gateway** before it executes; the
+`guardrails` extension is the policy on it. See [Guardrails](#guardrails).
+
+## Guardrails
+
+A tool call is not executed because the model asked for it: it is evaluated
+first, by a policy the runtime always consults, and the decision is enforced.
+
+```
+deny  → an error result; the tool never runs
+ask   → an interaction prompt; reject, dismiss, timeout, abort or "no interface"
+        all refuse. Approve once, or for the rest of the session.
+allow → run, under the OS-level boundary the policy set
+```
+
+* **Modes.** `plan` allows inspection (reads, the scratch directory) and refuses
+  writes, deletes, network and code execution — `cargo test` and `npm install`
+  are not read-only. `auto` allows development inside the workspace and asks
+  before anything leaves it. A mode is a Markdown file, so `careful`, `review` or
+  your own whitelist needs no Rust.
+* **Rules.** `allow`, `ask` and `deny` for a whole tool, a path glob, or a
+  command word prefix. Deny beats ask beats allow, and no rule can lift a deny.
+* **Bash analysis.** A real Bash parser splits chains, pipelines, subshells,
+  command substitutions, nested shells and wrappers, and resolves quoting,
+  variables that are statically known, `~`, `..` and symlinks before a rule sees
+  a path. Unknown constructs are reported as unknown (ask in `auto`, deny in
+  `plan`) instead of assumed safe.
+* **Sensitive floor.** `.env`, private keys, SSH/GPG/cloud credentials and system
+  files are denied in every mode; a file about to be read is also sniffed for a
+  key or token shape, and tool output is redacted for the shapes it recognises.
+* **Session isolation.** The core owns a per-session `0700` scratch directory
+  with an ownership lock: concurrent sessions with the same id never share files,
+  a resumed session keeps its directory, and cleanup never removes a live peer's.
+* **Defense in depth.** `own-harness-sandbox` applies a Landlock ruleset before
+  `exec`: reads everywhere, writes only in the workspace, the scratch directory
+  and the package caches, optional TCP/UDP denial, `no_new_privs`, and a refusal
+  when the kernel cannot enforce the full ruleset. `/guardrails` reports whether
+  the boundary is real on this machine; `sandbox.mode: required` makes its absence
+  a refusal.
+
+```bash
+own-harness --guardrails-mode plan      # or `auto`, or a mode file's name
+```
+
+```text
+/guardrails                     mode, effects, sandbox, rules, grants, paths
+/guardrails modes               every mode and where it came from
+/guardrails mode careful        switch for this session
+/guardrails explain rm -rf /    what the policy would decide, without running it
+```
+
+Configuration is two Markdown files, merged — the user's
+`<config dir>/guardrails/config.md` and the project's
+`.agents/guardrails/config.md`:
+
+```markdown
+---
+mode: auto
+commands:
+  allow: ["git status *", "cargo test *"]
+  ask:   ["git push *"]
+  deny:  ["git clean *"]
+paths:
+  deny: ["~/Documents/**"]
+sandbox:
+  mode: preferred
+---
+```
+
+The full design, the effect table, the analyzer's coverage, the sandbox contract
+and the honest limits are in [docs/guardrails.md](docs/guardrails.md).
 
 ## Instructions and configuration
 
@@ -211,7 +283,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 367 tests, no API key needed
+cargo test --workspace           # 599 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -233,6 +305,7 @@ CMD_API_KEY=...
 ./target/debug/own-harness                        # terminal interface
 ./target/debug/own-harness --no-tui --prompt "Reply with exactly: HARNESS_OK"
 ./target/debug/own-harness --model command-code/recursive/flint-v1.0:free
+./target/debug/own-harness --guardrails-mode plan   # inspect without changing anything
 ```
 
 The provider extension selects a **verified-free** model automatically. It
@@ -265,6 +338,13 @@ refuses a model whose price the catalog does not publish unless
   (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
   reasoning, tool calls, usage, errors and cancellation, ZDR header, and
   free-model cost safety.
+* **Guardrails** — the mandatory tool-call gateway: a policy extension the
+  runtime consults for every call, with `plan`/`auto` modes written in Markdown,
+  allow/ask/deny rules, a Bash analyzer built on a real parser, a sensitive-file
+  floor with content sniffing and output redaction, per-session `0700` scratch
+  directories with ownership locks, and a Landlock launcher for the OS-level
+  boundary. `/guardrails` shows the policy and can explain a command without
+  running it.
 * **Tools as a capability** — an extension registers a `Tool`; the registry
   rejects duplicate names, rolls a failed extension's tools back, and recomposes
   the set on `/reload`. This build registers `bash`: one `bash -c` per call,
@@ -332,6 +412,7 @@ newest output.
 | [docs/architecture.md](docs/architecture.md) | crates, dependency rule, data flow, design decisions |
 | [docs/pi-mapping.md](docs/pi-mapping.md) | how Pi's states, events, loop, queues and hooks map to Rust |
 | [docs/extensions.md](docs/extensions.md) | writing an extension: contracts, lifecycle, worked example |
+| [docs/guardrails.md](docs/guardrails.md) | security gateway, modes, rules, Bash analysis, sandbox, limits |
 | [docs/skills.md](docs/skills.md) | skill package format, discovery, invocation, marketplace |
 | [docs/designs.md](docs/designs.md) | designing the prompt, the messages and the modal |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
@@ -344,7 +425,7 @@ newest output.
 crates/harness-api/                        public contract
 crates/harness-core/                       runtime + extension host
 extensions/command-code-provider-no-official/   provider extension
-extensions/tool-bash/                      tool extension (bash)
+extensions/guardrails/                     security extension (policy, `bash` tool, modes, analyzer, sandbox)
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary
 docs/                                      architecture, mapping, testing, report

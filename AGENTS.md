@@ -8,7 +8,10 @@ runtime is provider-agnostic and knows no extension by name.
 - `crates/harness-core` — the runtime: loop, state, event bus, queues, tool
   execution, extension host, skills (discovery, activation, the `skill` tool).
 - `extensions/command-code-provider-no-official` — provider.
-- `extensions/tool-bash` — the `bash` tool.
+- `extensions/guardrails` — the mandatory tool-call policy and the `bash` tool
+  it governs: modes, rules, Bash analysis, the sensitive floor, output
+  redaction and the Landlock launcher. The component that decides whether a
+  command may run is the component that runs it.
 - `extensions/agent-tui` — terminal frontend, designs, palette.
 - `app/own-harness` — composition binary (the only crate that knows the
   extensions).

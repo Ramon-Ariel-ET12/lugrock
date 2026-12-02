@@ -1,6 +1,6 @@
 # Testing
 
-312 tests, no API key required. Live validation is separate and explicit.
+599 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -19,11 +19,42 @@ or, in one step, with the architecture assertions included:
 ```
 
 `scripts/check.sh` also fails the build if `harness-core` gains a dependency on
-`reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `crates/`
-ever names an extension, if an extension references `harness_core`, or if `unsafe`
-appears anywhere.
+`reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `guardrails`
+depends on `harness-core`, another extension or a UI/HTTP library, if `crates/`
+ever names an extension, if an extension references `harness_core`, or if
+`unsafe` appears anywhere.
 
 ## Test matrix
+
+### `guardrails` (116)
+
+| Area | What it proves |
+|---|---|
+| `src/modes.rs` (5) | the built-ins parse and say what they mean (including `tools: skill: allow`), an unmentioned effect is denied, an unknown effect or decision is an error, a missing name falls back to the file stem, a user file overrides a built-in and a broken file is a diagnostic, and only `.md` files are modes |
+| `src/config.rs` (5) | rules merge from both files with the workspace winning scalars, a broken file is fatal, relative and `~` patterns become absolute, an unknown mode is reported with the alternatives, and an invalid decision is fatal |
+| `src/glob.rs` (5) | `*` stays inside a component, `**` crosses them, `?` and literals behave, trailing slashes are ignored, and the matcher never normalizes `..` |
+| `src/rules.rs` (6) | deny beats ask beats allow, an allow rule lifts an ask but never a deny, command prefixes match exactly or with a trailing `*`, rules are tool-scoped and compare basenames, a compound is matched per component, and path rules use normalized globs |
+| `src/paths.rs` (9) | locations are component-wise, devices are not system writes, the sensitive floor covers names/directories/templates, configured patterns add and exempt, a secret under an innocent name is sniffed, `..` is lexical, a symlink cannot smuggle a path, and non-existent paths resolve through their existing ancestor |
+| `src/bash.rs` (28) | one call is one component, chains are split, `&&`/`||`/`&`/groups/subshells are not guards, quoting does not hide a command, symlinked paths resolve, redirections are effects, substitutions are followed, nested shells and script files are analyzed, stdin shells are unresolved, download-into-shell is flagged, variables resolve only when statically known, ANSI-C quoting is dynamic, `eval`/wrappers are followed, `xargs` input is unresolved, privilege is reported, `find`/`git` subcommands are classified, package managers report network and code, unknown programs are unresolved, parse errors are reported, loop bodies are analyzed, functions are conservative, `cd` moves the cwd, and the raw-substitution safety net catches `[[ … $(…) ]]` |
+| `src/policy.rs` (18) | auto allows development and denies the floor, auto asks outside/network/unknown, plan refuses writes and code but allows reads and scratch, the workspace root is never deleted, a sensitive file is denied in every mode and by no rule, a hidden secret is sniffed, an unknown tool is denied by default, a session grant lifts an ask but never a deny, a broken configuration refuses everything, rules can lift asks, the sandbox mode is reported and `required` refuses, `explain` decides without executing, the CLI mode wins and an unknown one is fatal, a Markdown mode is loaded and selectable, `git status` stays a read in plan mode, and an approved outside write grants its directory |
+| `src/sandbox.rs` (4) | off reports it, a missing launcher is unavailable and `required` refuses, the spec names the write roots, the env and the network boundary (and an approved directory), and a launcher that refuses the probe is unavailable |
+| `src/redact.rs` (5) | a private-key block is replaced whole, token shapes are replaced but short words are not, assignment values are masked with the key kept, an unterminated key block is redacted to the end, and ordinary output is untouched |
+| `src/command.rs` (3) | status names the mode and the sandbox, `explain` shows a denial without executing, and an unknown mode is an error while switching works |
+| `src/shell.rs` (16) | the moved `bash` tool: descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, an explicit cwd honoured, the session directory as the default, a missing session directory reported, unusable/missing/blank commands rejected, bad `timeout_ms` rejected, timeout and cancellation kill the child, middle truncation keeps the tail, a bad shell is a tool error, config clamping |
+| `src/lib.rs` (2) | the manifest declares policy, tools and commands, and initialization registers one policy, one `bash` tool and one command |
+| `tests/sandbox.rs` (8) | the real launcher (skipped with a message when the kernel has no Landlock): the probe, an allowed write, a refused outside write, `/dev/null`, `--no-network` refusing TCP, an env variable, a usage error exiting 64, and a missing directory not created |
+
+### `own-harness` (10)
+
+`tests/guardrails_end_to_end.rs` runs the shipped code — the gateway, the
+Guardrails policy and analyzer, the real `bash` tool, the interaction contract and
+output redaction — with a scripted provider and a scripted frontend:
+an allowed command runs and writes its proof file, a denied one never executes
+(and the workspace survives), a sensitive file is neither read nor shown, an
+approved outside write runs while a rejected one does not, a dismissal is not
+reported as a rejection, plan mode refuses the workspace but allows inspection, a
+token in the output is redacted before the model sees it, two live sessions with
+the same id never share a temp file, and `/guardrails` is registered and answers.
 
 ### `harness-api` (17)
 
@@ -44,7 +75,7 @@ and source precedence.
 | `src/context_dump.rs` (3) | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero |
 | `src/state.rs` (5) | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
 | `src/extension.rs` (6) | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
-| `src/skills/frontmatter.rs` (6) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
+| `harness-api/src/frontmatter.rs` (6, now in the public contract so Guardrails uses the same reader) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
 | `src/skills/discovery.rs` (8) | a package is indexed with its scripts/references/assets/other, a directory without `SKILL.md` is not an error, a broken package is reported and skipped, project beats user and the loser is recorded, the earlier root wins within one level, required vs optional roots, unknown metadata is preserved, and `Bash(npx --no-install playwright:*)`-style specs split whole and normalise to tool names |
 | `tests/state_init.rs` (5) | zero-extension build, initial state, model selection through the registry, credits, tool-loadout announcement |
 | `tests/event_order.rs` (5) | exact event sequences for prompt, tool round trip, provider failure; one `agent_end`, last |
@@ -57,7 +88,9 @@ and source precedence.
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/commands.rs` (7) | the harness registers its built-ins for every frontend (aliases included), `/tools` `/reload` `/quit` answer through the public API, `/context` writes the markdown with sections/tools/transcript, an extension command is indistinguishable from a built-in, a duplicate name fails the second extension, an alias cannot shadow a built-in, and a panicking command becomes an error outcome |
 | `tests/skills.rs` (15) | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
-| `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone |
+| `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone (the runtime's own `tools` and `workspace` sections aside) |
+| `src/policy.rs` (10) | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, a required policy refuses a call, and the session workspace: private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
+| `tests/policy_gateway.rs` (12) | through the public API: an allow runs a tool once, a deny never executes and names its rule, an ask runs only after an approval, a session approval reaches the policy as such, a rejection and a dismissal are both refusals with different text, no interface fails closed, the sandbox spec reaches the tool, every call of a parallel batch is evaluated, an unknown tool is reported without consulting the policy, a required-but-missing policy refuses, and a run with no tool call never reaches the policy |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
@@ -76,13 +109,6 @@ and source precedence.
 |---|---|
 | `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
-
-### `tool-bash` (18)
-
-| File | What it proves |
-|---|---|
-| `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
-| `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
 
 ### `agent-tui` (127)
 
@@ -178,6 +204,14 @@ result path. Marketplace rows stay out of the automated run — they need networ
 and `npx`, which would make the gate flaky — and are verified manually with the
 real CLI (see `docs/report.md`).
 
+Guardrails rows drive the policy from the interface without executing anything
+dangerous: `/guardrails` reports the active mode and the sandbox status,
+`/guardrails explain rm -rf /` shows `delete.critical`, `explain cat .env` shows
+the sensitive refusal while `explain cat Cargo.toml` shows an allow,
+`explain echo x > /tmp/…` shows the ask without prompting,
+`/guardrails mode plan` switches the mode and `explain touch new-file.txt` then
+refuses the workspace write, and `/guardrails mode auto` restores it.
+
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing
 panel that fills the empty screen, the registered tool being listed, a real tool
@@ -195,7 +229,10 @@ session isolation) plus the ones it needs for this build: **extension reload**,
 **tool survives reload**, **reloaded tool result rendered**, **command menu**,
 **command completion**, **command runs from the menu**, **skills listed**,
 **skill resources indexed**, **skill activation**, **skill listed after
-activation** and **skill tool invocation**. `docs/report.md` records the result
+activation**, **skill tool invocation**, **guardrails policy shown**,
+**guardrails sandbox reported**, **denied command explained**, **sensitive file
+explained**, **allowed command explained**, **approval decision explained**,
+**mode switch**, **plan mode refuses writes** and **mode restored**. `docs/report.md` records the result
 of an actual run.
 
 ### Manual fallback

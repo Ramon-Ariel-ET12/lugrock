@@ -83,9 +83,46 @@ struct Args {
     #[arg(long, value_name = "SCOPE", default_value = "project")]
     skills_scope: String,
 
+    /// Directory sessions are written to.
+    ///
+    /// Each session is a directory: `<dir>/<id>/session.json` (the whole
+    /// transcript and its compaction checkpoint) and `meta.json` (the title and
+    /// timestamps a session list reads). Defaults to `<config dir>/sessions`.
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<PathBuf>,
+
+    /// Keep the session in memory only: nothing is written to disk.
+    #[arg(long)]
+    no_session_store: bool,
+
+    /// Do not compact the context automatically when it fills up.
+    ///
+    /// `/compact` still works: the switch only governs automatic compaction and
+    /// overflow recovery.
+    #[arg(long)]
+    no_compaction: bool,
+
+    /// Compact when the request reaches this share of the model's input limit.
+    #[arg(long, value_name = "PERCENT", default_value = "85")]
+    compaction_threshold: u8,
+
+    /// Share of the context window kept verbatim as recent messages.
+    #[arg(long, value_name = "PERCENT", default_value = "30")]
+    compaction_keep: u8,
+
     /// Do not load a `.env` file from the working directory.
     #[arg(long)]
     no_dotenv: bool,
+
+    /// Security mode for this session: `plan`, `auto`, or a mode file by name.
+    /// Overrides the `mode:` setting in the Guardrails configuration.
+    #[arg(long, value_name = "MODE")]
+    guardrails_mode: Option<String>,
+
+    /// Session id: it names the session's temporary workspace and is forwarded to
+    /// providers. Reusing an id resumes the same scratch directory.
+    #[arg(long, value_name = "ID")]
+    session_id: Option<String>,
 }
 
 #[tokio::main]
@@ -187,7 +224,32 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let harness = compose(config, icons, design, instruction_names)
+    config.working_dir = Some(working_dir.clone());
+    config.session_id.clone_from(&args.session_id);
+    config.compaction = harness_api::CompactionConfig {
+        enabled: !args.no_compaction,
+        threshold_percent: args.compaction_threshold,
+        keep_recent_percent: args.compaction_keep,
+        ..harness_api::CompactionConfig::default()
+    }
+    .sanitized();
+    config.session_dir = if args.no_session_store {
+        None
+    } else {
+        Some(
+            args.session_dir
+                .clone()
+                .unwrap_or_else(|| config_dir.join("sessions")),
+        )
+    };
+    tracing::info!(
+        dir = ?config.session_dir,
+        enabled = config.compaction.enabled,
+        threshold = config.compaction.threshold_percent,
+        "context compaction"
+    );
+    let guardrails = guardrails_extension(&args, &working_dir, &config_dir);
+    let harness = compose(config, icons, design, instruction_names, guardrails)
         .await
         .context("the harness could not start")?;
 
@@ -207,13 +269,21 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Builds a harness with the Provider and Frontend extensions registered.
+/// Builds a harness with the Provider, tools, Guardrails and Frontend
+/// extensions registered.
 async fn compose(
-    config: HarnessConfig,
+    mut config: HarnessConfig,
     icons: Option<agent_tui::icons::IconPack>,
     design: Option<Arc<dyn agent_tui::design::Design>>,
     instructions: Vec<String>,
+    guardrails: Arc<guardrails::GuardrailsExtension>,
 ) -> Result<Harness> {
+    // Every tool result passes through redaction when the policy enables it: a
+    // secret the static analysis did not predict still must not reach the model.
+    config.hooks.after_tool_call = Some(guardrails.redaction_hook());
+    // This binary ships a security policy, so a policy that failed to load must
+    // refuse tool calls instead of leaving the harness unguarded.
+    config.require_tool_policy = true;
     let builder: HarnessBuilder = Harness::builder(config);
 
     // The provider extension reads its own environment (CMD_API_KEY, CMD_ZDR,
@@ -231,23 +301,35 @@ async fn compose(
         }
     };
 
-    // Tools are extensions too: this one contributes `bash`, and another
-    // extension could contribute `web_search` or `ask_user` the same way.
-    let tools = tool_bash::BashToolsExtension::from_env();
-
+    // The `bash` tool comes from the guardrails extension: the component that
+    // decides whether a command may run is the component that runs it.
     let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
         icons,
         design,
         instructions,
         ..agent_tui::TuiConfig::default()
     });
+    let guardrails_policy = guardrails.clone();
     let harness = builder
         .extension(provider)
-        .extension(tools)
+        .extension(guardrails)
         .extension(frontend)
         .build()
         .await
         .context("building the harness")?;
+
+    // The mode and the kernel boundary are reported before the interface starts:
+    // "an empty permission layer" must never be silent.
+    let report = guardrails_policy.guardrails().report();
+    if let Some(error) = &report.error {
+        eprintln!("guardrails is refusing every tool call: {error}");
+    }
+    if let Some(mode) = &report.mode {
+        eprintln!(
+            "guardrails: mode {} · sandbox {}",
+            mode.name, report.sandbox
+        );
+    }
 
     let failed = harness
         .extensions()
@@ -265,6 +347,22 @@ async fn compose(
         bail!("every extension failed to initialize");
     }
     Ok(harness)
+}
+
+/// Builds the Guardrails extension from the command line and the harness layout.
+fn guardrails_extension(
+    args: &Args,
+    working_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> Arc<guardrails::GuardrailsExtension> {
+    guardrails::GuardrailsExtension::new(guardrails::GuardrailsSettings {
+        search: guardrails::SearchPaths {
+            config_dir: config_dir.to_path_buf(),
+            working_dir: working_dir.to_path_buf(),
+        },
+        mode: args.guardrails_mode.clone(),
+        home: std::env::var_os("HOME").map(PathBuf::from),
+    })
 }
 
 async fn list_models(harness: &Harness) -> Result<()> {

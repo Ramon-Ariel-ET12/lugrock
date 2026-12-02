@@ -13,16 +13,21 @@
 #![deny(missing_docs)]
 
 mod commands;
+mod compaction;
 mod content;
 mod error;
 mod events;
 mod extension;
+pub mod frontmatter;
 mod hooks;
 mod ids;
+mod interaction;
 mod marketplace;
 mod message;
 mod model;
+mod policy;
 mod provider;
+mod session;
 mod skills;
 mod thinking;
 mod tools;
@@ -31,6 +36,11 @@ mod usage;
 pub use commands::{
     Command, CommandArgs, CommandContext, CommandDescriptor, CommandOutcome,
     index as index_commands,
+};
+pub use compaction::{
+    CompactionCheckpoint, CompactionConfig, CompactionError, CompactionOutcome, CompactionReason,
+    CompactionState, ContextBudget, MESSAGE_OVERHEAD_TOKENS, SUMMARY_CLOSE, SUMMARY_OPEN,
+    estimate_tokens, input_limit, is_context_overflow, is_context_overflow_text, message_tokens,
 };
 pub use content::{BlockKind, Content, ImageContent, TextContent, ThinkingContent, ToolCall};
 pub use error::HarnessError;
@@ -43,12 +53,20 @@ pub use extension::{
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend, FrontendApi,
     FrontendError, FrontendManifest, HarnessExtension, PromptSectionProvider, ReloadReport,
 };
+pub use frontmatter::{Frontmatter, FrontmatterError};
 pub use hooks::{
     AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, AgentHooks,
     BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult, FinishTurnHook,
     PrepareNextTurnHook, PrepareRequestHook, RequestAdjustment, TurnContext, TurnDecision,
 };
 pub use ids::{ProviderId, RunId};
+pub use interaction::{
+    CancellationReason, ConfirmSpec, FieldId, FormField, FormFieldKind, FormSpec,
+    InteractionAnswer, InteractionBody, InteractionError, InteractionEvent, InteractionEventKind,
+    InteractionHost, InteractionId, InteractionKind, InteractionOption, InteractionOrigin,
+    InteractionOutcome, InteractionRequest, InteractionResponse, InteractionSeverity, NotesSpec,
+    OptionId, PendingInteraction, SelectSpec, TextSpec,
+};
 pub use marketplace::{
     InstallReport, InstallScope, MarketplaceError, MarketplaceSkill, RemoveReport, ResolvedSkill,
     SharedMarketplace, SkillMarketplace,
@@ -57,10 +75,15 @@ pub use message::{
     AssistantMessage, Message, StopReason, SystemMessage, ToolResultMessage, UserMessage,
 };
 pub use model::{ApiFormat, Modality, ModelId, ModelInfo};
+pub use policy::{
+    ALLOW_ONCE, ALLOW_SESSION, ExecutionContext, PolicyAsk, PolicyDecision, PolicyDeny, REJECT,
+    SandboxSpec, ToolPolicy, ToolRequest,
+};
 pub use provider::{
     CompletionRequest, CreditsCapability, Provider, ProviderError, ProviderEvent, ProviderMetadata,
     ProviderStream,
 };
+pub use session::{ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, title_of};
 pub use skills::{
     DEFAULT_MAX_INSTRUCTIONS, InlineSkill, MAX_SKILL_NAME, SKILL_COMMAND_PREFIX, SKILL_FILE,
     SkillActivation, SkillActivationState, SkillArguments, SkillCommand, SkillDescriptor,

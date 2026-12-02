@@ -7,15 +7,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt as _;
 use harness_api::{
-    AccountCredits, AgentHooks, AgentSnapshot, CreditsCapability, ExtensionConfig, ExtensionError,
-    ExtensionState, Frontend, FrontendApi, FrontendError, HarnessError, HarnessExtension, Message,
-    ModelId, ModelInfo, QueueMode, RunId, Subscription, ThinkingLevel, Tool, ToolExecutionMode,
+    AccountCredits, AgentHooks, AgentSnapshot, CancellationReason, CreditsCapability,
+    ExecutionContext, ExtensionConfig, ExtensionError, ExtensionState, Frontend, FrontendApi,
+    FrontendError, HarnessError, HarnessExtension, InteractionHost, InteractionId,
+    InteractionOutcome, InteractionRequest, InteractionResponse, Message, ModelId, ModelInfo,
+    PendingInteraction, QueueMode, RunId, Subscription, ThinkingLevel, Tool, ToolExecutionMode,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::{Agent, RuntimeSettings};
 use crate::event_bus::EventBus;
 use crate::extension::{ExtensionHost, Registrar};
+use crate::interaction::{InteractionHub, InteractionSupport};
+use crate::policy::{PolicyGate, SessionWorkspace};
 use crate::registry::ProviderRegistry;
 use crate::state::AgentState;
 
@@ -41,6 +45,19 @@ pub struct HarnessConfig {
     pub max_output_tokens: Option<u32>,
     /// Session id forwarded to providers.
     pub session_id: Option<String>,
+    /// The authorized workspace root. Defaults to the process working directory.
+    ///
+    /// It is canonicalized before it reaches an execution context, so policy
+    /// decisions and tool working directories compare real paths.
+    pub working_dir: Option<std::path::PathBuf>,
+    /// Base directory for session workspaces. Defaults to the system temporary
+    /// directory; a test passes a disposable directory.
+    pub temp_root: Option<std::path::PathBuf>,
+    /// Refuse every tool call when no tool policy is registered.
+    ///
+    /// The composition layer that ships a security policy sets this, so a policy
+    /// extension that fails to load cannot silently leave the harness unguarded.
+    pub require_tool_policy: bool,
     /// Pipeline hooks.
     pub hooks: AgentHooks,
     /// Named prompt sections supplied by the composition layer, such as project
@@ -66,6 +83,14 @@ pub struct HarnessConfig {
     pub prompt_section_provider: Option<Arc<dyn harness_api::PromptSectionProvider>>,
     /// Per-extension configuration values.
     pub extension_configs: BTreeMap<String, ExtensionConfig>,
+    /// Context compaction behaviour. Defaults to automatic compaction at 85% of
+    /// the model's input limit.
+    pub compaction: harness_api::CompactionConfig,
+    /// Directory sessions are persisted in. `None` keeps a run in memory only.
+    ///
+    /// The layout is `<dir>/<session id>/{session.json,meta.json}`; see
+    /// [`crate::session::SessionStore`].
+    pub session_dir: Option<std::path::PathBuf>,
     /// Event channel capacity per subscriber.
     pub event_capacity: usize,
     /// Replay journal capacity.
@@ -98,6 +123,9 @@ impl Default for HarnessConfig {
             follow_up_mode: QueueMode::OneAtATime,
             max_output_tokens: None,
             session_id: None,
+            working_dir: None,
+            temp_root: None,
+            require_tool_policy: false,
             hooks: AgentHooks::default(),
             prompt_sections: BTreeMap::new(),
             prompt_section_provider: None,
@@ -108,6 +136,8 @@ impl Default for HarnessConfig {
             export_dir: None,
             commands: Vec::new(),
             extension_configs: BTreeMap::new(),
+            compaction: harness_api::CompactionConfig::default(),
+            session_dir: None,
             event_capacity: 256,
             journal_capacity: 4096,
         }
@@ -168,6 +198,14 @@ impl HarnessBuilder {
             registrar.register_builtin_command(command.clone());
         }
         let cancel = CancellationToken::new();
+        // The interaction hub exists before any extension starts: a hook or a
+        // command can ask for input as soon as it runs, and a frontend registered
+        // later still finds the request waiting.
+        let interactions = Arc::new(InteractionHub::new(
+            self.config.session_id.clone(),
+            bus.clone(),
+            cancel.clone(),
+        ));
         let extensions = Arc::new(ExtensionHost::new(
             self.extensions,
             registry.clone(),
@@ -188,6 +226,40 @@ impl HarnessBuilder {
         // state is built: the leading system message then declares the full set
         // instead of announcing it as a delta on the first request.
         extensions.start().await;
+
+        // The session workspace is the runtime's, not an extension's: it is
+        // created once here, handed to every policy through the execution
+        // context, and removed when this harness is dropped. A second harness
+        // (another session) gets its own directory.
+        let working_dir = canonical_dir(
+            self.config
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())),
+        );
+        let session_id = self.config.session_id.clone().unwrap_or_else(|| {
+            format!(
+                "session-{}-{}",
+                std::process::id(),
+                harness_api::now_millis()
+            )
+        });
+        let temp_root = self
+            .config
+            .temp_root
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        let workspace = SessionWorkspace::open(&temp_root, &session_id).map_err(|error| {
+            HarnessError::Message(format!("could not open the session workspace: {error}"))
+        })?;
+        let context = ExecutionContext::new(session_id.clone(), &working_dir, workspace.path());
+        tracing::info!(
+            session = %session_id,
+            workspace = %working_dir.display(),
+            scratch = %workspace.path().display(),
+            owner = workspace.owns_session(),
+            "session workspace"
+        );
 
         // Skills come after extensions (providers may contribute packages) and
         // before the state, so the leading prompt carries the skill menu and the
@@ -217,6 +289,16 @@ impl HarnessBuilder {
         if let Some(section) = skills.index_section() {
             state.set_prompt_section(SKILLS_SECTION, section);
         }
+        state.set_prompt_section(WORKSPACE_SECTION, workspace_section(&context));
+        let policy = PolicyGate::new(
+            extensions.registrar().policies(),
+            context.clone(),
+            self.config.require_tool_policy,
+        );
+        tracing::info!(
+            policies = ?policy.status().iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            "tool-call policy gateway"
+        );
         let mut hooks = self.config.hooks.clone();
         if self.config.skill_config.enforce_allowed_tools {
             let guard: Arc<dyn harness_api::BeforeToolCallHook> =
@@ -237,8 +319,36 @@ impl HarnessBuilder {
             settings,
             self.config.steering_mode,
             self.config.follow_up_mode,
+            self.config.compaction.clone(),
         );
         agent.set_skill_runtime(skills.clone());
+        if let Some(root) = self.config.session_dir.clone() {
+            let store = crate::session::SessionStore::new(root.clone());
+            let session_id = self
+                .config
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "session".to_string());
+            match store.load(&session_id) {
+                Ok(Some(file)) => {
+                    let restored = agent.restore_session(&file);
+                    tracing::info!(
+                        session = %session_id,
+                        messages = restored,
+                        checkpoint = file.compaction.is_some(),
+                        path = %root.join(&session_id).display(),
+                        "session restored"
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // A corrupt session is reported, never silently replaced.
+                    tracing::warn!(%error, session = %session_id, "session file not restored");
+                }
+            }
+            agent.set_session_store(store);
+        }
+        agent.set_policy(policy);
 
         if let Some(model) = registry.default_model().await {
             tracing::info!(
@@ -258,6 +368,10 @@ impl HarnessBuilder {
             registry,
             extensions,
             skills,
+            interactions,
+            context,
+            workspace: Arc::new(workspace),
+            require_tool_policy: self.config.require_tool_policy,
             commands,
             skills_scope: self.config.skills_scope.clone(),
             export_dir: self.config.export_dir.clone(),
@@ -266,6 +380,11 @@ impl HarnessBuilder {
             base_tools: self.config.tools,
             cancel,
         });
+        // Hooks and tools ask through a weak router: they get the request
+        // routing of the harness without keeping it alive.
+        inner.agent.set_interactions(Arc::new(InteractionRouter {
+            inner: Arc::downgrade(&inner),
+        }));
         refresh_credits(&inner).await;
         Ok(Harness { inner })
     }
@@ -274,11 +393,40 @@ impl HarnessBuilder {
 /// Name of the prompt section that lists the skills the model may activate.
 pub const SKILLS_SECTION: &str = "skills";
 
+/// Name of the prompt section that names the workspace and scratch directory.
+pub const WORKSPACE_SECTION: &str = "workspace";
+
+/// What the model is told about where it may work.
+fn workspace_section(context: &ExecutionContext) -> String {
+    format!(
+        "Working directory (the authorized workspace): {}\n\
+         Session scratch directory (private, mode 0700, removed when the session ends): {}\n\
+         Use the scratch directory for throwaway files. Writes outside the working \
+         directory and the scratch directory, and access to sensitive files, may be \
+         refused by the active security policy.",
+        context.working_dir.display(),
+        context.scratch_dir.display()
+    )
+}
+
+/// Resolves a directory to a real path, falling back to the path as given when
+/// it cannot be canonicalized (a missing directory is a runtime error later).
+fn canonical_dir(path: std::path::PathBuf) -> std::path::PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 struct Inner {
     agent: Arc<Agent>,
     registry: Arc<ProviderRegistry>,
     extensions: Arc<ExtensionHost>,
     skills: Arc<crate::skills::SkillRuntime>,
+    interactions: Arc<InteractionHub>,
+    context: ExecutionContext,
+    /// Keeps the session workspace alive for the harness's lifetime; its `Drop`
+    /// removes the directory.
+    workspace: Arc<SessionWorkspace>,
+    /// True when a policy is mandatory (refuses calls when none is registered).
+    require_tool_policy: bool,
     commands: Vec<Arc<dyn harness_api::Command>>,
     skills_scope: Option<harness_api::InstallScope>,
     export_dir: Option<std::path::PathBuf>,
@@ -338,6 +486,25 @@ fn refresh_prompt_sections(inner: &Arc<Inner>) {
         }
     }
     tracing::info!(sections = ?sections.keys().collect::<Vec<_>>(), "prompt sections refreshed");
+}
+
+/// Rebuilds the gateway from the policies the reloaded extensions registered.
+///
+/// The execution context is unchanged: a reload must not silently move the
+/// session into a different workspace.
+fn refresh_policy(inner: &Arc<Inner>) {
+    let policies = inner.extensions.registrar().policies();
+    let names = policies
+        .iter()
+        .map(|policy| policy.id())
+        .collect::<Vec<_>>()
+        .join(", ");
+    inner.agent.set_policy(PolicyGate::new(
+        policies,
+        inner.context.clone(),
+        inner.require_tool_policy,
+    ));
+    tracing::info!(policies = %names, "tool-call policy gateway after reload");
 }
 
 /// Re-syncs the skill menu with the index after discovery.
@@ -414,6 +581,27 @@ impl Harness {
     #[must_use]
     pub fn snapshot(&self) -> AgentSnapshot {
         self.inner.agent.snapshot()
+    }
+
+    /// The execution context every policy evaluates in.
+    #[must_use]
+    pub fn execution_context(&self) -> &ExecutionContext {
+        &self.inner.context
+    }
+
+    /// The session's private scratch directory.
+    #[must_use]
+    pub fn workspace_path(&self) -> &std::path::Path {
+        self.inner.workspace.path()
+    }
+
+    /// One `(id, summary)` row per active tool policy.
+    #[must_use]
+    pub fn policy_status(&self) -> Vec<(String, String)> {
+        self.inner
+            .agent
+            .policy()
+            .map_or_else(Vec::new, |gate| gate.status())
     }
 
     /// Subscribes to future events.
@@ -503,6 +691,19 @@ impl Harness {
                 }
             }
         }
+        // Every interface is gone, so nothing can answer a request that is still
+        // waiting: retire them explicitly instead of leaving a requester hanging.
+        let retired = self
+            .inner
+            .interactions
+            .cancel_all(CancellationReason::Closed, None)
+            .await;
+        if retired > 0 {
+            tracing::warn!(
+                requests = retired,
+                "frontends exited with interaction requests pending"
+            );
+        }
         match first_error {
             Some(error) => Err(HarnessError::Frontend(error)),
             None => Ok(()),
@@ -518,7 +719,19 @@ impl Harness {
     }
 
     /// Stops frontends and shuts extensions down in reverse order.
+    ///
+    /// Pending interaction requests are retired first: an interface that is
+    /// closing must not leave a hook or a tool waiting for an answer that can
+    /// never come.
     pub async fn shutdown(&self) {
+        let retired = self
+            .inner
+            .interactions
+            .cancel_all(CancellationReason::ShuttingDown, None)
+            .await;
+        if retired > 0 {
+            tracing::debug!(requests = retired, "interactions retired by shutdown");
+        }
         self.inner.cancel.cancel();
         self.inner.extensions.shutdown().await;
     }
@@ -563,11 +776,18 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     if inner.agent.is_running() {
         return Err(HarnessError::AlreadyRunning);
     }
+    // A dialog that belongs to the outgoing set of extensions would never be
+    // answered after the reload: retire it before the interfaces are reset.
+    inner
+        .interactions
+        .cancel_all(CancellationReason::Superseded, None)
+        .await;
     let started = std::time::Instant::now();
     let previous = inner.agent.snapshot().model;
 
     inner.extensions.reload().await;
     refresh_prompt_sections(inner);
+    refresh_policy(inner);
     inner
         .skills
         .rebuild(inner.extensions.registrar().skill_providers())
@@ -641,6 +861,143 @@ async fn refresh_credits(inner: &Arc<Inner>) {
 #[derive(Clone)]
 pub struct AgentHandle {
     inner: Arc<Inner>,
+}
+
+impl Inner {
+    /// What the attached frontends declared they can present.
+    ///
+    /// Read on every request: registering or reloading a frontend changes the
+    /// answer without the hub having to be told.
+    fn interaction_support(&self) -> InteractionSupport {
+        let mut frontends = Vec::new();
+        let mut kinds = std::collections::BTreeSet::new();
+        for frontend in self.extensions.registrar().frontends() {
+            let manifest = frontend.manifest();
+            frontends.push(manifest.id);
+            kinds.extend(manifest.interactions);
+        }
+        InteractionSupport::new(frontends, kinds)
+    }
+
+    async fn request_interaction(
+        &self,
+        request: InteractionRequest,
+        cancel: CancellationToken,
+    ) -> Result<InteractionOutcome, HarnessError> {
+        let support = self.interaction_support();
+        self.interactions.request(request, &support, &cancel).await
+    }
+
+    async fn respond_interaction(&self, response: InteractionResponse) -> Result<(), HarnessError> {
+        self.interactions.respond(response).await
+    }
+
+    async fn cancel_interaction(
+        &self,
+        id: &InteractionId,
+        reason: CancellationReason,
+        detail: Option<String>,
+    ) -> Result<(), HarnessError> {
+        self.interactions.cancel(id, reason, detail).await
+    }
+}
+
+/// The interaction surface a hook or a tool receives.
+///
+/// It holds the harness weakly: a request waiting in a tool must not keep the
+/// runtime alive after the frontend is gone.
+struct InteractionRouter {
+    inner: std::sync::Weak<Inner>,
+}
+
+impl std::fmt::Debug for InteractionRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InteractionRouter")
+            .field("attached", &self.inner.strong_count())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl InteractionHost for InteractionRouter {
+    async fn request_interaction(
+        &self,
+        request: InteractionRequest,
+        cancel: CancellationToken,
+    ) -> Result<InteractionOutcome, HarnessError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(HarnessError::Interaction(
+                harness_api::InteractionError::NoFrontend {
+                    kind: request.kind(),
+                },
+            ));
+        };
+        inner.request_interaction(request, cancel).await
+    }
+
+    async fn respond_interaction(&self, response: InteractionResponse) -> Result<(), HarnessError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(HarnessError::Interaction(
+                harness_api::InteractionError::Unknown { id: response.id },
+            ));
+        };
+        inner.respond_interaction(response).await
+    }
+
+    async fn cancel_interaction(
+        &self,
+        id: &InteractionId,
+        reason: CancellationReason,
+        detail: Option<String>,
+    ) -> Result<(), HarnessError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(HarnessError::Interaction(
+                harness_api::InteractionError::Unknown { id: id.clone() },
+            ));
+        };
+        inner.cancel_interaction(id, reason, detail).await
+    }
+
+    fn pending_interactions(&self) -> Vec<PendingInteraction> {
+        self.inner
+            .upgrade()
+            .map_or_else(Vec::new, |inner| inner.interactions.pending())
+    }
+}
+
+/// The interaction half of the frontend surface.
+///
+/// Both sides live on the same handle: a frontend answers requests through
+/// `respond_interaction`, and a component that holds an `Arc<dyn InteractionHost>`
+/// only sees `request_interaction` in practice. The routing decision — whether any
+/// attached frontend can present the kind — is made here, so the hub itself never
+/// has to know what a frontend is.
+#[async_trait]
+impl InteractionHost for AgentHandle {
+    async fn request_interaction(
+        &self,
+        request: InteractionRequest,
+        cancel: CancellationToken,
+    ) -> Result<InteractionOutcome, HarnessError> {
+        self.inner.request_interaction(request, cancel).await
+    }
+
+    async fn respond_interaction(&self, response: InteractionResponse) -> Result<(), HarnessError> {
+        self.inner.respond_interaction(response).await
+    }
+
+    async fn cancel_interaction(
+        &self,
+        id: &InteractionId,
+        reason: CancellationReason,
+        detail: Option<String>,
+    ) -> Result<(), HarnessError> {
+        self.inner.cancel_interaction(id, reason, detail).await
+    }
+
+    fn pending_interactions(&self) -> Vec<PendingInteraction> {
+        self.inner.interactions.pending()
+    }
 }
 
 impl std::fmt::Debug for AgentHandle {
@@ -744,6 +1101,35 @@ impl FrontendApi for AgentHandle {
 
     fn extension_states(&self) -> Vec<ExtensionState> {
         self.inner.extensions.states()
+    }
+
+    fn context_budget(&self) -> Option<harness_api::ContextBudget> {
+        self.inner.agent.context_budget()
+    }
+
+    fn compaction(&self) -> Option<harness_api::CompactionState> {
+        self.inner.agent.compaction_state()
+    }
+
+    async fn compact(
+        &self,
+        focus: Option<String>,
+    ) -> Result<harness_api::CompactionOutcome, HarnessError> {
+        self.inner
+            .agent
+            .compact(
+                harness_api::CompactionReason::Manual,
+                focus,
+                &self.inner.cancel,
+            )
+            .await
+    }
+
+    async fn save_session(&self) -> Result<Option<std::path::PathBuf>, HarnessError> {
+        self.inner
+            .agent
+            .save_session()
+            .map_err(HarnessError::Message)
     }
 
     fn commands(&self) -> Vec<harness_api::CommandDescriptor> {

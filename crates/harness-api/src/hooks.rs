@@ -89,7 +89,7 @@ pub trait FinishTurnHook: Send + Sync {
 }
 
 /// Context passed to `beforeToolCall`, after argument validation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BeforeToolCallContext {
     /// The assistant message that requested the call.
     pub assistant_message: Arc<AssistantMessage>,
@@ -99,6 +99,22 @@ pub struct BeforeToolCallContext {
     pub args: Value,
     /// Transcript at preparation time.
     pub messages: Arc<Vec<Message>>,
+    /// The interaction surface, so a policy hook can ask the user.
+    ///
+    /// `None` when the runtime has no interaction hub (a harness built without
+    /// one, or a test constructing the context directly). A hook that needs an
+    /// answer must treat `None` as "cannot ask" and fail closed.
+    pub interactions: Option<Arc<dyn crate::interaction::InteractionHost>>,
+}
+
+impl std::fmt::Debug for BeforeToolCallContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeforeToolCallContext")
+            .field("tool_call", &self.tool_call)
+            .field("args", &self.args)
+            .field("interactions", &self.interactions.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Decision returned by `beforeToolCall`.

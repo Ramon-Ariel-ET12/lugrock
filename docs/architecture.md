@@ -7,7 +7,7 @@
 | `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host. | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
-| `tool-bash` | A tool extension: the `bash` tool — one shell command per call, bounded output, timeout and abort handling. | `harness-api`, tokio (process), tokio-util, serde_json, async-trait, tracing |
+| `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
 | `own-harness` | Composition layer: wires the harness and the extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
 
@@ -20,8 +20,8 @@ harness-core                        no reqwest eventsource-stream ratatui crosst
                                     command-code-provider-no-official agent-tui
 harness-api                         no harness-core reqwest ratatui crossterm
 agent-tui                           no harness-core reqwest command-code-provider-no-official
-command-code-provider-no-official   no harness-core ratatui crossterm agent-tui tool-bash
-tool-bash                           no harness-core reqwest ratatui crossterm
+command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
+guardrails                          no harness-core reqwest ratatui crossterm
                                     command-code-provider-no-official agent-tui
 no extension names in crates/       clean
 extensions never reference harness-core  clean
@@ -62,6 +62,13 @@ FrontendApi::prompt(text)
                  │    ├─ provider events → AgentEvent::message_* → EventBus
                  │    └─ final AssistantMessage appended to the transcript
                  ├─ execute_tool_calls (sequential / parallel)
+                 │    ├─ prepare(): argument validation
+                 │    │    ├─ before_tool_call hook      (may block)
+                 │    │    └─ PolicyGate::check          ← mandatory for every call
+                 │    │         deny → error result, execution skipped
+                 │    │         ask  → interaction prompt; anything but an
+                 │    │                approval is a refusal
+                 │    │         allow → run, with ctx.sandbox if the policy set one
                  │    └─ tool_execution_* events + tool result messages
                  ├─ finish_turn hook → turn_end
                  └─ steering / follow-up polling
@@ -72,6 +79,30 @@ FrontendApi::prompt(text)
 `AgentEvent` delivery is: reduce into `AgentState` first, then publish. A
 subscriber that takes a snapshot on `message_end` therefore already sees the
 message in the transcript.
+
+## The tool-call gateway
+
+Tools execute on one path, and that path consults a policy set before anything
+runs:
+
+```text
+crates/harness-api/src/policy.rs   ToolPolicy, PolicyDecision, ExecutionContext, SandboxSpec
+crates/harness-core/src/policy.rs  PolicyGate (merge + ask flow), SessionWorkspace
+```
+
+* A policy is an extension capability (`register_policy`), not a hook: hooks are
+  optional composition wiring, a policy is contributed by an extension and the
+  gateway is part of the executor.
+* Every registered policy evaluates every call; the decisions merge by rank
+  (`deny > ask > allow`), so one policy can never widen another one.
+* `ask` is presented through the interaction contract. A rejection, a dismissal,
+  a timeout, an abort or a frontend that cannot ask are all refusals, and the
+  result says which: "the user rejected it" is not the same message as "no answer
+  was given".
+* The core owns the session's temporary workspace (`SessionWorkspace`): a `0700`
+  directory per session with an ownership lock, a peer directory for a concurrent
+  session with the same id, and cleanup that never touches a live peer. Policies
+  receive it as `ExecutionContext` and never inspect another session.
 
 ## Public state and commands
 

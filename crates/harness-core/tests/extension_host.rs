@@ -156,6 +156,7 @@ impl Frontend for RecordingFrontend {
         FrontendManifest {
             id: "recording".into(),
             name: "Recording".into(),
+            interactions: Vec::new(),
         }
     }
 

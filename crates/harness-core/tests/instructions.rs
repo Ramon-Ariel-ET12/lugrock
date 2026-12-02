@@ -129,7 +129,13 @@ async fn an_empty_section_map_leaves_the_prompt_alone() {
         })
         .expect("leading message");
     assert!(
-        leading.keys().all(|name| name == "tools"),
-        "only the runtime's own section: {leading:?}"
+        leading
+            .keys()
+            .all(|name| matches!(name.as_str(), "tools" | "workspace")),
+        "only the runtime's own sections: {leading:?}"
+    );
+    assert!(
+        leading["workspace"].contains("Working directory"),
+        "the runtime names the workspace and the session scratch directory: {leading:?}"
     );
 }

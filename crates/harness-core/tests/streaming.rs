@@ -88,9 +88,16 @@ async fn usage_accumulates_and_context_uses_the_last_response() {
     assert_eq!(after_first.usage.input, 100);
     assert_eq!(after_first.usage.output, 20);
     assert_eq!(after_first.context.tokens, Some(120));
+    let window = after_first
+        .model
+        .as_ref()
+        .map_or(0, |model| model.context_window);
+    assert!(window > 0, "the model publishes a window");
+    let window = u32::try_from(window).expect("a context window fits in u32");
+    let expected = 120.0 / f64::from(window) * 100.0;
     assert!(
-        (after_first.context.percent.expect("window known") - 12.0).abs() < 1e-6,
-        "120 of 1000 tokens is 12%"
+        (after_first.context.percent.expect("window known") - expected).abs() < 1e-6,
+        "120 of {window} tokens"
     );
 
     ready.prompt("second").await;

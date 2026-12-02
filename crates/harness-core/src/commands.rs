@@ -23,6 +23,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn Command>> {
         Arc::new(ReloadCommand),
         Arc::new(ToolsCommand),
         Arc::new(SkillsCommand),
+        Arc::new(CompactCommand),
         Arc::new(ContextCommand),
         Arc::new(QuitCommand),
     ]
@@ -65,6 +66,59 @@ impl Command for ReloadCommand {
                 CommandOutcome::notice(summary)
             }
             Err(error) => CommandOutcome::error(format!("/reload failed: {error}")),
+        }
+    }
+}
+
+/// `/compact` — summarizes the older part of the conversation.
+pub struct CompactCommand;
+
+#[async_trait]
+impl Command for CompactCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("compact", "summarize older turns to free context space")
+            .with_usage("/compact [focus instructions…]")
+            .with_argument_hint("optional focus for the summary")
+            .with_details(&[
+                "The summary replaces the older part of the conversation in future requests.",
+                "The original transcript is kept: the session file still holds every message.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let focus = context.args.raw().to_string();
+        let focus = (!focus.is_empty()).then_some(focus);
+        let requested = focus.clone().unwrap_or_else(|| "no focus".to_string());
+        match context.api.compact(focus).await {
+            Ok(outcome) => {
+                let before = outcome
+                    .tokens_before
+                    .map_or_else(|| "unknown".to_string(), |tokens| tokens.to_string());
+                let after = outcome
+                    .tokens_after
+                    .map_or_else(|| "unknown".to_string(), |tokens| tokens.to_string());
+                let saved = outcome
+                    .tokens_before
+                    .zip(outcome.tokens_after)
+                    .map_or(0, |(before, after)| before.saturating_sub(after));
+                let mut notice = format!(
+                    "compacted {} message(s), kept {} verbatim; context {} → {} tokens \
+                     ({} reclaimed{}, generation {}, {} ms)",
+                    outcome.messages_compacted,
+                    outcome.messages_kept,
+                    before,
+                    after,
+                    saved,
+                    if outcome.estimated { ", estimated" } else { "" },
+                    outcome.checkpoint.generation,
+                    outcome.duration_ms
+                );
+                if let Some(focus) = outcome.checkpoint.focus.as_deref() {
+                    let _ = write!(notice, " — focus: {focus}");
+                }
+                CommandOutcome::notice(notice)
+            }
+            Err(error) => CommandOutcome::error(format!("/compact ({requested}) failed: {error}")),
         }
     }
 }

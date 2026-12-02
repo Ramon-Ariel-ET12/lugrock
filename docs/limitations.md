@@ -14,11 +14,17 @@ providers.
 * **One tool: `bash`.** Deliberate. A shell covers reading, searching, editing,
   building and testing, and models reach for it more reliably than for a set of
   narrow tools. Nothing in the runtime is bash-specific: the tool is an extension
-  (`extensions/tool-bash`), and `web_search`, `ask_user` or `write_plan` can be
-  added as sibling extensions without a core change.
-* **No permission prompt and no sandbox.** The tool runs with the harness's own
-  privileges. There is no allow/deny list, no per-command approval, no container.
-  Do not run it as a user whose shell you would not hand to the model.
+  (`extensions/guardrails`, which owns it because it also governs it), and
+  `web_search`, `ask_user` or `write_plan` can be added as sibling extensions
+  without a core change.
+* **A permission gateway, not a container.** Every `bash` call is evaluated by
+  Guardrails before it runs (modes, rules, Bash analysis, sensitive floor), and
+  `ask` prompts before a risky call. On Linux a Landlock launcher confines writes
+  and can deny TCP/UDP; it is not a full sandbox (no read restriction, no
+  namespaces, no seccomp), and it is absent on kernels without Landlock — the
+  policy then says so, and `sandbox.mode: required` refuses rather than running
+  unconfined. The harness process itself is not sandboxed. See
+  [guardrails.md](guardrails.md).
 * **Each call is a fresh shell.** `cd` and exported variables do not persist
   between calls; chain them (`cd x && make`) instead. A persistent session is a
   possible future extension, not a current feature.

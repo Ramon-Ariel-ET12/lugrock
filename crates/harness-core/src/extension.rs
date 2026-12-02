@@ -41,6 +41,7 @@ pub struct Registrar {
     tools: Mutex<Vec<Arc<dyn Tool>>>,
     skill_providers: Mutex<Vec<Arc<dyn harness_api::SkillProvider>>>,
     commands: Mutex<Vec<Arc<dyn harness_api::Command>>>,
+    policies: Mutex<Vec<Arc<dyn harness_api::ToolPolicy>>>,
     capabilities: Mutex<Vec<CapabilityRecord>>,
     active: Mutex<Option<String>>,
 }
@@ -63,6 +64,7 @@ impl Registrar {
             tools: Mutex::new(Vec::new()),
             skill_providers: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
+            policies: Mutex::new(Vec::new()),
             capabilities: Mutex::new(Vec::new()),
             active: Mutex::new(None),
         }
@@ -126,6 +128,10 @@ impl Registrar {
                     self.lock_commands()
                         .retain(|existing| existing.descriptor().name != name);
                 }
+                Capability::Policy(policy) => {
+                    let id = policy.id().to_string();
+                    self.lock_policies().retain(|existing| existing.id() != id);
+                }
                 _ => {}
             }
         }
@@ -154,6 +160,12 @@ impl Registrar {
     #[must_use]
     pub fn commands(&self) -> Vec<Arc<dyn harness_api::Command>> {
         self.lock_commands().clone()
+    }
+
+    /// Every registered tool policy, in registration order.
+    #[must_use]
+    pub fn policies(&self) -> Vec<Arc<dyn harness_api::ToolPolicy>> {
+        self.lock_policies().clone()
     }
 
     /// Registers a command the harness itself provides, attributed to no
@@ -200,6 +212,12 @@ impl Registrar {
 
     fn lock_commands(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::Command>>> {
         self.commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_policies(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::ToolPolicy>>> {
+        self.policies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -304,6 +322,31 @@ impl ExtensionRegistrar for Registrar {
         Ok(())
     }
 
+    fn register_policy(
+        &self,
+        policy: Arc<dyn harness_api::ToolPolicy>,
+    ) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let id = policy.id().to_string();
+        if id.trim().is_empty() {
+            return Err(ExtensionError::InvalidManifest(
+                "a policy needs a non-empty id".into(),
+            ));
+        }
+        if self
+            .lock_policies()
+            .iter()
+            .any(|existing| existing.id() == id)
+        {
+            return Err(ExtensionError::Registration(format!(
+                "duplicate policy id: {id}"
+            )));
+        }
+        self.lock_policies().push(policy.clone());
+        self.record(extension_id, Capability::Policy(policy));
+        Ok(())
+    }
+
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         match capability {
             Capability::Provider(provider) => self.register_provider(provider),
@@ -311,6 +354,7 @@ impl ExtensionRegistrar for Registrar {
             Capability::Tool(tool) => self.register_tool(tool),
             Capability::Skill(provider) => self.register_skill_provider(provider),
             Capability::Command(command) => self.register_command(command),
+            Capability::Policy(policy) => self.register_policy(policy),
             other => Err(ExtensionError::Registration(format!(
                 "capability kind `{}` is not supported yet",
                 other.kind()
@@ -585,6 +629,7 @@ fn capability_detail(capability: &Capability, rollback: bool) -> String {
         }
         Capability::Skill(provider) => format!("{prefix}skills:{}", provider.id()),
         Capability::Command(command) => format!("{prefix}command:{}", command.descriptor().name),
+        Capability::Policy(policy) => format!("{prefix}policy:{}", policy.id()),
         _ => format!("{prefix}unsupported:{}", capability.kind()),
     }
 }
@@ -659,6 +704,7 @@ mod tests {
             FrontendManifest {
                 id: "test-frontend".into(),
                 name: "Test".into(),
+                interactions: Vec::new(),
             }
         }
 
