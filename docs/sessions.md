@@ -43,7 +43,8 @@ the prompt line. `/resume <id>` (or any unambiguous prefix) skips the list and
 goes straight to that session; a prefix that matches several is refused instead
 of guessing. Escape with an empty search closes it. It is a frontend-local
 picker: the runtime lists sessions and moves the execution context, the
-interface renders the shared interaction component.
+interface renders the shared interaction component. While it is open it occupies
+the footer (the bottom of the screen), so the prompt line is not drawn under it.
 
 ```text
 ────────────────────────────────────────────────────────────────────

@@ -1116,6 +1116,7 @@ mod tests {
             pricing: None,
             cost_class: CostClass::VerifiedFree,
             base_url: None,
+            ..ModelInfo::default()
         }
     }
 
@@ -3203,10 +3204,20 @@ mod tests {
             .iter()
             .position(|row| row.contains("↑↓ select"))
             .expect("the hints are drawn");
+        // The block takes the footer's place: its hint row is the last row of the
+        // interface, and the prompt line and the metrics are not drawn under it.
+        let last = rows
+            .iter()
+            .rposition(|row| !row.trim().is_empty())
+            .expect("something is drawn");
+        assert_eq!(last, hint, "the block owns the bottom of the screen");
         assert!(
-            rows[hint + 1].contains('╭') || rows[hint + 1].contains('─'),
-            "the prompt line follows the block: {:?}",
-            rows[hint + 1]
+            !after.contains("Status: Idle") && !after.contains("Provider: Command Code"),
+            "the footer is replaced, not pushed aside:\n{after}"
+        );
+        assert!(
+            !after.contains("Status:") && !after.contains("Account credits:"),
+            "the footer rows are gone with the prompt:\n{after}"
         );
         // Nothing of the floating dialog is left: no wall beside the rows.
         assert!(

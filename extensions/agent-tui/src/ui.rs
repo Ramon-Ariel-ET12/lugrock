@@ -117,27 +117,26 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
         (chunks.to_vec(), chunks[2])
     };
 
-    // The picker sits where the input is: it takes its rows from the bottom of
-    // the conversation, directly above the prompt line, and the transcript keeps
-    // the rest. Nothing floats over the interface.
-    let conversation = chunks[0];
-    match app.interactions.open() {
-        Some(open) => {
-            let popup = open.render(conversation, look.palette, look.icons);
-            let rows = conversation.height.saturating_sub(popup.area.height);
-            draw_conversation(
-                frame,
-                Rect {
-                    height: rows,
-                    ..conversation
-                },
-                app,
-                &look,
-            );
-            draw_interaction(frame, &popup);
-        }
-        None => draw_conversation(frame, conversation, app, &look),
+    // A picker takes the footer's place: it owns the bottom of the screen, where
+    // the prompt line and the metrics were, and the transcript keeps the rows
+    // above it. Nothing floats between the conversation and the input.
+    if let Some(open) = app.interactions.open() {
+        let popup = open.render(area, look.palette, look.icons);
+        let rows = area.height.saturating_sub(popup.area.height);
+        draw_conversation(
+            frame,
+            Rect {
+                height: rows,
+                ..area
+            },
+            app,
+            &look,
+        );
+        draw_interaction(frame, &popup);
+        return;
     }
+    let conversation = chunks[0];
+    draw_conversation(frame, conversation, app, &look);
     if !boxed_input {
         draw_rule(frame, chunks[1], &look);
         draw_rule(frame, chunks[3], &look);

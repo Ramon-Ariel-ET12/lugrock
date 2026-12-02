@@ -250,11 +250,13 @@ hanging.
 ## How the TUI renders each kind
 
 `extensions/agent-tui/src/interaction.rs` renders one block from
-`PendingInteraction`. It is not a floating dialog: the block is as wide as the
-interface and takes its rows from the bottom of the transcript, directly above the
-prompt line, so a request appears where the input is. Its rows are a rule, a
-header (title, then the requester's description and any detail lines), the body,
-and a footer with the key hints:
+`PendingInteraction`. It is not a floating dialog and it is not stacked above the
+prompt either: while a request is open it **takes the footer's place** — the
+block owns the bottom of the screen where the prompt line and the metrics were,
+and the transcript keeps the rows above it. The prompt and the footer are not
+drawn under it, so there is nothing to mistake for a second input. Its rows are a
+rule, a header (title, then the requester's description and any detail lines),
+the body, and a footer with the key hints:
 
 ```text
 ────────────────────────────────────────────────────────────────────

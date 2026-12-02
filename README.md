@@ -240,7 +240,9 @@ a model or provider picker, a multi-select, a confirmation, a text prompt, a
 composite form, and the guardrails permission prompt. The runtime owns the request
 lifecycle (ids, session context, pending queue, validation, cancellation,
 timeouts) and any frontend renders it; the Ratatui picker is the first
-implementation, drawn in the prompt area rather than as a floating dialog. `/model` selects from the live catalog through it, the session
+implementation: while a request is open it takes the footer's place — the bottom
+of the screen, where the prompt line and the metrics were — rather than floating
+over the conversation or pushing the prompt down. `/model` selects from the live catalog through it, the session
 picker (`ctrl+s`) is a picker the interface owns, and the Guardrails `ask` presents
 a tool decision:
 
@@ -411,7 +413,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 674 tests, no API key needed
+cargo test --workspace           # 746 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -464,8 +466,17 @@ refuses a model whose price the catalog does not publish unless
 * **Command Code provider** — live catalog discovery (no hardcoded models),
   route selection per advertised endpoint for all three wire formats
   (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
-  reasoning, tool calls, usage, errors and cancellation, ZDR header, and
-  free-model cost safety.
+  reasoning, tool calls, usage, errors and cancellation, a classified error
+  table (401/403/400/413/422/429/502/503), bounded retries for transient
+  failures, the documented 32 MiB body limit, ZDR (including the 422), live
+  catalog refresh, and free-model cost safety.
+* **Provider-agnostic model catalog** — every provider publishes a normalized
+  `ModelInfo` (identity, limits, input/output modalities, tri-state capabilities,
+  protocols, optional pricing with currency/units, provider-specific metadata).
+  The core caches each provider's catalog with its freshness and last error,
+  refreshes one or all providers on request (keeping stale models when a
+  refresh fails), and exposes the snapshot through `FrontendApi` so the TUI,
+  a web UI or a GUI renders models without provider-specific code.
 * **Guardrails** — the mandatory tool-call gateway: a policy extension the
   runtime consults for every call, with `plan`/`auto` modes written in Markdown,
   allow/ask/deny rules, a Bash analyzer built on a real parser, a sensitive-file
