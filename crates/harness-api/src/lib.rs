@@ -65,7 +65,7 @@ pub use interaction::{
     InteractionAnswer, InteractionBody, InteractionError, InteractionEvent, InteractionEventKind,
     InteractionHost, InteractionId, InteractionKind, InteractionOption, InteractionOrigin,
     InteractionOutcome, InteractionRequest, InteractionResponse, InteractionSeverity, NotesSpec,
-    OptionId, PendingInteraction, SelectSpec, TextSpec,
+    OptionId, PendingInteraction, SelectFilter, SelectSpec, TextSpec,
 };
 pub use marketplace::{
     InstallReport, InstallScope, MarketplaceError, MarketplaceSkill, RemoveReport, ResolvedSkill,
@@ -83,7 +83,9 @@ pub use provider::{
     CompletionRequest, CreditsCapability, Provider, ProviderError, ProviderEvent, ProviderMetadata,
     ProviderStream,
 };
-pub use session::{ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, title_of};
+pub use session::{
+    ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, SessionSummary, title_of,
+};
 pub use skills::{
     DEFAULT_MAX_INSTRUCTIONS, InlineSkill, MAX_SKILL_NAME, SKILL_COMMAND_PREFIX, SKILL_FILE,
     SkillActivation, SkillActivationState, SkillArguments, SkillCommand, SkillDescriptor,

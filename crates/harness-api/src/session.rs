@@ -63,6 +63,33 @@ pub struct ActiveSession {
     pub started_at: i64,
 }
 
+/// One row of the session list, as a frontend sees it.
+///
+/// The contract cannot decide whether a session is held by a live process — that
+/// probes the system — so the runtime resolves it and hands the answer over.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Persisted metadata of the session.
+    pub meta: SessionMeta,
+    /// True when a process currently holds the session (this one included).
+    #[serde(default)]
+    pub in_use: bool,
+}
+
+impl SessionSummary {
+    /// Wraps metadata with the runtime's liveness answer.
+    #[must_use]
+    pub fn new(meta: SessionMeta, in_use: bool) -> Self {
+        Self { meta, in_use }
+    }
+
+    /// The session id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.meta.id
+    }
+}
+
 /// The first user message of a transcript, as a one-line title.
 #[must_use]
 pub fn title_of(messages: &[Message]) -> String {

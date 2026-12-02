@@ -4,10 +4,11 @@ Honest boundaries of this MVP. Nothing here is an accident.
 
 ## Out of scope (by the brief)
 
-GUI, web frontend, session persistence, databases, context compaction, skills,
-MCP, dedicated read/write/edit/grep tools, subagents, dynamic library
-loading/ABI, extension marketplaces, advanced TUI navigation, other concrete
-providers.
+GUI, web frontend, databases, MCP, dedicated read/write/edit/grep tools,
+subagents, dynamic library loading/ABI, extension marketplaces, other concrete
+providers. (Sessions, compaction, skills and a session selector are implemented;
+their own limits are in [sessions.md](sessions.md),
+[compaction.md](compaction.md) and [skills.md](skills.md).)
 
 ## Tools
 
@@ -212,8 +213,10 @@ providers.
 * **A provider that ignores the cancellation token** still cannot hang the run:
   the streaming loop races the stream against the token and synthesizes the
   aborted message. The HTTP connection is dropped when the stream is dropped.
-* **One transcript per harness.** No persistence, no branches, no compaction.
-  Restarting loses the conversation; a frontend cannot provide history.
+* **One live transcript per harness, but sessions persist.** Each turn is
+  written to `<sessions dir>/<id>/session.json`, and a frontend can list and
+  resume sessions (`Ctrl+S`). There are no branches and no rewind: resuming
+  continues a session, it does not fork one. See [sessions.md](sessions.md).
 * **Tool results are not part of context accounting** in the way a compaction
   aware app would do it: context tokens come from the last assistant usage, per
   Pi's `calculateContextTokens`.
@@ -250,3 +253,30 @@ providers.
   directories; binary files are replaced by a note).
 * **Logging in TUI mode goes to a file** (`own-harness.log` by default) because
   stdout/stderr belong to the interface. `HARNESS_LOG` selects the filter.
+
+## Context compaction
+
+Compaction is summarization, and summarization is lossy. The checkpoint keeps what
+the template and the focus ask for; a detail nobody wrote down is gone from the
+*request*, though it stays in the session file.
+
+- The token measure is a local estimate (one token per four UTF-8 bytes plus
+  overhead). It over-counts, which is the safe direction, but it can disagree with
+  the provider; provider-reported prompt tokens replace it after the next response.
+- A model that publishes no context window gets no automatic threshold. Only
+  overflow recovery applies there.
+- One checkpoint is active at a time. Older checkpoints are recorded in the
+  session file but there is no API to rewind to one.
+- Compaction runs in the foreground: on `/compact`, or before the request that
+  would otherwise overflow. There is no background "summarize early and hold it"
+  pass, because keeping an unused summary valid would need a second snapshot and
+  invalidation protocol for a failure mode the foreground pass already covers.
+- The summary request spends tokens, including provider "thinking" output that the
+  request cannot switch off on every model. Its usage is added to the session
+  totals; cost only when the catalog publishes a price.
+- `/compact` is refused while a run is active: the transcript is still growing.
+  The command says so instead of summarizing half a turn.
+- If the summarization request itself exceeds the model's limit, the compaction
+  fails and the previous context stays in force; there is no recursive reduction
+  of the summarization input.
+- See [compaction.md](compaction.md) for the full design and the template.

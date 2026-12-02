@@ -91,6 +91,10 @@ pub struct Agent {
     registry: Arc<ProviderRegistry>,
     hooks: AgentHooks,
     settings: RuntimeSettings,
+    /// Session id in force. It starts as the configured one and changes when a
+    /// persisted session is resumed, so provider cache keys and the file a turn
+    /// is written to both follow the session the user is looking at.
+    session_id: Mutex<Option<String>>,
     steering: Mutex<PendingQueue>,
     follow_up: Mutex<PendingQueue>,
     active: Mutex<Option<Arc<ActiveRun>>>,
@@ -151,6 +155,7 @@ impl Agent {
             bus,
             registry,
             hooks,
+            session_id: Mutex::new(settings.session_id.clone()),
             settings,
             steering: Mutex::new(PendingQueue::new(steering_mode)),
             follow_up: Mutex::new(PendingQueue::new(follow_up_mode)),
@@ -238,6 +243,24 @@ impl Agent {
         &self.compaction
     }
 
+    /// The session id in force, which changes when a session is resumed.
+    #[must_use]
+    pub fn current_session_id(&self) -> Option<String> {
+        self.session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Points the agent at another session: later turns are written to it and
+    /// provider requests carry its id.
+    pub fn set_session_id(&self, id: Option<String>) {
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
     /// Attaches the session store compaction checkpoints are persisted to.
     pub fn set_session_store(&self, store: crate::session::SessionStore) {
         *self
@@ -307,15 +330,18 @@ impl Agent {
             )
         };
         let file = crate::session::SessionFile::new(
-            self.settings
-                .session_id
-                .clone()
+            self.current_session_id()
                 .unwrap_or_else(|| "session".to_string()),
             messages,
             compaction,
             model,
         );
         store.save(&file)?;
+        // The first write is also when a new session becomes visible; claiming
+        // it here means a selector can tell that this process holds it.
+        if let Err(error) = crate::session::claim(&store, &file.id) {
+            tracing::warn!(%error, session = %file.id, "the session could not be claimed");
+        }
         Ok(Some(store.root().to_path_buf()))
     }
 
@@ -386,6 +412,13 @@ impl Agent {
         .await;
 
         let started = Instant::now();
+        tracing::info!(
+            reason = %reason,
+            covered = plan.covered_messages,
+            kept = messages.len() - plan.keep_from,
+            model = %model.id,
+            "compaction: requesting a summary"
+        );
         let request = crate::compaction::summary_request(
             &config,
             &model,
@@ -393,9 +426,10 @@ impl Agent {
             &plan,
             previous.as_ref(),
             focus.as_deref(),
-            self.settings.session_id.clone(),
+            self.current_session_id(),
         );
         let (raw, usage) = self.summarize(request, cancel).await?;
+        tracing::info!(chars = raw.chars().count(), "compaction: summary received");
         let summary = crate::compaction::validate_summary(&config, &raw)?;
 
         // The projection after this checkpoint, so the reported and displayed
@@ -492,7 +526,26 @@ impl Agent {
     }
 
     /// Runs the summarization request and returns its text and usage.
+    ///
+    /// Bounded by the configured timeout: a provider that streams forever must
+    /// fail the compaction, not freeze the session.
     async fn summarize(
+        &self,
+        request: CompletionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(String, harness_api::Usage), HarnessError> {
+        let limit = std::time::Duration::from_secs(self.compaction.summarizer_timeout_seconds);
+        match tokio::time::timeout(limit, self.summarize_inner(request, cancel)).await {
+            Ok(result) => result,
+            Err(_) => Err(CompactionError::Provider(format!(
+                "the summarizer did not finish within {}s",
+                limit.as_secs()
+            ))
+            .into()),
+        }
+    }
+
+    async fn summarize_inner(
         &self,
         request: CompletionRequest,
         cancel: &CancellationToken,
@@ -1371,7 +1424,7 @@ impl Agent {
             tools,
             thinking_level,
             max_output_tokens: run.max_output_tokens,
-            session_id: self.settings.session_id.clone(),
+            session_id: self.current_session_id(),
         };
 
         let started = Instant::now();

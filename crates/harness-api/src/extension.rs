@@ -81,6 +81,13 @@ impl fmt::Display for CapabilityKind {
 pub trait PromptSectionProvider: Send + Sync {
     /// The sections to apply now. A section absent from the map is removed.
     fn sections(&self) -> BTreeMap<String, String>;
+
+    /// Re-targets the provider at `root`, the workspace the runtime just moved
+    /// into (a resumed session whose directory is not the process's).
+    ///
+    /// The default does nothing, which is right for a provider that has no
+    /// directory: its sections are equally valid everywhere.
+    fn set_root(&self, _root: &std::path::Path) {}
 }
 
 /// What an extension declares about itself.
@@ -692,6 +699,36 @@ pub trait FrontendApi: crate::interaction::InteractionHost {
     /// Writes the session now, when a store is configured.
     async fn save_session(&self) -> Result<Option<std::path::PathBuf>, HarnessError> {
         Ok(None)
+    }
+
+    /// Every persisted session, newest activity first.
+    ///
+    /// Empty when the runtime has no session store. `in_use` is resolved by the
+    /// runtime, because deciding whether a pid is alive probes the system.
+    fn sessions(&self) -> Vec<crate::session::SessionSummary> {
+        Vec::new()
+    }
+
+    /// The id of the session this runtime currently holds, when it has one.
+    fn session_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Resumes a persisted session in place.
+    ///
+    /// The runtime keeps the same process: it loads the transcript, moves the
+    /// execution context to the session's own workspace, restores its model when
+    /// that model is still offered, and continues writing to the same session
+    /// file. It refuses while a run is active, when the session is held by
+    /// another live process, and when its workspace no longer exists — it never
+    /// silently redirects a session to a different directory.
+    async fn resume_session(
+        &self,
+        id: &str,
+    ) -> Result<crate::session::SessionSummary, HarnessError> {
+        Err(HarnessError::Message(format!(
+            "this frontend cannot resume session `{id}`"
+        )))
     }
 
     /// Every slash command a frontend may run, in registration order.

@@ -43,6 +43,13 @@ pub struct CompactionConfig {
     pub reserve_tokens: u64,
     /// Hard cap on a summary, in characters.
     pub max_summary_chars: usize,
+    /// How long the summarizer may take before the attempt is abandoned.
+    ///
+    /// A provider that never finishes must not leave a user waiting forever: the
+    /// compaction fails, the previous context stays in use, and the user can
+    /// retry.
+    #[serde(default = "default_summarizer_timeout")]
+    pub summarizer_timeout_seconds: u64,
     /// Model used to summarize; the session model when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelId>,
@@ -57,9 +64,14 @@ impl Default for CompactionConfig {
             min_recent_messages: 1,
             reserve_tokens: 4_096,
             max_summary_chars: 24_000,
+            summarizer_timeout_seconds: default_summarizer_timeout(),
             model: None,
         }
     }
+}
+
+fn default_summarizer_timeout() -> u64 {
+    180
 }
 
 impl CompactionConfig {
@@ -80,6 +92,7 @@ impl CompactionConfig {
         self.min_recent_messages = self.min_recent_messages.min(1_000);
         self.reserve_tokens = self.reserve_tokens.min(1_000_000);
         self.max_summary_chars = self.max_summary_chars.clamp(1_000, 200_000);
+        self.summarizer_timeout_seconds = self.summarizer_timeout_seconds.clamp(5, 3_600);
         self
     }
 }
@@ -203,6 +216,10 @@ pub struct CompactionState {
     pub kept_messages: usize,
     /// Summary length in characters.
     pub summary_chars: usize,
+    /// The summary text itself, so a frontend can show the compacted context
+    /// exactly as the model receives it.
+    #[serde(default)]
+    pub summary: String,
     /// Creation time.
     pub created_at: u64,
     /// Estimated request tokens after compaction, when known.
@@ -220,6 +237,7 @@ impl CompactionState {
             covered_messages: covered,
             kept_messages: messages.saturating_sub(1 + covered),
             summary_chars: checkpoint.summary.chars().count(),
+            summary: checkpoint.summary.clone(),
             created_at: checkpoint.created_at,
             tokens_after: checkpoint.tokens_after,
         }

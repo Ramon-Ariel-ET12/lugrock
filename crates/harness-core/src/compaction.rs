@@ -22,7 +22,7 @@ pub const EXCERPT_CHARS: usize = 4_000;
 pub const MIN_SUMMARY_CHARS: usize = 40;
 
 /// The output budget requested for the summarizer.
-pub const SUMMARY_OUTPUT_TOKENS: u32 = 4_096;
+pub const SUMMARY_OUTPUT_TOKENS: u32 = 1_024;
 
 /// What a compaction is about to do.
 #[derive(Debug, Clone, PartialEq)]

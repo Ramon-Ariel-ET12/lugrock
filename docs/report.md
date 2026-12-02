@@ -580,7 +580,8 @@ Summarised from `docs/limitations.md`:
   credits are always `unavailable` for Command Code models.
 * `/reload` re-runs the extension lifecycle; it cannot re-import compiled code,
   and it is refused while a run is active.
-* One transcript per harness: no persistence, no compaction, no branching.
+* One transcript per harness: sessions persist (opt-in `session_dir`) and
+  compaction has one active checkpoint; branching is out of scope.
 * No dynamic extension loading; extensions are compile-time crates registered by
   the composition layer.
 * Tool arguments are validated as "must be a JSON object", not against their full

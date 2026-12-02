@@ -11,8 +11,10 @@ use harness_api::{
     ExecutionContext, ExtensionConfig, ExtensionError, ExtensionState, Frontend, FrontendApi,
     FrontendError, HarnessError, HarnessExtension, InteractionHost, InteractionId,
     InteractionOutcome, InteractionRequest, InteractionResponse, Message, ModelId, ModelInfo,
-    PendingInteraction, QueueMode, RunId, Subscription, ThinkingLevel, Tool, ToolExecutionMode,
+    PendingInteraction, QueueMode, RunId, SessionSummary, Subscription, ThinkingLevel, Tool,
+    ToolExecutionMode,
 };
+use std::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::{Agent, RuntimeSettings};
@@ -346,6 +348,21 @@ impl HarnessBuilder {
                     tracing::warn!(%error, session = %session_id, "session file not restored");
                 }
             }
+            if let Some(meta) = store
+                .load(&session_id)
+                .ok()
+                .flatten()
+                .map(|file| file.meta())
+            {
+                match crate::session::claim(&store, &meta.id) {
+                    Ok(true) => tracing::info!(session = %meta.id, "session claimed"),
+                    Ok(false) => tracing::warn!(
+                        session = %meta.id,
+                        "session is held by another live process; this run reads it only"
+                    ),
+                    Err(error) => tracing::warn!(%error, "session claim failed"),
+                }
+            }
             agent.set_session_store(store);
         }
         agent.set_policy(policy);
@@ -369,7 +386,12 @@ impl HarnessBuilder {
             extensions,
             skills,
             interactions,
-            context,
+            context: RwLock::new(context),
+            store: self
+                .config
+                .session_dir
+                .clone()
+                .map(crate::session::SessionStore::new),
             workspace: Arc::new(workspace),
             require_tool_policy: self.config.require_tool_policy,
             commands,
@@ -409,6 +431,153 @@ fn workspace_section(context: &ExecutionContext) -> String {
     )
 }
 
+/// Reads the execution context, recovering from a poisoned lock: a panicking
+/// policy must not make the harness unusable.
+fn read_context(inner: &Arc<Inner>) -> std::sync::RwLockReadGuard<'_, ExecutionContext> {
+    inner
+        .context
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Inner {
+    /// The session id in force.
+    fn session_id(&self) -> String {
+        self.context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_id
+            .clone()
+    }
+
+    /// Persisted sessions, newest activity first, with liveness resolved.
+    fn sessions(&self) -> Vec<SessionSummary> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        match store.list() {
+            Ok(metas) => metas
+                .into_iter()
+                .map(|meta| {
+                    let in_use = crate::session::is_active(&meta);
+                    SessionSummary::new(meta, in_use)
+                })
+                .collect(),
+            Err(error) => {
+                // A broken session directory is reported, never hidden: the
+                // selector then says the list could not be read.
+                tracing::warn!(%error, "session listing failed");
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Only this process's claim is released; a session another process took
+        // over keeps its marker.
+        if let Some(store) = &self.store {
+            let id = self.session_id();
+            let _ = crate::session::release(store, &id);
+        }
+    }
+}
+
+/// Resumes a persisted session in the same process.
+///
+/// The current session is written first, so switching never loses a turn. The
+/// execution context then moves to the session's own workspace, which is what
+/// makes the tools and the policy operate there; a workspace that no longer
+/// exists is refused instead of being replaced by the current one.
+async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, HarnessError> {
+    if inner.agent.is_running() {
+        return Err(HarnessError::AlreadyRunning);
+    }
+    let store = inner.store.clone().ok_or_else(|| {
+        HarnessError::Message(
+            "this harness keeps no sessions: start it with a session directory".to_string(),
+        )
+    })?;
+    let meta = store
+        .meta(id)
+        .map_err(HarnessError::Message)?
+        .ok_or_else(|| {
+            HarnessError::Message(format!("no session `{id}` in {}", store.root().display()))
+        })?;
+    if crate::session::held_by_another(&meta, std::process::id()) {
+        let pid = meta.active.map_or(0, |active| active.pid);
+        return Err(HarnessError::Message(format!(
+            "session `{id}` is in use by process {pid}; close it there first"
+        )));
+    }
+    let workspace = std::fs::canonicalize(&meta.workspace).map_err(|error| {
+        HarnessError::Message(format!(
+            "the workspace of session `{id}` ({}) cannot be opened: {error}.              The session is left untouched rather than moved to another directory",
+            meta.workspace.display()
+        ))
+    })?;
+    if !workspace.is_dir() {
+        return Err(HarnessError::Message(format!(
+            "the workspace of session `{id}` ({}) is not a directory",
+            workspace.display()
+        )));
+    }
+    let file = store
+        .load(id)
+        .map_err(HarnessError::Message)?
+        .ok_or_else(|| {
+            HarnessError::Message(format!("the transcript of session `{id}` is missing"))
+        })?;
+
+    let previous = inner.session_id();
+    if let Err(error) = inner.agent.save_session() {
+        tracing::warn!(%error, session = %previous, "the previous session could not be written");
+    }
+    let _ = crate::session::release(&store, &previous);
+
+    inner.agent.set_session_id(Some(id.to_string()));
+    let restored = inner.agent.restore_session(&file);
+    inner.agent.set_session_store(store.clone());
+    if let Some(model) = file.model.clone()
+        && set_model(inner, model).await.is_err()
+    {
+        tracing::warn!(session = %id, "the session's model is no longer offered; keeping the current one");
+    }
+    {
+        let context = ExecutionContext::new(id, &workspace, inner.workspace.path());
+        inner
+            .agent
+            .set_prompt_section(WORKSPACE_SECTION, workspace_section(&context));
+        *inner
+            .context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context;
+    }
+    // Project instructions belong to the workspace, so the provider follows the
+    // session. Sections it no longer returns are removed by the refresh.
+    if let Some(provider) = &inner.prompt_section_provider {
+        provider.set_root(&workspace);
+    }
+    refresh_prompt_sections(inner);
+    refresh_policy(inner);
+    let claimed = crate::session::claim(&store, id).map_err(HarnessError::Message)?;
+    tracing::info!(
+        session = %id,
+        messages = restored,
+        workspace = %workspace.display(),
+        claimed,
+        "session resumed"
+    );
+
+    let meta = store
+        .meta(id)
+        .map_err(HarnessError::Message)?
+        .unwrap_or(meta);
+    let in_use = crate::session::is_active(&meta);
+    Ok(SessionSummary::new(meta, in_use))
+}
+
 /// Resolves a directory to a real path, falling back to the path as given when
 /// it cannot be canonicalized (a missing directory is a runtime error later).
 fn canonical_dir(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -421,7 +590,11 @@ struct Inner {
     extensions: Arc<ExtensionHost>,
     skills: Arc<crate::skills::SkillRuntime>,
     interactions: Arc<InteractionHub>,
-    context: ExecutionContext,
+    /// The execution context every policy and tool call sees. It changes when a
+    /// persisted session is resumed: that session's workspace is its own.
+    context: RwLock<ExecutionContext>,
+    /// Persisted sessions, when the composition layer configured a directory.
+    store: Option<crate::session::SessionStore>,
     /// Keeps the session workspace alive for the harness's lifetime; its `Drop`
     /// removes the directory.
     workspace: Arc<SessionWorkspace>,
@@ -501,7 +674,7 @@ fn refresh_policy(inner: &Arc<Inner>) {
         .join(", ");
     inner.agent.set_policy(PolicyGate::new(
         policies,
-        inner.context.clone(),
+        read_context(inner).clone(),
         inner.require_tool_policy,
     ));
     tracing::info!(policies = %names, "tool-call policy gateway after reload");
@@ -585,8 +758,8 @@ impl Harness {
 
     /// The execution context every policy evaluates in.
     #[must_use]
-    pub fn execution_context(&self) -> &ExecutionContext {
-        &self.inner.context
+    pub fn execution_context(&self) -> ExecutionContext {
+        read_context(&self.inner).clone()
     }
 
     /// The session's private scratch directory.
@@ -1130,6 +1303,18 @@ impl FrontendApi for AgentHandle {
             .agent
             .save_session()
             .map_err(HarnessError::Message)
+    }
+
+    fn sessions(&self) -> Vec<SessionSummary> {
+        self.inner.sessions()
+    }
+
+    fn session_id(&self) -> Option<String> {
+        Some(self.inner.session_id())
+    }
+
+    async fn resume_session(&self, id: &str) -> Result<SessionSummary, HarnessError> {
+        resume_session(&self.inner, id).await
     }
 
     fn commands(&self) -> Vec<harness_api::CommandDescriptor> {

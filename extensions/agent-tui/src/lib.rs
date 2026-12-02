@@ -25,6 +25,7 @@ pub mod interaction;
 pub mod keys;
 pub mod layout;
 pub mod palette;
+pub mod sessions;
 pub mod ui;
 
 use std::sync::Arc;
@@ -331,6 +332,12 @@ pub async fn handle_key(
     }
 
     let action = keys::action_for(key, app.is_running());
+    if action == Action::OpenSessions {
+        if !sessions::open(app, api) {
+            app.record_error("a prompt is already open; answer or close it first");
+        }
+        return Ok(false);
+    }
     if action == Action::Abort {
         api.abort();
         app.refresh(api.snapshot());
@@ -392,6 +399,7 @@ async fn handle_interaction_key(
         KeyOutcome::Redraw => Ok(false),
         KeyOutcome::Cancel => {
             if local {
+                app.local_picker = None;
                 app.interactions.close_open();
                 return Ok(false);
             }
@@ -407,6 +415,12 @@ async fn handle_interaction_key(
         KeyOutcome::Submit(answer) => {
             if local {
                 app.interactions.store_local_answer(answer);
+                if app.local_picker.take().is_some() {
+                    let answer = app.interactions.take_local_answer();
+                    if let Some(answer) = answer {
+                        return Ok(sessions::apply_answer(app, api, &answer).await);
+                    }
+                }
                 return Ok(false);
             }
             match api
@@ -638,6 +652,10 @@ mod tests {
         interaction_cancels:
             Mutex<Vec<(harness_api::InteractionId, harness_api::CancellationReason)>>,
         respond_error: Mutex<Option<harness_api::HarnessError>>,
+        sessions: Mutex<Vec<harness_api::SessionSummary>>,
+        session_id: Mutex<Option<String>>,
+        resume_calls: Mutex<Vec<String>>,
+        resume_error: Mutex<Option<harness_api::HarnessError>>,
     }
 
     impl MockRuntime {
@@ -662,6 +680,10 @@ mod tests {
                 interaction_responses: Mutex::new(Vec::new()),
                 interaction_cancels: Mutex::new(Vec::new()),
                 respond_error: Mutex::new(None),
+                sessions: Mutex::new(Vec::new()),
+                session_id: Mutex::new(Some("current".into())),
+                resume_calls: Mutex::new(Vec::new()),
+                resume_error: Mutex::new(None),
             })
         }
 
@@ -727,6 +749,18 @@ mod tests {
 
         fn fail_respond(&self, error: harness_api::HarnessError) {
             *self.respond_error.lock().unwrap() = Some(error);
+        }
+
+        fn set_sessions(&self, sessions: Vec<harness_api::SessionSummary>) {
+            *self.sessions.lock().unwrap() = sessions;
+        }
+
+        fn resume_calls(&self) -> Vec<String> {
+            self.resume_calls.lock().unwrap().clone()
+        }
+
+        fn fail_resume(&self, error: harness_api::HarnessError) {
+            *self.resume_error.lock().unwrap() = Some(error);
         }
     }
 
@@ -880,6 +914,33 @@ mod tests {
                         name: name.to_string(),
                     })
                 })
+        }
+
+        fn sessions(&self) -> Vec<harness_api::SessionSummary> {
+            self.sessions.lock().unwrap().clone()
+        }
+
+        fn session_id(&self) -> Option<String> {
+            self.session_id.lock().unwrap().clone()
+        }
+
+        async fn resume_session(
+            &self,
+            id: &str,
+        ) -> Result<harness_api::SessionSummary, harness_api::HarnessError> {
+            if let Some(error) = self.resume_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let summary = self
+                .sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|session| session.id() == id)
+                .cloned()
+                .ok_or_else(|| harness_api::HarnessError::Message(format!("no session `{id}`")))?;
+            self.resume_calls.lock().unwrap().push(id.to_string());
+            Ok(summary)
         }
 
         fn commands(&self) -> Vec<harness_api::CommandDescriptor> {
@@ -1101,6 +1162,312 @@ mod tests {
 
     fn key(code: crossterm::event::KeyCode) -> KeyEvent {
         KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn session(
+        id: &str,
+        title: &str,
+        workspace: &str,
+        updated_at: i64,
+    ) -> harness_api::SessionSummary {
+        harness_api::SessionSummary::new(
+            harness_api::SessionMeta {
+                version: 1,
+                id: id.into(),
+                title: title.into(),
+                workspace: std::path::PathBuf::from(workspace),
+                created_at: updated_at,
+                updated_at,
+                model: None,
+                messages: 4,
+                active: None,
+            },
+            false,
+        )
+    }
+
+    fn real_dir(label: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "tui-selector-{label}-{}-{}",
+            std::process::id(),
+            harness_api::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.display().to_string()
+    }
+
+    fn ctrl_s() -> KeyEvent {
+        KeyEvent::new(
+            crossterm::event::KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_opens_the_session_picker_with_both_tabs_and_the_search_line() {
+        let here = real_dir("home");
+        let elsewhere = real_dir("elsewhere");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("a", "in this project", &here, 20),
+            session("b", "elsewhere entirely", &elsewhere, 10),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+
+        let open = app.interactions.open().expect("the picker is open");
+        assert_eq!(open.request().title, "Resume a session");
+        assert_eq!(open.filters().len(), 2, "exactly two tabs");
+        assert_eq!(open.filter_label(), Some("All"));
+        assert!(open.is_searchable());
+        let screen = render_ascii(&mut app, 110, 40);
+        assert!(screen.contains("All"), "{screen}");
+        assert!(screen.contains("Workspace"), "{screen}");
+        assert!(screen.contains("search:"), "{screen}");
+        assert!(screen.contains("in this project"), "{screen}");
+        assert!(screen.contains("elsewhere entirely"), "{screen}");
+        assert!(screen.contains("/tmp/"), "the directory is shown: {screen}");
+        assert_eq!(app.local_picker, Some(crate::app::LocalPicker::Sessions));
+    }
+
+    #[tokio::test]
+    async fn the_workspace_tab_removes_sessions_from_another_directory() {
+        let here = real_dir("ws-home");
+        let elsewhere = real_dir("ws-other");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("a", "in this project", &here, 20),
+            session("b", "elsewhere entirely", &elsewhere, 10),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Right),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.interactions.open().expect("open").filter_label(),
+            Some("Workspace")
+        );
+        let screen = render_ascii(&mut app, 110, 40);
+        assert!(screen.contains("in this project"), "{screen}");
+        assert!(
+            !screen.contains("elsewhere entirely"),
+            "another directory is not in this workspace:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_resumes_the_highlighted_session_and_follows_its_workspace() {
+        let here = real_dir("resume-home");
+        let elsewhere = real_dir("resume-other");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("a", "the newest", &here, 30),
+            session("b", "the other one", &elsewhere, 20),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+        // The newest resumable session is preselected; Enter takes it.
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Enter),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(runtime.resume_calls(), vec!["a".to_string()]);
+        assert!(app.interactions.open().is_none(), "the picker closes");
+        assert_eq!(app.local_picker, None);
+        assert_eq!(
+            app.root,
+            std::path::PathBuf::from(here),
+            "the interface follows the resumed workspace"
+        );
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("resumed `the newest`")),
+            "{:?}",
+            app.notices
+        );
+    }
+
+    #[tokio::test]
+    async fn resuming_into_another_workspace_moves_the_interface_root() {
+        let here = real_dir("cross-home");
+        let elsewhere = real_dir("cross-other");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("a", "in this project", &here, 10),
+            session("b", "from the other project", &elsewhere, 20),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+        // The default is the newest (b); Down moves to a and back up to b.
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Enter),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.resume_calls(), vec!["b".to_string()]);
+        assert_eq!(app.root, std::path::PathBuf::from(elsewhere));
+    }
+
+    #[tokio::test]
+    async fn a_refused_resume_is_reported_and_keeps_the_workspace() {
+        let here = real_dir("refused-home");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![session("a", "target", &here, 10)]);
+        runtime.fail_resume(harness_api::HarnessError::Message(
+            "session `a` is in use by process 42".into(),
+        ));
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Enter),
+        )
+        .await
+        .unwrap();
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("in use by process 42")),
+            "{:?}",
+            app.error
+        );
+        assert_eq!(app.root, std::path::PathBuf::from(&here));
+    }
+
+    #[tokio::test]
+    async fn typing_searches_and_escape_clears_then_closes_without_resuming() {
+        let here = real_dir("search-home");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("a", "alpha", &here, 20),
+            session("b", "beta", &here, 10),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+
+        for character in "beta".chars() {
+            handle_key(
+                &mut app,
+                runtime.as_ref(),
+                KeyEvent::new(
+                    crossterm::event::KeyCode::Char(character),
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let screen = render_ascii(&mut app, 110, 40);
+        assert!(screen.contains("beta"), "{screen}");
+        assert!(
+            !screen.contains("alpha"),
+            "the search filters rows:\n{screen}"
+        );
+
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Esc),
+        )
+        .await
+        .unwrap();
+        assert!(
+            app.interactions.open().is_some(),
+            "esc clears the query first"
+        );
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Esc),
+        )
+        .await
+        .unwrap();
+        assert!(
+            app.interactions.open().is_none(),
+            "then it closes the picker"
+        );
+        assert!(runtime.resume_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ctrl_s_is_ignored_while_a_runtime_request_owns_the_keyboard() {
+        let here = real_dir("stack-home");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![session("a", "target", &here, 10)]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        app.interactions.requested(harness_api::PendingInteraction {
+            id: harness_api::InteractionId::new("policy-1"),
+            request: harness_api::InteractionRequest::text(
+                harness_api::InteractionOrigin::new("policy"),
+                "allow this?",
+                harness_api::TextSpec::new("Answer"),
+            ),
+            session: None,
+            created_at: 0,
+        });
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+        let open = app.interactions.open().expect("open");
+        assert_eq!(
+            open.request().title,
+            "allow this?",
+            "the modal request keeps the screen"
+        );
+        assert_eq!(
+            app.local_picker, None,
+            "a picker never covers a request the runtime is waiting on"
+        );
+        assert!(runtime.resume_calls().is_empty());
+        assert!(app.error.is_none(), "{:?}", app.error);
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_explains_both_tabs() {
+        let here = real_dir("empty-home");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+        handle_key(&mut app, runtime.as_ref(), ctrl_s())
+            .await
+            .unwrap();
+        let screen = render_ascii(&mut app, 110, 40);
+        assert!(screen.contains("No sessions yet"), "{screen}");
+        handle_key(
+            &mut app,
+            runtime.as_ref(),
+            key(crossterm::event::KeyCode::Right),
+        )
+        .await
+        .unwrap();
+        let screen = render_ascii(&mut app, 110, 40);
+        assert!(screen.contains("No sessions in this workspace"), "{screen}");
     }
 
     #[tokio::test]

@@ -16,6 +16,11 @@ use harness_api::{AgentSnapshot, Content, Message, ToolDeclaration};
 /// produce the same text and a test can assert on it.
 #[must_use]
 pub fn request_markdown(snapshot: &AgentSnapshot) -> String {
+    // With a checkpoint the request is not the raw transcript: the covered prefix
+    // is replaced by its summary message. A dump that showed the raw transcript
+    // would be lying about what the model receives.
+    let projected = projected_messages(snapshot);
+    let messages: &[Message] = projected.as_deref().unwrap_or(&snapshot.messages);
     let mut out = String::new();
     out.push_str("# Request\n\n");
     out.push_str("What the harness sends to the model right now: the system prompt\n");
@@ -47,28 +52,55 @@ pub fn request_markdown(snapshot: &AgentSnapshot) -> String {
     let _ = writeln!(
         out,
         "- **messages**: {} ({} tool result(s))",
-        snapshot.messages.len(),
-        snapshot
-            .messages
+        messages.len(),
+        messages
             .iter()
             .filter(|message| matches!(message, Message::ToolResult(_)))
             .count()
     );
+    if let Some(compaction) = &snapshot.compaction {
+        let _ = writeln!(
+            out,
+            "- **compaction**: generation {}, {} message(s) summarized, {} kept verbatim",
+            compaction.generation, compaction.covered_messages, compaction.kept_messages
+        );
+    }
     out.push('\n');
 
-    render_system(&mut out, snapshot);
+    render_system(&mut out, messages);
     render_tools(&mut out, &snapshot.tools);
-    render_transcript(&mut out, snapshot);
+    render_transcript(&mut out, messages);
     render_usage(&mut out, snapshot);
     out
 }
 
-fn render_system(out: &mut String, snapshot: &AgentSnapshot) {
+/// The request projection the runtime uses, derived from the snapshot.
+fn projected_messages(snapshot: &AgentSnapshot) -> Option<Vec<Message>> {
+    let compaction = snapshot.compaction.as_ref()?;
+    let covered = compaction.covered_messages;
+    if covered == 0 || 1 + covered >= snapshot.messages.len() {
+        return None;
+    }
+    let mut projected = Vec::with_capacity(snapshot.messages.len() - covered);
+    projected.push(snapshot.messages[0].clone());
+    projected.push(Message::User(harness_api::UserMessage::text(
+        harness_api::SUMMARY_OPEN.to_string()
+            + "\n"
+            + &compaction.summary
+            + "\n"
+            + harness_api::SUMMARY_CLOSE,
+        harness_api::now_millis(),
+    )));
+    projected.extend_from_slice(&snapshot.messages[1 + covered..]);
+    Some(projected)
+}
+
+fn render_system(out: &mut String, messages: &[Message]) {
     // The leading system message plus every later one: a reload or a tool-loadout
     // change appends a system message carrying only sections, and those are part
     // of what the model reads.
     let mut first = true;
-    for message in snapshot.messages.iter() {
+    for message in messages {
         let Message::System(system) = message else {
             continue;
         };
@@ -150,12 +182,12 @@ fn render_tools(out: &mut String, tools: &[harness_api::ToolDescriptor]) {
     }
 }
 
-fn render_transcript(out: &mut String, snapshot: &AgentSnapshot) {
+fn render_transcript(out: &mut String, messages: &[Message]) {
     out.push_str("## Transcript\n\n");
     let mut users = 0;
     let mut assistants = 0;
     let mut results = 0;
-    for message in snapshot.messages.iter() {
+    for message in messages {
         match message {
             Message::System(_) => {}
             Message::User(user) => {

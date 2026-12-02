@@ -5,7 +5,7 @@
 | Crate | Role | May depend on |
 |---|---|---|
 | `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
-| `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host. | `harness-api`, tokio, futures, tracing, uuid, serde_json |
+| `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
@@ -347,6 +347,8 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
    frontend-facing `system_prompt` stays the user's text.
 7. **Hooks are optional trait objects.** `prepare_request`, `prepare_next_turn`,
    `finish_turn`, `before_tool_call`, `after_tool_call` are implemented, because
-   they are part of Pi's loop control flow. `convert_to_llm` and
-   `transform_context` are documented as not applicable (our transcript is always
-   LLM-shaped, and compaction is out of scope).
+   they are part of Pi's loop control flow. `convert_to_llm` is not applicable
+   (our transcript is always LLM-shaped); context compaction, which Pi leaves to
+   a hook, is a runtime capability here (`src/compaction.rs`,
+   `src/session.rs`), because it has to run at the request boundary and commit a
+   checkpoint atomically rather than as a caller's convenience.

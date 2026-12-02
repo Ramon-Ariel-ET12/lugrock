@@ -158,6 +158,40 @@ total, so a huge file cannot crowd out the conversation. The config directory is
 the harness's own (`~/.config/own-harness` by default); themes and other user
 settings will live there next to the global `AGENTS.md`.
 
+## Context compaction
+
+A long conversation fills the model's context window. `/compact` summarizes the
+older part of the conversation and keeps the recent messages verbatim:
+
+```text
+❯ /compact preserve the implementation decisions and pending tasks
+  compacted 14 message(s), kept 6 verbatim; context 96,204 → 21,880 tokens (74,324
+  reclaimed, estimated, generation 1, 412 ms) — focus: preserve the implementation…
+```
+
+The transcript is never rewritten: compaction changes what the *next request*
+contains (a summary message followed by the untouched tail), so the conversation
+view, `/context` and the session file still hold every message.
+
+- **Automatic**: before each request, at a turn boundary, the runtime measures the
+  projected request and compacts at 85 % of the model's input limit
+  (`context_window − min(max_output + reserve, window/2)`). A model that publishes
+  no window gets no threshold — nothing is invented.
+- **Overflow recovery**: when a provider explicitly reports that the request was
+  too large, the runtime compacts and retries the same request exactly once.
+- **Checkpoints persist**: `<config dir>/sessions/<id>/session.json` holds the
+  transcript *and* its checkpoint; resuming with the same `--session-id` continues
+  on the compacted context. Writes are atomic, and the checkpoint is written before
+  it is used.
+- **Focus** only steers what the summary emphasizes; it cannot delete requirements
+  or constraints from it.
+
+Sizes, thresholds, timeouts and the store are configured with
+`CompactionConfig`, `--compaction-threshold`, `--compaction-keep`,
+`--no-compaction`, `--session-dir` and `--no-session-store`. The design, the
+summary template and its honest limits are in
+[docs/compaction.md](docs/compaction.md).
+
 ## Skills
 
 Skills are self-contained packages — instructions, scripts, references, assets,
@@ -220,6 +254,29 @@ presents each kind as a reference consumer:
 Keys inside the modal: `↑`/`↓` move, `space` toggles, `Tab`/`Shift+Tab` change
 field, `Enter` submits, `Esc` dismisses (unless the request is mandatory).
 [`docs/interactions.md`](docs/interactions.md) is the reference.
+
+## Sessions
+
+Every turn is persisted under `<sessions dir>/<id>/` (transcript, compaction
+checkpoint, model, workspace, activity time), so a restart continues where you
+left off and old work is recoverable. **`Ctrl+S`** opens the session selector:
+one reusable picker with two tabs, **All** (every persisted session) and
+**Workspace** (only sessions whose recorded directory is exactly this one,
+canonical paths compared), a search line over titles, directories and ids, and
+`Enter` to resume. Resuming keeps the original session id and transcript, moves
+the working directory — and the tools, the policy and project instructions — to
+the session's own workspace, and refuses rather than redirect to a directory
+that no longer exists.
+
+```bash
+./target/debug/own-harness --session-dir ~/.config/own-harness/sessions   # default
+./target/debug/own-harness --no-session-store                            # memory only
+```
+
+Keys in the selector: `↑`/`↓` move, `←`/`→` (or `Tab`) switch tab, printable
+characters search, `Enter` resumes, `Esc` clears the search then closes.
+[`docs/sessions.md`](docs/sessions.md) covers the on-disk format, workspace
+matching, concurrency and the limits.
 
 ## Designs
 
@@ -435,10 +492,12 @@ newest output.
 | [docs/architecture.md](docs/architecture.md) | crates, dependency rule, data flow, design decisions |
 | [docs/pi-mapping.md](docs/pi-mapping.md) | how Pi's states, events, loop, queues and hooks map to Rust |
 | [docs/extensions.md](docs/extensions.md) | writing an extension: contracts, lifecycle, worked example |
-| [docs/guardrails.md](docs/guardrails.md) | security gateway, modes, rules, Bash analysis, sandbox, limits |
 | [docs/skills.md](docs/skills.md) | skill package format, discovery, invocation, marketplace |
 | [docs/designs.md](docs/designs.md) | designing the prompt, the messages and the modal |
 | [docs/interactions.md](docs/interactions.md) | the frontend-agnostic interaction contract, its lifecycle and the TUI component |
+| [docs/compaction.md](docs/compaction.md) | `/compact`, the automatic threshold, overflow recovery, checkpoints and what a summary keeps |
+| [docs/guardrails.md](docs/guardrails.md) | security gateway, modes, rules, Bash analysis, sandbox, limits |
+| [docs/sessions.md](docs/sessions.md) | persisted sessions, the Ctrl+S selector, the All/Workspace tabs, resuming across workspaces |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |

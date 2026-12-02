@@ -222,6 +222,10 @@ impl SessionStore {
             created_at: now,
             updated_at: now,
             workspace: canonical_or_given(workspace),
+            // A fresh session has no user message yet: leave the title empty so
+            // the first save derives it from the transcript instead of keeping
+            // the placeholder forever.
+            title: String::new(),
             ..SessionFile::new(id, Vec::new(), None, None)
         };
         self.save(&file)?;
@@ -310,6 +314,48 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
         format!("{}: {error}", path.display())
     })
+}
+
+/// Whether a process other than `ours` currently holds the session.
+#[must_use]
+pub fn held_by_another(meta: &SessionMeta, ours: u32) -> bool {
+    is_active(meta) && meta.active.is_some_and(|active| active.pid != ours)
+}
+
+/// Claims a session for this process, unless another live process holds it.
+///
+/// Returns whether this process holds it afterwards. A stale claim (a crashed
+/// owner) is taken over, which is what resuming a session after a crash needs.
+pub fn claim(store: &SessionStore, id: &str) -> Result<bool, String> {
+    let Some(meta) = store.meta(id)? else {
+        return Ok(false);
+    };
+    if held_by_another(&meta, std::process::id()) {
+        return Ok(false);
+    }
+    store.set_active(
+        id,
+        Some(ActiveSession {
+            pid: std::process::id(),
+            started_at: harness_api::now_millis(),
+        }),
+    )?;
+    Ok(true)
+}
+
+/// Clears the claim when this process is the holder, leaving another process's
+/// claim alone.
+pub fn release(store: &SessionStore, id: &str) -> Result<(), String> {
+    let Some(meta) = store.meta(id)? else {
+        return Ok(());
+    };
+    if meta
+        .active
+        .is_some_and(|active| active.pid == std::process::id())
+    {
+        store.set_active(id, None)?;
+    }
+    Ok(())
 }
 
 /// Whether the process that claimed a session is still running.

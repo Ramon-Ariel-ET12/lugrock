@@ -1,6 +1,6 @@
 # Testing
 
-599 tests, no API key required. Live validation is separate and explicit.
+674 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -26,7 +26,7 @@ ever names an extension, if an extension references `harness_core`, or if
 
 ## Test matrix
 
-### `guardrails` (116)
+### `guardrails` (117)
 
 | Area | What it proves |
 |---|---|
@@ -44,7 +44,7 @@ ever names an extension, if an extension references `harness_core`, or if
 | `src/lib.rs` (2) | the manifest declares policy, tools and commands, and initialization registers one policy, one `bash` tool and one command |
 | `tests/sandbox.rs` (8) | the real launcher (skipped with a message when the kernel has no Landlock): the probe, an allowed write, a refused outside write, `/dev/null`, `--no-network` refusing TCP, an env variable, a usage error exiting 64, and a missing directory not created |
 
-### `own-harness` (10)
+### `own-harness` (31)
 
 `tests/guardrails_end_to_end.rs` runs the shipped code — the gateway, the
 Guardrails policy and analyzer, the real `bash` tool, the interaction contract and
@@ -56,11 +56,17 @@ reported as a rejection, plan mode refuses the workspace but allows inspection, 
 token in the output is redacted before the model sees it, two live sessions with
 the same id never share a temp file, and `/guardrails` is registered and answers.
 
-### `harness-api` (17)
+### `harness-api` (51)
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers, the command contract (arguments, aliases, help rows, outcomes, the name index)
-and the skill contract — name
+the compaction contract (the input limit subtracts the output cap and the
+reserve but never more than half the window, the threshold is a share of that
+limit, the estimate grows with the transcript, only explicit overflow signals
+count, a checkpoint message carries its summary and focus, an over-long summary
+is cut and marked, the checkpoint round-trips) and session metadata (a title is
+the first user line clamped to 80 characters, an empty transcript says so,
+an active claim exposes its pid), the skill contract — name
 validation (rejects uppercase, empty, leading/trailing separators, over-long),
 argument rendering (`$ARGUMENTS`, `$1`/`${2}`, `{{key}}`, quoted spaces, the
 append-when-no-placeholder rule, missing positional values), `/skill:` parsing,
@@ -74,13 +80,16 @@ required and length, a form checks every field and refuses unknown keys and
 unreachable options, a confirmation reports both outcomes, a mandatory request
 refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core` (162)
+### `harness-core` (228)
 
 | File | What it proves |
 |---|---|
 | `src/event_bus.rs` (4) | order, sequence numbers, replay, dropped-subscriber cleanup, bounded journal |
 | `src/queue.rs` (3) | `all` vs `one-at-a-time`, peek does not consume |
-| `src/context_dump.rs` (3) | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero |
+| `src/context_dump.rs` (3) | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero; with a checkpoint it dumps the projected request (summary instead of the covered prefix) |
+| `src/compaction.rs` (8) | a system message alone has nothing to compact and one exchange does; the tail is kept by ratio with a minimum and a cut never separates a tool call from its result; a second compaction builds on the first and carries the previous summary; the request has no tools and a bounded output; a huge tool output is clipped; short and fenced summaries are handled; an over-long summary is cut; a model without a window still gets a ratio |
+| `src/session.rs` (8) | a missing session is `None` and a broken one is an error; a round trip keeps transcript, checkpoint, title and workspace; listing reads metadata only, newest first, and skips a directory with no session; an unreadable metadata file is an error, not a hidden row; ids never escape the root; titles are clamped; a second save keeps creation time and leaves no temporary; the active claim round-trips and a dead pid is stale |
+| `tests/compaction.rs` (18) | `/compact` is registered and never sent as a prompt; manual compaction summarizes the prefix, keeps the transcript and passes the focus; the next request carries the summary; a failed summary leaves the context alone; the automatic threshold fires before the request; an overflow is compacted and retried exactly once (the user message is not duplicated); a second overflow is reported; auth failures never compact; tool results never orphan; a second compaction is incremental; compaction is refused while a run is live; a checkpoint is persisted and restored; a checkpoint that does not fit is dropped; the switch governs automatic use but not the user; the command reports what it reclaimed; a huge tool output is summarized as an outcome; reasons are labelled |
 | `src/state.rs` (5) | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
 | `src/extension.rs` (6) | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
 | `harness-api/src/frontmatter.rs` (6, now in the public contract so Guardrails uses the same reader) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
@@ -97,13 +106,14 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/commands.rs` (7) | the harness registers its built-ins for every frontend (aliases included), `/tools` `/reload` `/quit` answer through the public API, `/context` writes the markdown with sections/tools/transcript, an extension command is indistinguishable from a built-in, a duplicate name fails the second extension, an alias cannot shadow a built-in, and a panicking command becomes an error outcome |
 | `tests/skills.rs` (15) | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
+| `tests/sessions.rs` (15) | through the public API: sessions list newest-activity first with their canonical workspace and derived title, two directories that share a basename stay distinct, a live holder is `in_use` and cannot be resumed, resuming restores the transcript and keeps the original id, the next tool call runs in the resumed workspace and the new turns go back to the same file, a session whose workspace is gone is refused without moving the running one, an unknown id and a harness without a store report precisely, resuming during a run is `AlreadyRunning`, the running session is claimed and released, a recorded model is restored when still offered, the leading system message stays the current one, the previous session is released and the new one claimed, and the prompt-section provider is retargeted at the new workspace |
 | `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone (the runtime's own `tools` and `workspace` sections aside) |
 | `src/policy.rs` (10) | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, a required policy refuses a call, and the session workspace: private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
 | `tests/policy_gateway.rs` (12) | through the public API: an allow runs a tool once, a deny never executes and names its rule, an ask runs only after an approval, a session approval reaches the policy as such, a rejection and a dismissal are both refusals with different text, no interface fails closed, the sandbox spec reaches the tool, every call of a parallel batch is evaluated, an unknown tool is reported without consulting the policy, a required-but-missing policy refuses, and a run with no tool call never reaches the policy |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` (18)
+### `own-harness` (31)
 
 | File | What it proves |
 |---|---|
@@ -119,7 +129,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (160)
+### `agent-tui` (184)
 
 | Module | What it proves |
 |---|---|
@@ -133,6 +143,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `icons.rs` (2) | pack name parsing and default, every slot has a single-width ASCII fallback |
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (10) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound; a bare slash offers every command with its description, and command prefixes filter with prefix matches first |
+| `sessions.rs` (5) | the selector's rows: both tabs exist and Workspace holds only the exact directory, the current and a held session are disabled with their reason, empty states are per tab, it is searchable and cancellable, and a long title is clamped while the directory and message count are shown |
 | `command.rs` (4) | `/name arguments` becomes a named invocation (unknown names are reported by the runtime, not here), and `/skill:<name>` keeps the name and arguments apart, with an unusable name reported as a skill error |
 | `interaction.rs` (22) | the reusable component without a terminal: a single choice starts on its default and submits it; navigation skips disabled rows and stops at the ends; a multi-select toggles with space, submits the set and refuses one below its minimum; required notes block a submit and then travel with the answer, while typing with the list focused edits nothing; a text request edits one value (home/backspace/delete at both ends), refuses an empty required value and enforces the character limit in place; both confirmation outcomes work and a `dangerous` confirmation puts the safe row first; a form moves between fields, submits their values, enforces a required one, and changes a select field with the arrows; escape cancels only when allowed; Ctrl chords stay with the interface; a long list scrolls a ten-row window that follows the highlight; a late request waits behind the open one and a duplicate announcement is presented once; and the renderer marks the highlight, the checks, the descriptions, the disabled reasons and the focused field with its cursor, shows a refused submit inside the popup, keeps every row exactly the popup width, and clamps to a small screen |
 | `lib.rs` (74) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |

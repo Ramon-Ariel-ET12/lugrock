@@ -38,7 +38,10 @@ pub use interaction::{InteractionHub, InteractionSupport};
 pub use policy::{GateOutcome, PolicyGate, SessionError, SessionWorkspace};
 pub use queue::PendingQueue;
 pub use registry::{ProviderRegistry, RegisteredProvider};
-pub use session::{SessionFile, SessionStore, is_active};
+pub use session::{
+    SessionFile, SessionStore, claim as claim_session, held_by_another, is_active,
+    release as release_session,
+};
 pub use skills::{
     ChainedBeforeToolCall, SKILL_TOOL_NAME, SkillCaller, SkillConfig, SkillRuntime, SkillTool,
     SkillToolGuard,

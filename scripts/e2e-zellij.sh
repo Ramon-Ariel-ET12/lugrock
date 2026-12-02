@@ -261,6 +261,27 @@ if ! zellij list-sessions 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -q "$SE
     exit 1
 fi
 
+# Two persisted sessions in two directories, so the selector is exercised with
+# real history from real workspaces (not fabricated rows).
+SESSIONS_DIR="$WORK/sessions"
+SESSION_HOME="$WORK/session-home"
+mkdir -p "$SESSION_HOME"
+note "Seeding two sessions in two workspaces"
+SEEDED=1
+if ! ( cd "$ROOT" && timeout 150 "$BIN" --no-tui --session-dir "$SESSIONS_DIR" \
+        --session-id e2e-alpha --prompt "Reply with exactly: alpha stored" \
+        >"$WORK/seed-alpha.log" 2>&1 ); then SEEDED=0; fi
+if ! ( cd "$SESSION_HOME" && timeout 150 "$BIN" --no-tui --session-dir "$SESSIONS_DIR" \
+        --session-id e2e-beta --prompt "Reply with exactly: beta stored" \
+        >"$WORK/seed-beta.log" 2>&1 ); then SEEDED=0; fi
+if [[ -f "$SESSIONS_DIR/e2e-alpha/session.json" && -f "$SESSIONS_DIR/e2e-beta/session.json" ]]; then
+    pass "Session seeding" "two persisted sessions, one per workspace"
+else
+    SEEDED=0
+    fail "Session seeding" "the sessions were not written; see $WORK/seed-*.log"
+fi
+[[ $SEEDED -eq 1 ]] || fail "Session selector" "cannot run without two persisted sessions"
+
 note "Launching the harness"
 type_text "cd $ROOT && $BIN --log-file $WORK/harness.log --session-id e2e-$$ --session-dir $WORK/sessions; echo APP_EXITED"
 press_enter
@@ -916,6 +937,99 @@ if [[ $SAW_RECOVERY_STREAM -eq 1 ]] && wait_for "Status: Idle" 60 && screen | gr
 else
     fail "Post-abort recovery" "the agent did not recover"
     fail_screen
+fi
+
+# -------------------------------------------------------------- session picker
+
+wait_idle 20
+note "Opening the session picker"
+send_key "Ctrl s"
+if wait_for "Resume a session" 20; then
+    pass "Session picker opened" "ctrl+s opens the two-tab selector"
+else
+    fail "Session picker opened" "the selector did not open"
+    fail_screen
+fi
+if screen | grep -qF "All" && screen | grep -qF "Workspace" \
+    && screen | grep -qF "alpha stored" && screen | grep -qF "beta stored"; then
+    pass "All lists both workspaces" "both persisted sessions are rows"
+else
+    fail "All lists both workspaces" "a session or a tab is missing"
+    fail_screen
+fi
+
+note "Switching to the workspace tab"
+send_key "Right"
+if screen | grep -qF "alpha stored" && ! screen | grep -qF "beta stored"; then
+    pass "Workspace tab filters" "only the session of this directory remains"
+else
+    fail "Workspace tab filters" "the workspace tab shows another directory"
+    fail_screen
+fi
+
+note "Searching the session list"
+send_key "Left"
+type_text "beta"
+if screen | grep -qF "beta stored" && ! screen | grep -qF "alpha stored"; then
+    pass "Session search" "typing narrows the rows without changing the tab"
+else
+    fail "Session search" "the search did not filter the list"
+    fail_screen
+fi
+
+note "Resuming the other workspace from the selector"
+BEFORE_SESSION_DIRS="$(find "$SESSIONS_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+press_enter
+if wait_for "resumed " 20 && wait_for "beta stored" 20; then
+    pass "Session resumed" "enter resumed the selected session in place"
+else
+    fail "Session resumed" "the selector did not resume the session"
+    fail_screen
+fi
+if screen | grep -qF "$SESSION_HOME"; then
+    pass "Resumed workspace shown" "the interface follows the session's directory"
+else
+    fail "Resumed workspace shown" "the resumed workspace is not reported"
+    fail_screen
+fi
+
+note "Running a command in the resumed session"
+type_text "You must call the bash tool, not answer from memory. Run exactly: echo resumed-here > where-am-i.txt"
+press_enter
+if wait_for_file "$SESSION_HOME/where-am-i.txt" 90; then
+    pass "Resumed tools use its workspace" "the command ran in $SESSION_HOME"
+else
+    fail "Resumed tools use its workspace" "no file appeared in the resumed workspace"
+    fail_screen
+fi
+if [[ -f "$ROOT/where-am-i.txt" ]]; then
+    fail "Old workspace untouched" "the command ran in the previous directory"
+else
+    pass "Old workspace untouched" "nothing was written to $ROOT"
+fi
+
+AFTER_SESSION_DIRS="$(find "$SESSIONS_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+if [[ "$AFTER_SESSION_DIRS" -eq "$BEFORE_SESSION_DIRS" ]] \
+    && grep -q '"id":"e2e-beta"' "$SESSIONS_DIR/e2e-beta/session.json"; then
+    pass "Session identity preserved" "no duplicate session; the id stayed e2e-beta"
+else
+    fail "Session identity preserved" "the resume created a session instead of reusing one"
+fi
+
+note "Closing the selector with escape"
+wait_idle 30
+send_key "Ctrl s"
+if ! wait_for "Resume a session" 20; then
+    fail "Escape closes the selector" "the selector did not reopen"
+    fail_screen
+fi
+send_key "Escape"
+sleep 1
+if screen | grep -qF "Resume a session"; then
+    fail "Escape closes the selector" "escape left the selector open"
+    fail_screen
+else
+    pass "Escape closes the selector" "esc dismissed it without resuming"
 fi
 
 if [[ -z "$(screen | grep -E '\[0m|\[38;|HARNESS_OKHARNESS')" ]]; then
