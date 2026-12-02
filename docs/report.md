@@ -250,6 +250,64 @@ extensions never reference harness-core  clean
 no unsafe code                      clean
 ```
 
+### Interactions
+
+```text
+cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
+cargo test -p harness-api --lib                        51 passed, including the interaction contract
+cargo test -p agent-tui                                193 passed (queue, block layout, keys, selector)
+```
+
+An interaction is a request the *runtime* makes and *a frontend* answers: one
+choice, many choices, a text field, a form, a confirmation, each with optional
+required notes. Validation lives in `harness-api` (a single choice accepts one
+enabled option, required notes are enforced, an impossible request is refused
+before it is offered); routing, replay for a late frontend, cancellation and
+timeouts live in the hub in `harness-core`; the terminal block is one component
+in `agent-tui` that any capability reuses — the Guardrails `ask` and the
+`/model` command are two callers of the same code, and the session picker is a
+third that the interface opens for itself (`Queue::open_local`).
+
+Rendered in a real terminal (120 columns, real binary, scripted provider), the
+block is **inline and full-width, anchored directly above the prompt**:
+
+```text
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ > Select a model
+ The choice is resolved through the provider registry, exactly like `--model`.
+
+ ❯ Mock Free  (mock/free-model:free) command-code · context 8k · free
+
+   Additional notes (optional): why this model? (optional)
+
+ ↑↓ select · ⏎ confirm · ⇥ notes · esc cancel
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                                                                  │
+```
+
+Rows end where the prompt box begins (118 of 120 columns after the margin), the
+block clears its own rows so nothing shows through, and a picker that carries
+tabs and a search line keeps them in the same block:
+
+```text
+ > Resume a session
+ left/right switches tabs · type to search titles, directories and ids · enter resumes · esc closes (1 session(s))
+
+ < All | Workspace >
+
+ search: type to filter
+
+ ❯ short answer please disabled: the session this harness is running
+
+ ↑↓ select · ⏎ confirm · esc cancel
+```
+
+The `/model` rows and the interaction rows of `scripts/e2e-zellij.sh` were
+verified in a live zellij run (all 20 interaction rows passed, including
+`Form answered → form: branch=main · mode=fast · note=n` and
+`Text input answered → text: hello e2e`); the geometry above is from a separate
+run against the deterministic provider, so it does not depend on live quota.
+
 ### Guardrails
 
 ```text
