@@ -144,10 +144,11 @@ impl Completion {
 
 /// How many notice lines stay in the transcript.
 ///
-/// Notices share the transcript with the conversation: a listing that fills the
-/// screen would push the model's answer out of view, so the cap stays small and
-/// commands summarize instead of dumping.
-pub const MAX_NOTICES: usize = 8;
+/// Notices share the transcript with the conversation, so the cap keeps a
+/// listing intact rather than cutting it in half: `/help` is a row per command
+/// plus its detail lines, and `/skills` lists every installed package. Anything
+/// longer summarizes instead of dumping.
+pub const MAX_NOTICES: usize = 24;
 
 /// Lines one mouse-wheel notch moves, matching what terminals usually scroll.
 pub const WHEEL_LINES: usize = 3;
@@ -580,6 +581,18 @@ impl AppState {
     /// Replaces the command list shown by `/help` and the completion menu.
     pub fn refresh_commands(&mut self, commands: Vec<harness_api::CommandDescriptor>) {
         self.commands = commands;
+        // The interface's own commands are descriptors too, so completion and
+        // `/help` treat them like any other. A runtime command with the same
+        // name wins: the frontend never shadows a registered capability.
+        for local in crate::command::local_commands() {
+            let shadowed = self
+                .commands
+                .iter()
+                .any(|command| command.name == local.name || command.aliases.contains(&local.name));
+            if !shadowed {
+                self.commands.push(local);
+            }
+        }
     }
 
     /// Recomputes the completion list for the token under the cursor.

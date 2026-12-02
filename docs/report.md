@@ -215,7 +215,7 @@ through the real runtime and the `bash` tool registered by guardrails).
 
 ```text
 cargo test -p harness-core --test sessions             15 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                184 passed (picker chrome, selector rows, Ctrl+S flow)
+cargo test -p agent-tui                                186 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
 ./scripts/e2e-sessions-zellij.sh                       14 passed, 0 failed (real TUI, scripted provider)
 ```
 

@@ -239,16 +239,12 @@ a model or provider picker, a multi-select, a confirmation, a text prompt, a
 composite form, and the guardrails permission prompt. The runtime owns the request
 lifecycle (ids, session context, pending queue, validation, cancellation,
 timeouts) and any frontend renders it; the Ratatui modal is the first
-implementation. `/model` selects from the live catalog through it, and `/interact`
-presents each kind as a reference consumer:
+implementation. `/model` selects from the live catalog through it, the session
+picker (`ctrl+s`) is a picker the interface owns, and the Guardrails `ask` presents
+a tool decision:
 
 ```bash
 /model                     # single choice over the provider catalogs
-/interact multi            # checkbox list with notes
-/interact confirm          # a mandatory yes/no with its details
-/interact text             # a text input
-/interact form             # three fields in one request
-/interact permission       # a simulated tool decision (nothing is executed)
 ```
 
 Keys inside the modal: `↑`/`↓` move, `space` toggles, `Tab`/`Shift+Tab` change
@@ -259,7 +255,8 @@ field, `Enter` submits, `Esc` dismisses (unless the request is mandatory).
 
 Every turn is persisted under `<sessions dir>/<id>/` (transcript, compaction
 checkpoint, model, workspace, activity time), so a restart continues where you
-left off and old work is recoverable. **`Ctrl+S`** opens the session selector:
+left off and old work is recoverable. **`Ctrl+S`** or **`/resume`** opens the
+session selector (`/resume <id>` jumps straight to one session):
 one reusable picker with two tabs, **All** (every persisted session) and
 **Workspace** (only sessions whose recorded directory is exactly this one,
 canonical paths compared), a search line over titles, directories and ids, and

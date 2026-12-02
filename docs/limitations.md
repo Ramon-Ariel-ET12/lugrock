@@ -149,8 +149,10 @@ their own limits are in [sessions.md](sessions.md),
 * **No web or GUI frontend yet.** The contract, the routing and the events are
   serializable and frontend-independent, and a non-terminal frontend is covered by
   tests, but only the Ratatui frontend ships.
-* **The policy `ask` is the only enforcing consumer.** `/model` and `/interact` use
-  the same path; `/interact` presents simulated decisions and executes nothing.
+* **Few consumers ship yet.** `/model` (runtime-delivered), the session picker
+  (frontend-local) and the Guardrails `ask` are the only ones; a multi-select, a
+  form or a text prompt has no product feature behind it, so those shapes are
+  proven by tests rather than reachable from the interface.
 
 ## Input timing
 
@@ -215,7 +217,7 @@ their own limits are in [sessions.md](sessions.md),
   aborted message. The HTTP connection is dropped when the stream is dropped.
 * **One live transcript per harness, but sessions persist.** Each turn is
   written to `<sessions dir>/<id>/session.json`, and a frontend can list and
-  resume sessions (`Ctrl+S`). There are no branches and no rewind: resuming
+  resume sessions (`Ctrl+S` or `/resume`). There are no branches and no rewind: resuming
   continues a session, it does not fork one. See [sessions.md](sessions.md).
 * **Tool results are not part of context accounting** in the way a compaction
   aware app would do it: context tokens come from the last assistant usage, per

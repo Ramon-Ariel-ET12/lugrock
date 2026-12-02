@@ -129,7 +129,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (184)
+### `agent-tui` (186)
 
 | Module | What it proves |
 |---|---|
@@ -255,18 +255,15 @@ the sensitive refusal while `explain cat Cargo.toml` shows an allow,
 refuses the workspace write, and `/guardrails mode auto` restores it.
 
 Interaction rows drive the shared component through the real interface: `/model`
-opens a single choice over the live catalog with the current model preselected,
-`/interact select` shows a disabled option with its reason and a preselected
-default, `/interact multi` checks a row with space and submits it together with
-text typed into the notes field reached with `Tab`, `/interact confirm` shows its
-detail line and refuses `Esc` (the request is mandatory, and the popup says so)
-before `n` answers, `/interact text` types a value, `/interact form` tabs through
-three fields and changes a select field with the arrow keys, and
-`/interact permission` presents a simulated tool decision that is answered by
-moving two rows down to `Reject` — which also proves arrow navigation, because a
-broken cursor would have submitted `Allow once`. Nothing is executed by those
-commands: they exercise the presentation and the answer path, and the policy's own
-`ask` uses the same path (`tests/guardrails_end_to_end.rs` covers the enforcement).
+opens a single choice over the live catalog with the current model preselected and
+the answer reported as `model set to …`, and a second `/model` reaches the request's
+notes field with `Tab`, types into it and shows the note in the notice — the real
+consumer's answer path, end to end. The modal's other shapes (multi-select, text,
+form, confirmation, a mandatory request) have no shipped consumer to drive them
+from, so they are covered where they belong: the component tests render each one
+through `TestBackend` and the core tests resolve each one through the contract.
+The policy `ask` (`tests/guardrails_end_to_end.rs`) uses the same path with a real
+decision.
 
 New rows beyond the brief cover this build's additions: path completion, clearing
 the line, file attachment, the prompt line keeping its `@reference`, the landing

@@ -55,6 +55,31 @@ pub const LOCAL_HELP_LINES: [&str; 2] = [
     "/help                       show this list",
 ];
 
+/// Commands the interface owns, appended to the runtime's registry.
+///
+/// A frontend command is one whose work only the frontend can do: `/resume`
+/// presents the session picker it draws (Ctrl+S does the same), while the
+/// runtime still owns listing, claiming and loading the session itself. They are
+/// descriptors like any other, so completion and `/help` never need a special
+/// case.
+#[must_use]
+pub fn local_commands() -> Vec<harness_api::CommandDescriptor> {
+    vec![
+        harness_api::CommandDescriptor::new("resume", "list the stored sessions and switch to one")
+            .with_aliases(&["sessions", "switch"])
+            .with_usage("/resume [id]")
+            .with_argument_hint("[id]"),
+    ]
+}
+
+/// Whether `name` reaches a frontend-owned command.
+#[must_use]
+pub fn is_local(name: &str) -> bool {
+    local_commands()
+        .iter()
+        .any(|command| command.name == name || command.aliases.iter().any(|alias| alias == name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -573,6 +573,37 @@ pub async fn handle_command(
                 show_help(app, api);
                 return Ok(false);
             }
+            // `/resume` (and its aliases) is the interface's own: it presents the
+            // picker, and the runtime still lists, claims and loads the session.
+            // With no argument it lists; with one it follows that id or prefix.
+            if command::is_local(&name) {
+                let typed = arguments.trim();
+                if typed.is_empty() {
+                    if !sessions::open(app, api) {
+                        app.record_error("a prompt is already open; answer or close it first");
+                    }
+                    return Ok(false);
+                }
+                let sessions = api.sessions();
+                let matches: Vec<String> = sessions
+                    .iter()
+                    .filter(|session| session.id().starts_with(typed))
+                    .map(|session| session.id().to_string())
+                    .collect();
+                match matches.as_slice() {
+                    [] => app.record_error(format!(
+                        "no session matches `{typed}` — run /resume to list them"
+                    )),
+                    [id] => {
+                        sessions::resume(app, api, id).await;
+                    }
+                    _ => app.record_error(format!(
+                        "`{typed}` matches {} sessions — run /resume to pick one",
+                        matches.len()
+                    )),
+                }
+                return Ok(false);
+            }
             // A command may block on a user interaction, and this loop is what
             // presents and answers that interaction. So a command never runs
             // here: it runs on its own task and reports back. Without a channel
@@ -1306,6 +1337,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slash_resume_opens_the_same_picker_as_ctrl_s() {
+        let here = real_dir("slash-open");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![session("a", "in this project", &here, 10)]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+
+        submit(&mut app, runtime.as_ref(), "/resume").await;
+
+        let open = app.interactions.open().expect("the picker is open");
+        assert_eq!(open.request().title, "Resume a session");
+        assert_eq!(app.local_picker, Some(crate::app::LocalPicker::Sessions));
+        assert!(app.commands.iter().any(|command| command.name == "resume"));
+        assert!(runtime.resume_calls().is_empty(), "listing is not resuming");
+    }
+
+    #[tokio::test]
+    async fn slash_resume_follows_an_id_and_reports_an_unknown_one() {
+        let here = real_dir("slash-id");
+        let runtime = MockRuntime::new(snapshot_with(true));
+        runtime.set_sessions(vec![
+            session("keep-this", "in this project", &here, 10),
+            session("keep-that", "in this project", &here, 20),
+        ]);
+        let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
+
+        submit(&mut app, runtime.as_ref(), "/resume keep-this").await;
+        assert_eq!(runtime.resume_calls(), vec!["keep-this".to_string()]);
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("resumed `in this project`"))
+        );
+
+        // A prefix that names more than one session is refused, not guessed.
+        submit(&mut app, runtime.as_ref(), "/resume keep-").await;
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("matches 2 sessions")),
+            "{:?}",
+            app.error
+        );
+        assert_eq!(runtime.resume_calls().len(), 1);
+
+        submit(&mut app, runtime.as_ref(), "/resume nope").await;
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("no session matches")),
+            "{:?}",
+            app.error
+        );
+    }
+
+    #[tokio::test]
     async fn resuming_into_another_workspace_moves_the_interface_root() {
         let here = real_dir("cross-home");
         let elsewhere = real_dir("cross-other");
@@ -1916,13 +2002,9 @@ mod tests {
         submit(&mut app, runtime.as_ref(), "/help").await;
         // One row per registered command, its detail lines, then the
         // interface's own syntax rows.
-        let details: usize = test_commands()
-            .iter()
-            .map(|command| command.details.len())
-            .sum();
         assert_eq!(
             app.notices.len(),
-            test_commands().len() + details + command::LOCAL_HELP_LINES.len(),
+            app.commands.len() + command::LOCAL_HELP_LINES.len(),
             "{:?}",
             app.notices
         );
@@ -2461,11 +2543,13 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.value.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/context", "/help", "/quit", "/reload", "/skills", "/tools"],
+            vec![
+                "/context", "/help", "/quit", "/reload", "/resume", "/skills", "/tools"
+            ],
         );
         let screen = render_ascii(&mut app, 100, 30);
         assert!(
-            screen.contains("/command · 6"),
+            screen.contains("/command · 7"),
             "the menu has a header:\n{screen}"
         );
         assert!(screen.contains("re-run the extension lifecycle"));

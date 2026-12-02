@@ -175,6 +175,15 @@ pub async fn apply_answer(
     if matches!(id, NONE_YET | NO_WORKSPACE) {
         return false;
     }
+    resume(app, api, id).await;
+    false
+}
+
+/// Resumes `id` in place and reports the new session to the user.
+///
+/// Shared by the picker's answer and `/resume <id>`, so a stated id and a
+/// chosen row cannot behave differently. Returns whether it resumed.
+pub async fn resume(app: &mut AppState, api: &dyn FrontendApi, id: &str) -> bool {
     match api.resume_session(id).await {
         Ok(summary) => {
             let title = summary.meta.title.trim().to_string();
@@ -192,10 +201,13 @@ pub async fn apply_answer(
                 },
                 summary.meta.workspace.display()
             ));
+            true
         }
-        Err(error) => app.record_error(error.to_string()),
+        Err(error) => {
+            app.record_error(error.to_string());
+            false
+        }
     }
-    false
 }
 
 /// Opens the picker unless something else is already presented.

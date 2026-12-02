@@ -38,9 +38,12 @@ session as *in use* instead of letting a second window resume it.
 
 ## Opening the selector
 
-**`Ctrl+S`** opens it. Escape with an empty search closes it. It is a
-frontend-local picker: the runtime lists sessions and moves the execution
-context, the interface renders the shared interaction component.
+**`Ctrl+S`** opens it, and so does **`/resume`** — the same picker, reached from
+the prompt line. `/resume <id>` (or any unambiguous prefix) skips the list and
+goes straight to that session; a prefix that matches several is refused instead
+of guessing. Escape with an empty search closes it. It is a frontend-local
+picker: the runtime lists sessions and moves the execution context, the
+interface renders the shared interaction component.
 
 ```text
 ╭ > Resume a session ──────────────────────────────────────────────╮
