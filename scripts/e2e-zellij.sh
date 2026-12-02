@@ -195,6 +195,8 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     skip "Prompt submission" "blocked"
     skip "Token accounting" "blocked"
     skip "Context metrics" "blocked"
+    skip "Command registry" "blocked"
+    skip "Request dump" "blocked"
     skip "Skills listed" "blocked"
     skip "Skill activation" "blocked"
     skip "Skill tool invocation" "blocked"
@@ -481,6 +483,33 @@ else
     fail_screen
 fi
 
+note "Listing the command surface"
+wait_idle 30
+type_text "/help"
+press_enter
+if wait_for "/context" 20 && screen | grep -qF "/context"; then
+    pass "Command registry" "/help lists the runtime's commands, /context included"
+else
+    fail "Command registry" "/help did not list the registered commands"
+    fail_screen
+fi
+
+note "Dumping what is sent to the model"
+type_text "/context"
+press_enter
+if wait_for "request written to" 30; then
+    DUMP="$(sed -n 's/.*request written to \([^ ]*\).*/\1/p' "$WORK/screen.txt" 2>/dev/null | tail -1)"
+    if [[ -n "$DUMP" && -f "$DUMP" ]] && grep -q '^## Tools' "$DUMP"; then
+        pass "Request dump" "$(basename "$DUMP") written with the prompt, tools and transcript"
+    else
+        fail "Request dump" "the markdown file was not written or has no tool section"
+        fail_screen
+    fi
+else
+    fail "Request dump" "/context did not report a file"
+    fail_screen
+fi
+
 # --------------------------------------------------------------- skills
 note "Activating a skill with arguments"
 wait_idle 30
@@ -506,9 +535,11 @@ else
 fi
 
 note "Letting the model invoke the skill itself"
-type_text "Use your skill tool to load the harness-e2e skill with marker tool-42, then follow it exactly."
+# Spelled out, because the point is the tool call itself: a model that answers
+# from the prompt without loading the package must not pass this row.
+type_text "Call the skill tool with action load, name harness-e2e, arguments tool-42. Then follow the instructions it returns exactly."
 press_enter
-if wait_for "SKILL-E2E:TOOL-42" 120; then
+if wait_for "SKILL-E2E:TOOL-42" 150; then
     pass "Skill tool invocation" "the model loaded the skill through the skill tool"
 else
     fail "Skill tool invocation" "the model did not use the skill tool"

@@ -25,21 +25,23 @@ appears anywhere.
 
 ## Test matrix
 
-### `harness-api` (12)
+### `harness-api` (17)
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
-cost availability, model ids, content helpers, and the skill contract — name
+cost availability, model ids, content helpers, the command contract (arguments, aliases, help rows, outcomes, the name index)
+and the skill contract — name
 validation (rejects uppercase, empty, leading/trailing separators, over-long),
 argument rendering (`$ARGUMENTS`, `$1`/`${2}`, `{{key}}`, quoted spaces, the
 append-when-no-placeholder rule, missing positional values), `/skill:` parsing,
 and source precedence.
 
-### `harness-core` (130)
+### `harness-core` (140)
 
 | File | What it proves |
 |---|---|
 | `src/event_bus.rs` (4) | order, sequence numbers, replay, dropped-subscriber cleanup, bounded journal |
 | `src/queue.rs` (3) | `all` vs `one-at-a-time`, peek does not consume |
+| `src/context_dump.rs` (3) | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero |
 | `src/state.rs` (5) | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
 | `src/extension.rs` (6) | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
 | `src/skills/frontmatter.rs` (6) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
@@ -53,15 +55,17 @@ and source precedence.
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
 | `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
+| `tests/commands.rs` (7) | the harness registers its built-ins for every frontend (aliases included), `/tools` `/reload` `/quit` answer through the public API, `/context` writes the markdown with sections/tools/transcript, an extension command is indistinguishable from a built-in, a duplicate name fails the second extension, an alias cannot shadow a built-in, and a panicking command becomes an error outcome |
 | `tests/skills.rs` (15) | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
 | `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone |
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` (15)
+### `own-harness` (18)
 
 | File | What it proves |
 |---|---|
+| `src/designs.rs` (3) | the `compact` example draws a bare prompt with the caret after the text, a one-row menu that counts what is hidden, and is reachable by name |
 | `src/marketplace.rs` (5) | `skills find` output is parsed into results (identifier, install count suffix, installs count, homepage), human lines produce nothing, the repository listing is parsed into name/description, the project install directory follows the CLI layout, a missing CLI is reported as `MissingTool` |
 | `src/skills.rs` (2) | the ancestors of the working directory are searched project-first while the user and system roots come last, explicit `--skills-dir` entries win and duplicates are searched once |
 | `src/instructions.rs` (8) | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
@@ -80,7 +84,7 @@ and source precedence.
 | `src/bash.rs` (14) | descriptor and schema, stdout, stderr merged after stdout, non-zero exit reported with its code, silent success, cwd honoured, unusable cwd rejected before running, missing/blank command rejected, bad `timeout_ms` rejected, timeout kills the child, cancellation kills the child, middle truncation keeps the tail and bounded size, a bad shell is a tool error, config clamping |
 | `src/lib.rs` (4) | the manifest declares the tools capability, initialization registers exactly one `bash` tool through the public registrar contract, configuration reaches the tool |
 
-### `agent-tui` (130)
+### `agent-tui` (127)
 
 | Module | What it proves |
 |---|---|
@@ -94,7 +98,7 @@ and source precedence.
 | `icons.rs` (2) | pack name parsing and default, every slot has a single-width ASCII fallback |
 | `attach.rs` (12) | reference extraction (word start, punctuation, dedup), file and directory collection, binary detection, truncation on a char boundary, caps, prompt composition and its inverse |
 | `completion.rs` (10) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound; a bare slash offers every command with its description, and command prefixes filter with prefix matches first |
-| `command.rs` (5) | `/reload`, `/tools`, `/help`, `/quit`, aliases, unknown commands are not prompts; `/skills` subcommands (`search`, `info`, `update`, `remove`, `list`, a bare name installing) and `/skill:<name>` keeping the name and arguments apart |
+| `command.rs` (4) | `/name arguments` becomes a named invocation (unknown names are reported by the runtime, not here), and `/skill:<name>` keeps the name and arguments apart, with an unusable name reported as a skill error |
 | `lib.rs` (54) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |
 
 ## Live smoke (needs credentials)
@@ -143,6 +147,11 @@ What it does:
 6. asserts on `zellij action dump-screen` output, not on application logs;
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
+
+Command rows: `/help` must list the runtime's commands (`/context` included), and
+`/context` must leave a markdown file whose `## Tools` section exists. The abort
+row waits only 0.3 s before `Ctrl+C`: a free model can finish a forty-line answer
+faster than a second, and aborting during connect is supported anyway.
 
 The reload rows retry `/reload` until the app reports success: a run can be
 between turns with the status line reading `Idle`, so the script trusts the

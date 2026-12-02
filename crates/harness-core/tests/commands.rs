@@ -1,0 +1,322 @@
+//! Slash commands as a capability: the built-in set, extension registration and
+//! the outcomes a frontend renders.
+
+mod support;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_api::{
+    Command, CommandContext, CommandDescriptor, CommandOutcome, ExtensionContext, ExtensionError,
+    ExtensionManifest, FrontendApi, HarnessExtension,
+};
+use harness_core::{Harness, HarnessConfig};
+
+use support::{MockProvider, MockProviderExtension, TestTool, TurnScript};
+
+async fn harness() -> (Harness, Arc<MockProvider>) {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider.clone()))
+        .build()
+        .await
+        .expect("harness builds");
+    (harness, provider)
+}
+
+fn names(harness: &Harness) -> Vec<String> {
+    harness
+        .handle()
+        .commands()
+        .into_iter()
+        .map(|command| command.name)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_harness_registers_its_commands_for_every_frontend() {
+    let (harness, _) = harness().await;
+    let mut registered = names(&harness);
+    registered.sort();
+    assert_eq!(
+        registered,
+        vec!["context", "quit", "reload", "skills", "tools"]
+    );
+
+    let descriptors = harness.handle().commands();
+    let reload = descriptors
+        .iter()
+        .find(|command| command.name == "reload")
+        .expect("reload");
+    assert!(reload.summary.contains("lifecycle"), "{reload:?}");
+    assert!(reload.answers_to("reload"));
+    let quit = descriptors
+        .iter()
+        .find(|command| command.name == "quit")
+        .expect("quit");
+    assert!(quit.answers_to("q"), "aliases reach the same command");
+}
+
+#[tokio::test]
+async fn builtin_commands_answer_through_the_public_api() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig {
+        tools: vec![TestTool::text("echo", "echoed")],
+        ..HarnessConfig::default()
+    })
+    .extension(MockProviderExtension::new(provider))
+    .build()
+    .await
+    .expect("harness builds");
+    let api = harness.handle();
+
+    let tools = api.run_command("tools", "").await.expect("tools");
+    assert!(tools.notices[0].contains("1 tool: echo"), "{tools:?}");
+
+    let reload = api.run_command("reload", "").await.expect("reload");
+    assert!(reload.notices[0].contains("reloaded"), "{reload:?}");
+
+    let quit = api.run_command("quit", "").await.expect("quit");
+    assert!(quit.quit);
+
+    let error = api
+        .run_command("nope", "")
+        .await
+        .expect_err("unknown command");
+    assert!(
+        matches!(error, harness_api::HarnessError::UnknownCommand(ref name) if name == "nope"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_context_command_writes_the_request_as_markdown() {
+    let temp = std::env::temp_dir().join(format!("harness-commands-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let provider = MockProvider::new(vec![TurnScript::text(&["an answer"])]);
+    let harness = Harness::builder(HarnessConfig {
+        system_prompt: "be brief".to_string(),
+        prompt_sections: std::collections::BTreeMap::from([(
+            "instructions".to_string(),
+            "project rules here".to_string(),
+        )]),
+        export_dir: Some(temp.clone()),
+        ..HarnessConfig::default()
+    })
+    .extension(MockProviderExtension::new(provider))
+    .build()
+    .await
+    .expect("harness builds");
+    harness.prompt("hello there").await.expect("prompt");
+    harness.wait_for_idle().await;
+
+    let outcome = harness
+        .handle()
+        .run_command("context", "")
+        .await
+        .expect("context");
+    let file = temp.join("request.md");
+    assert!(
+        outcome.notices[0].contains(&file.display().to_string()),
+        "{outcome:?}"
+    );
+    let markdown = std::fs::read_to_string(&file).expect("the dump exists");
+    assert!(markdown.starts_with("# Request"), "{markdown}");
+    assert!(markdown.contains("be brief"), "{markdown}");
+    assert!(markdown.contains("### Section `instructions`"));
+    assert!(markdown.contains("project rules here"));
+    assert!(
+        markdown.contains("hello there"),
+        "the transcript is included"
+    );
+    assert!(markdown.contains("an answer"));
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+struct EchoCommand {
+    name: &'static str,
+    alias: Option<&'static str>,
+    panics: bool,
+}
+
+#[async_trait]
+impl Command for EchoCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        let mut descriptor =
+            CommandDescriptor::new(self.name, "an extension command").with_usage("/echo");
+        if let Some(alias) = self.alias {
+            descriptor = descriptor.with_alias(alias);
+        }
+        descriptor
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        assert!(!self.panics, "this command explodes");
+        CommandOutcome::notice(format!("echo: {}", context.args.raw()))
+    }
+}
+
+struct CommandExtension {
+    id: &'static str,
+    name: &'static str,
+    alias: Option<&'static str>,
+    panics: bool,
+}
+
+#[async_trait]
+impl HarnessExtension for CommandExtension {
+    fn manifest(&self) -> ExtensionManifest {
+        ExtensionManifest::new(self.id, self.id, "0.1.0", "test commands")
+            .with_capability(harness_api::CapabilityKind::Commands)
+    }
+
+    async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+        context.register_command(Arc::new(EchoCommand {
+            name: self.name,
+            alias: self.alias,
+            panics: self.panics,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn an_extension_command_is_indistinguishable_from_a_builtin() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider))
+        .extension(Arc::new(CommandExtension {
+            id: "echo-cmd",
+            name: "echo",
+            alias: Some("say"),
+            panics: false,
+        }))
+        .build()
+        .await
+        .expect("harness builds");
+    let api = harness.handle();
+
+    let descriptors = api.commands();
+    assert!(
+        descriptors.iter().any(|command| command.name == "echo"),
+        "{descriptors:?}"
+    );
+    let outcome = api.run_command("echo", "hello world").await.expect("echo");
+    assert_eq!(outcome.notices, vec!["echo: hello world"]);
+    // The alias answers too, which is what completion and `/help` rely on.
+    let alias = api.run_command("say", "again").await.expect("alias");
+    assert_eq!(alias.notices, vec!["echo: again"]);
+    // The built-ins are still there.
+    assert!(api.run_command("tools", "").await.is_ok());
+}
+
+#[tokio::test]
+async fn a_duplicate_command_name_fails_the_second_extension() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider))
+        .extension(Arc::new(CommandExtension {
+            id: "first",
+            name: "shared",
+            alias: None,
+            panics: false,
+        }))
+        .extension(Arc::new(CommandExtension {
+            id: "second",
+            name: "shared",
+            alias: None,
+            panics: false,
+        }))
+        .build()
+        .await
+        .expect("harness builds");
+    let states = harness.extensions();
+    let first = states
+        .iter()
+        .find(|state| state.id == "first")
+        .expect("first");
+    let second = states
+        .iter()
+        .find(|state| state.id == "second")
+        .expect("second");
+    assert!(first.stage.is_usable());
+    assert!(!second.stage.is_usable(), "{second:?}");
+    assert!(
+        second
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("duplicate command")),
+        "{second:?}"
+    );
+    // The surviving command is callable exactly once.
+    assert_eq!(
+        harness
+            .handle()
+            .commands()
+            .iter()
+            .filter(|command| command.name == "shared")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_alias_cannot_shadow_a_builtin_command() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider))
+        .extension(Arc::new(CommandExtension {
+            id: "shadow",
+            name: "mine",
+            alias: Some("quit"),
+            panics: false,
+        }))
+        .build()
+        .await
+        .expect("harness builds");
+    let state = harness
+        .extensions()
+        .into_iter()
+        .find(|state| state.id == "shadow")
+        .expect("shadow");
+    assert!(
+        !state.stage.is_usable(),
+        "aliases are part of the namespace"
+    );
+    // `/quit` still means quit.
+    assert!(
+        harness
+            .handle()
+            .run_command("quit", "")
+            .await
+            .expect("quit")
+            .quit
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_command_becomes_an_error_outcome() {
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig::default())
+        .extension(MockProviderExtension::new(provider))
+        .extension(Arc::new(CommandExtension {
+            id: "boom",
+            name: "boom",
+            alias: None,
+            panics: true,
+        }))
+        .build()
+        .await
+        .expect("harness builds");
+    let outcome = harness
+        .handle()
+        .run_command("boom", "")
+        .await
+        .expect("runs");
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("panicked")),
+        "{outcome:?}"
+    );
+}

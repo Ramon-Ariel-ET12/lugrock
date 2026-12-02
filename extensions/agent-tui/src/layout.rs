@@ -7,6 +7,12 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Display width of a string in terminal columns.
+#[must_use]
+pub fn columns(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
 /// Wraps text on word boundaries (and hard-breaks long words).
 #[must_use]
 pub fn wrap(text: &str, width: usize) -> Vec<String> {

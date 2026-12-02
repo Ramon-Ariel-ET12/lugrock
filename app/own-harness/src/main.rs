@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+mod designs;
 mod instructions;
 mod marketplace;
 mod skills;
@@ -139,19 +140,13 @@ async fn main() -> Result<()> {
         .iter()
         .map(|file| instructions::display_path(&file.path, &working_dir))
         .collect::<Vec<_>>();
-    if let Some(section) = instructions::section(&instruction_files) {
-        tracing::info!(
-            files = ?instruction_files
-                .iter()
-                .map(|file| file.path.display().to_string())
-                .collect::<Vec<_>>(),
-            config_dir = %config_dir.display(),
-            "instruction files loaded"
-        );
-        config
-            .prompt_sections
-            .insert(instructions::SECTION.to_string(), section);
-    }
+    // The provider is what keeps the instructions current across `/reload`:
+    // editing AGENTS.md and reloading must not need a restart.
+    config.prompt_section_provider = Some(Arc::new(instructions::InstructionSections::new(
+        working_dir.clone(),
+        config_dir.clone(),
+        !args.no_instructions,
+    )));
     config.thinking_level = args
         .thinking
         .parse::<ThinkingLevel>()
@@ -165,12 +160,15 @@ async fn main() -> Result<()> {
         None => None,
     };
     let design = match args.design.as_deref() {
-        Some(name) => Some(agent_tui::design::from_name(name).with_context(|| {
-            format!(
-                "unknown design `{name}` (use `{}`)",
-                agent_tui::design::names().join("` or `")
-            )
-        })?),
+        Some(name) => Some(
+            agent_tui::design::from_name(name)
+                .or_else(|| designs::from_name(name))
+                .with_context(|| {
+                    let mut names = agent_tui::design::names().to_vec();
+                    names.extend(designs::names());
+                    format!("unknown design `{name}` (use `{}`)", names.join("` or `"))
+                })?,
+        ),
         None => None,
     };
     let scope = match args.skills_scope.as_str() {
@@ -183,21 +181,15 @@ async fn main() -> Result<()> {
         if args.list_skills {
             return list_skills(&roots).await;
         }
-        configure_skills(&mut config, roots, &working_dir, &scope);
+        configure_skills(&mut config, roots, &working_dir, &config_dir, &scope);
     } else if args.list_skills {
         println!("skills are disabled with --no-skills");
         return Ok(());
     }
 
-    let harness = compose(
-        config,
-        icons,
-        design,
-        instruction_names,
-        Some(scope.clone()),
-    )
-    .await
-    .context("the harness could not start")?;
+    let harness = compose(config, icons, design, instruction_names)
+        .await
+        .context("the harness could not start")?;
 
     if args.list_models {
         return list_models(&harness).await;
@@ -221,7 +213,6 @@ async fn compose(
     icons: Option<agent_tui::icons::IconPack>,
     design: Option<Arc<dyn agent_tui::design::Design>>,
     instructions: Vec<String>,
-    skills_scope: Option<harness_api::InstallScope>,
 ) -> Result<Harness> {
     let builder: HarnessBuilder = Harness::builder(config);
 
@@ -248,7 +239,6 @@ async fn compose(
         icons,
         design,
         instructions,
-        skills_scope,
         ..agent_tui::TuiConfig::default()
     });
     let harness = builder
@@ -393,6 +383,7 @@ fn configure_skills(
     config: &mut HarnessConfig,
     roots: Vec<harness_api::SkillRoot>,
     working_dir: &std::path::Path,
+    config_dir: &std::path::Path,
     scope: &harness_api::InstallScope,
 ) {
     tracing::info!(
@@ -400,6 +391,8 @@ fn configure_skills(
         "skill roots"
     );
     config.skill_roots = roots;
+    config.skills_scope = Some(scope.clone());
+    config.export_dir = Some(config_dir.join("exports"));
     tracing::info!(scope = %scope.label(), "skills marketplace");
     let marketplace = marketplace::SkillsSh::new(working_dir);
     config.marketplace = Some(Arc::new(marketplace));

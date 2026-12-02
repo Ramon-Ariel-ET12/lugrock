@@ -171,7 +171,37 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &L
     frame.render_widget(paragraph, area);
 }
 
+/// Geometry and palette handed to a design's component hooks.
+fn design_context<'a>(area: Rect, look: &Look<'a>) -> design::DesignContext<'a> {
+    design::DesignContext {
+        width: usize::from(area.width),
+        height: usize::from(area.height),
+        palette: look.palette,
+        icons: look.icons,
+    }
+}
+
 fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
+    // A design may draw the prompt itself; the built-in boxed/plain prompt is the
+    // fallback, so a design only implements what it wants to change.
+    let text = app.input.text();
+    let view = design::InputView {
+        ctx: design_context(area, look),
+        text: &text,
+        cursor: app.input.cursor(),
+        running: app.is_running(),
+    };
+    if let Some(field) = look.design.input(&view) {
+        frame.render_widget(Paragraph::new(field.lines), area);
+        if let Some((x, y)) = field.cursor {
+            let x = area.x.saturating_add(x);
+            let y = area.y.saturating_add(y);
+            if x < area.x.saturating_add(area.width) && y < area.y.saturating_add(area.height) {
+                frame.set_cursor_position((x, y));
+            }
+        }
+        return;
+    }
     let (marker, style) = if app.is_running() {
         (
             look.icons.of(Icon::Thinking),
@@ -247,6 +277,43 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
     }
     let rows = completion.candidates.len().min(COMPLETION_ROWS);
     let framed = look.design.surfaces().completion == Border::Rounded;
+    let label = match completion.kind {
+        crate::app::CompletionKind::Command => "/command",
+        crate::app::CompletionKind::Skill => "/skill",
+        crate::app::CompletionKind::Path => "@path",
+    };
+    // A design may draw the popup itself. It gets the rows already ordered and
+    // bounded, so it never has to re-implement matching or the selection.
+    let view = design::CompletionView {
+        ctx: design_context(input, look),
+        label,
+        rows: completion
+            .candidates
+            .iter()
+            .take(rows)
+            .enumerate()
+            .map(|(index, candidate)| design::CompletionRow {
+                value: candidate.value.as_str(),
+                hint: candidate.hint.as_deref(),
+                selected: index == completion.selected,
+            })
+            .collect(),
+        hidden: completion.candidates.len().saturating_sub(rows),
+    };
+    if let Some(popup) = look.design.completion(&view) {
+        let width = popup
+            .width
+            .clamp(20, POPUP_MAX_WIDTH)
+            .min(input.width.max(1));
+        let height = u16::try_from(popup.lines.len())
+            .unwrap_or(1)
+            .min(input.y.max(1));
+        let y = input.y.saturating_sub(height);
+        let area = Rect::new(input.x, y, width, height);
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(popup.lines), area);
+        return;
+    }
     // Never taller than the space above the prompt: on a short terminal the list
     // shrinks instead of painting over the input and the footer.
     let height =
@@ -304,6 +371,16 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
                         look.style(palette::role::MUTED),
                     ));
                 }
+            }
+            // Pad to the popup width so the selected row's background and the
+            // list itself reach the right edge instead of stopping at the text.
+            let used = spans
+                .iter()
+                .map(|span| crate::layout::columns(&span.content))
+                .sum::<usize>();
+            let inner = popup_columns.saturating_sub(if framed { 2 } else { 0 });
+            if used < inner {
+                spans.push(Span::raw(" ".repeat(inner - used)));
             }
             ListItem::new(Line::from(spans))
         })

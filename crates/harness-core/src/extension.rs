@@ -40,6 +40,7 @@ pub struct Registrar {
     frontends: Mutex<Vec<Arc<dyn Frontend>>>,
     tools: Mutex<Vec<Arc<dyn Tool>>>,
     skill_providers: Mutex<Vec<Arc<dyn harness_api::SkillProvider>>>,
+    commands: Mutex<Vec<Arc<dyn harness_api::Command>>>,
     capabilities: Mutex<Vec<CapabilityRecord>>,
     active: Mutex<Option<String>>,
 }
@@ -61,6 +62,7 @@ impl Registrar {
             frontends: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
             skill_providers: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
             capabilities: Mutex::new(Vec::new()),
             active: Mutex::new(None),
         }
@@ -119,6 +121,11 @@ impl Registrar {
                     self.lock_skill_providers()
                         .retain(|existing| existing.id() != id);
                 }
+                Capability::Command(command) => {
+                    let name = command.descriptor().name;
+                    self.lock_commands()
+                        .retain(|existing| existing.descriptor().name != name);
+                }
                 _ => {}
             }
         }
@@ -141,6 +148,18 @@ impl Registrar {
     #[must_use]
     pub fn skill_providers(&self) -> Vec<Arc<dyn harness_api::SkillProvider>> {
         self.lock_skill_providers().clone()
+    }
+
+    /// Every registered command, in registration order.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Arc<dyn harness_api::Command>> {
+        self.lock_commands().clone()
+    }
+
+    /// Registers a command the harness itself provides, attributed to no
+    /// extension.
+    pub fn register_builtin_command(&self, command: Arc<dyn harness_api::Command>) {
+        self.lock_commands().push(command);
     }
 
     /// Capabilities registered by one extension.
@@ -175,6 +194,12 @@ impl Registrar {
         &self,
     ) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::SkillProvider>>> {
         self.skill_providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_commands(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::Command>>> {
+        self.commands
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -249,12 +274,43 @@ impl ExtensionRegistrar for Registrar {
         Ok(())
     }
 
+    fn register_command(
+        &self,
+        command: Arc<dyn harness_api::Command>,
+    ) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let descriptor = command.descriptor();
+        if descriptor.name.trim().is_empty() {
+            return Err(ExtensionError::InvalidManifest(
+                "a command needs a non-empty name".into(),
+            ));
+        }
+        let mut names: Vec<String> = self
+            .lock_commands()
+            .iter()
+            .flat_map(|existing| {
+                let descriptor = existing.descriptor();
+                std::iter::once(descriptor.name).chain(descriptor.aliases)
+            })
+            .collect();
+        for incoming in std::iter::once(descriptor.name.clone()).chain(descriptor.aliases) {
+            if names.contains(&incoming) {
+                return Err(ExtensionError::DuplicateCommand { name: incoming });
+            }
+            names.push(incoming);
+        }
+        self.lock_commands().push(command.clone());
+        self.record(extension_id, Capability::Command(command));
+        Ok(())
+    }
+
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         match capability {
             Capability::Provider(provider) => self.register_provider(provider),
             Capability::Frontend(frontend) => self.register_frontend(frontend),
             Capability::Tool(tool) => self.register_tool(tool),
             Capability::Skill(provider) => self.register_skill_provider(provider),
+            Capability::Command(command) => self.register_command(command),
             other => Err(ExtensionError::Registration(format!(
                 "capability kind `{}` is not supported yet",
                 other.kind()
@@ -324,6 +380,12 @@ impl ExtensionHost {
     #[must_use]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.registrar.tools()
+    }
+
+    /// Every command registered by a live extension.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Arc<dyn harness_api::Command>> {
+        self.registrar.commands()
     }
 
     /// The registrar extensions registered through.
@@ -522,6 +584,7 @@ fn capability_detail(capability: &Capability, rollback: bool) -> String {
             format!("{prefix}frontend:{id}")
         }
         Capability::Skill(provider) => format!("{prefix}skills:{}", provider.id()),
+        Capability::Command(command) => format!("{prefix}command:{}", command.descriptor().name),
         _ => format!("{prefix}unsupported:{}", capability.kind()),
     }
 }

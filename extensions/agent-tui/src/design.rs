@@ -176,6 +176,92 @@ pub trait Design: Send + Sync + std::fmt::Debug {
             _ => render_marker(view, lines),
         }
     }
+
+    /// Draws the prompt line itself, or `None` to use the built-in boxed or
+    /// plain prompt.
+    ///
+    /// This is the component hook for the input: a design that wants a different
+    /// prompt (a bar, a two-line editor, a bordered field of its own) returns the
+    /// lines and the cursor column it wants.
+    fn input(&self, _view: &InputView<'_>) -> Option<Field> {
+        None
+    }
+
+    /// Draws the completion popup, or `None` to use the built-in list.
+    ///
+    /// The popup is the interface's only modal: commands, skill names and
+    /// `@paths` all go through it, so one hook covers every menu.
+    fn completion(&self, _view: &CompletionView<'_>) -> Option<Popup> {
+        None
+    }
+}
+
+/// Geometry and palette every component hook receives.
+#[derive(Debug, Clone, Copy)]
+pub struct DesignContext<'a> {
+    /// Width available to the component, in terminal columns.
+    pub width: usize,
+    /// Height available to the component, in rows.
+    pub height: usize,
+    /// Palette to resolve roles through.
+    pub palette: &'a ColorPalette,
+    /// Glyph pack.
+    pub icons: IconPack,
+}
+
+/// Everything a design needs to draw the prompt line.
+#[derive(Debug, Clone, Copy)]
+pub struct InputView<'a> {
+    /// Geometry and palette.
+    pub ctx: DesignContext<'a>,
+    /// Text in the line, without the marker.
+    pub text: &'a str,
+    /// Cursor position, in characters from the start.
+    pub cursor: usize,
+    /// True while a run is active.
+    pub running: bool,
+}
+
+/// What a design returns for the prompt line.
+#[derive(Debug, Clone)]
+pub struct Field {
+    /// Rows to draw, top to bottom.
+    pub lines: Vec<Line<'static>>,
+    /// Cursor as `(column, row)` inside the lines, when the design wants one.
+    pub cursor: Option<(u16, u16)>,
+}
+
+/// One row of the completion popup.
+#[derive(Debug, Clone, Copy)]
+pub struct CompletionRow<'a> {
+    /// Text accepted when the row is chosen (`/skills`, `app/`, `/skill:pdf`).
+    pub value: &'a str,
+    /// Dimmed description shown beside it.
+    pub hint: Option<&'a str>,
+    /// Whether the row is highlighted.
+    pub selected: bool,
+}
+
+/// Everything a design needs to draw the completion popup.
+#[derive(Debug, Clone)]
+pub struct CompletionView<'a> {
+    /// Geometry and palette.
+    pub ctx: DesignContext<'a>,
+    /// Heading the interface chose (`/command`, `@path`).
+    pub label: &'a str,
+    /// Rows to show, already ordered and bounded.
+    pub rows: Vec<CompletionRow<'a>>,
+    /// Candidates that did not fit.
+    pub hidden: usize,
+}
+
+/// What a design returns for the completion popup.
+#[derive(Debug, Clone)]
+pub struct Popup {
+    /// Width in terminal columns; the interface clamps it to the screen.
+    pub width: u16,
+    /// Rows to draw.
+    pub lines: Vec<Line<'static>>,
 }
 
 /// Marker layout: `<glyph> text`, continuation lines aligned under the body.

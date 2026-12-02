@@ -38,6 +38,8 @@ pub enum CapabilityKind {
     Tools,
     /// Skill packages the model or the user can activate.
     Skills,
+    /// Slash commands a frontend can run.
+    Commands,
     /// Persistence backends (reserved).
     Storage,
     /// Context providers (reserved).
@@ -55,6 +57,7 @@ impl fmt::Display for CapabilityKind {
             Self::Frontend => "frontend",
             Self::Tools => "tools",
             Self::Skills => "skills",
+            Self::Commands => "commands",
             Self::Storage => "storage",
             Self::Context => "context",
             Self::Middleware => "middleware",
@@ -62,6 +65,18 @@ impl fmt::Display for CapabilityKind {
         };
         f.write_str(name)
     }
+}
+
+/// Supplies named prompt sections that must stay current across a reload.
+///
+/// [`crate::FrontendApi::reload_extensions`] re-runs the extension lifecycle; a
+/// provider lets the composition layer refresh the parts of the prompt it owns
+/// (project instructions, for example) at the same moment, instead of asking the
+/// user to restart. Sections are named, so a provider can add, replace and drop
+/// them without touching the user's system prompt.
+pub trait PromptSectionProvider: Send + Sync {
+    /// The sections to apply now. A section absent from the map is removed.
+    fn sections(&self) -> BTreeMap<String, String>;
 }
 
 /// What an extension declares about itself.
@@ -225,6 +240,8 @@ pub enum Capability {
     Tool(Arc<dyn Tool>),
     /// Skill packages contributed by an extension.
     Skill(Arc<dyn crate::skills::SkillProvider>),
+    /// A slash command.
+    Command(Arc<dyn crate::commands::Command>),
 }
 
 impl fmt::Debug for Capability {
@@ -243,6 +260,10 @@ impl fmt::Debug for Capability {
                 .field(&tool.descriptor().name)
                 .finish(),
             Self::Skill(provider) => f.debug_tuple("Skill").field(&provider.id()).finish(),
+            Self::Command(command) => f
+                .debug_tuple("Command")
+                .field(&command.descriptor().name)
+                .finish(),
         }
     }
 }
@@ -256,6 +277,7 @@ impl Capability {
             Self::Frontend(_) => CapabilityKind::Frontend,
             Self::Tool(_) => CapabilityKind::Tools,
             Self::Skill(_) => CapabilityKind::Skills,
+            Self::Command(_) => CapabilityKind::Commands,
         }
     }
 }
@@ -292,6 +314,19 @@ pub trait ExtensionRegistrar: Send + Sync {
         Err(ExtensionError::Registration(format!(
             "this registrar does not accept skills (`{}`)",
             provider.id()
+        )))
+    }
+    /// Registers a slash command.
+    ///
+    /// Command names and aliases share one namespace; a clash fails the losing
+    /// extension so two extensions cannot answer the same `/name`.
+    fn register_command(
+        &self,
+        command: Arc<dyn crate::commands::Command>,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Registration(format!(
+            "this registrar does not accept commands (`{}`)",
+            command.descriptor().name
         )))
     }
     /// Registers any capability.
@@ -360,6 +395,14 @@ impl ExtensionContext {
         provider: Arc<dyn crate::skills::SkillProvider>,
     ) -> Result<(), ExtensionError> {
         self.registrar.register_skill_provider(provider)
+    }
+
+    /// Registers a slash command.
+    pub fn register_command(
+        &self,
+        command: Arc<dyn crate::commands::Command>,
+    ) -> Result<(), ExtensionError> {
+        self.registrar.register_command(command)
     }
 
     /// Registers any other capability.
@@ -536,6 +579,20 @@ pub trait FrontendApi: Send + Sync {
         None
     }
 
+    /// Every slash command a frontend may run, in registration order.
+    fn commands(&self) -> Vec<crate::commands::CommandDescriptor> {
+        Vec::new()
+    }
+
+    /// Runs one slash command by name or alias.
+    async fn run_command(
+        &self,
+        name: &str,
+        _args: &str,
+    ) -> Result<crate::commands::CommandOutcome, HarnessError> {
+        Err(HarnessError::UnknownCommand(name.to_string()))
+    }
+
     /// Searches the marketplace.
     async fn search_skills(
         &self,
@@ -664,6 +721,12 @@ pub enum ExtensionError {
     #[error("duplicate tool name: {name}")]
     DuplicateTool {
         /// The duplicated tool name.
+        name: String,
+    },
+    /// A command name or alias is already registered.
+    #[error("duplicate command name: {name}")]
+    DuplicateCommand {
+        /// The duplicated name or alias.
         name: String,
     },
     /// The manifest is unusable.

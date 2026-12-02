@@ -144,6 +144,7 @@ losing the icons.
 
 ```bash
 ./target/debug/own-harness --design cards
+./target/debug/own-harness --design compact   # bare prompt, one-row menu (see docs/designs.md)
 HARNESS_DESIGN=cards ./target/debug/own-harness
 ```
 
@@ -176,7 +177,10 @@ ASCII fallbacks here):
 (The icon pack draws its glyph before the caption; the sketch is icon-free.)
 
 A design is a trait: `id`/`name`/`description`, a per-block style lookup,
-`surfaces` (input and completion chrome) and `render`. A block style says whether
+`surfaces` (input and completion chrome), `render` for a message, and the
+component hooks `input` and `completion` that replace the prompt line and the
+modal outright. [`docs/designs.md`](docs/designs.md) walks through them with a
+complete design. A block style says whether
 it is framed and captioned, how far it is indented, and which palette role paints
 its body — that is how `claude` keeps message text neutral while `thinking` is
 dimmed and a tool result nests two columns under its call. The built-in
@@ -329,6 +333,7 @@ newest output.
 | [docs/pi-mapping.md](docs/pi-mapping.md) | how Pi's states, events, loop, queues and hooks map to Rust |
 | [docs/extensions.md](docs/extensions.md) | writing an extension: contracts, lifecycle, worked example |
 | [docs/skills.md](docs/skills.md) | skill package format, discovery, invocation, marketplace |
+| [docs/designs.md](docs/designs.md) | designing the prompt, the messages and the modal |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |

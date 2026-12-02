@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod commands;
 mod content;
 mod error;
 mod events;
@@ -27,6 +28,10 @@ mod thinking;
 mod tools;
 mod usage;
 
+pub use commands::{
+    Command, CommandArgs, CommandContext, CommandDescriptor, CommandOutcome,
+    index as index_commands,
+};
 pub use content::{BlockKind, Content, ImageContent, TextContent, ThinkingContent, ToolCall};
 pub use error::HarnessError;
 pub use events::{
@@ -36,7 +41,7 @@ pub use events::{
 pub use extension::{
     Capability, CapabilityKind, ExtensionConfig, ExtensionContext, ExtensionError,
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend, FrontendApi,
-    FrontendError, FrontendManifest, HarnessExtension, ReloadReport,
+    FrontendError, FrontendManifest, HarnessExtension, PromptSectionProvider, ReloadReport,
 };
 pub use hooks::{
     AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, AgentHooks,

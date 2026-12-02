@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::FutureExt as _;
 use harness_api::{
     AccountCredits, AgentHooks, AgentSnapshot, CreditsCapability, ExtensionConfig, ExtensionError,
     ExtensionState, Frontend, FrontendApi, FrontendError, HarnessError, HarnessExtension, Message,
@@ -53,6 +54,16 @@ pub struct HarnessConfig {
     pub skill_config: crate::skills::SkillConfig,
     /// Skills marketplace, when the composition layer provides one.
     pub marketplace: Option<harness_api::SharedMarketplace>,
+    /// Scope a marketplace install uses, when the composition layer set one.
+    pub skills_scope: Option<harness_api::InstallScope>,
+    /// Directory `/context` writes its markdown to.
+    pub export_dir: Option<std::path::PathBuf>,
+    /// Extra commands the composition layer adds to the built-in set.
+    pub commands: Vec<Arc<dyn harness_api::Command>>,
+    /// Sections that are recomputed on every reload, in addition to the static
+    /// [`Self::prompt_sections`]. This is how the composition layer keeps
+    /// project instructions current without a restart.
+    pub prompt_section_provider: Option<Arc<dyn harness_api::PromptSectionProvider>>,
     /// Per-extension configuration values.
     pub extension_configs: BTreeMap<String, ExtensionConfig>,
     /// Event channel capacity per subscriber.
@@ -89,9 +100,13 @@ impl Default for HarnessConfig {
             session_id: None,
             hooks: AgentHooks::default(),
             prompt_sections: BTreeMap::new(),
+            prompt_section_provider: None,
             skill_roots: Vec::new(),
             skill_config: crate::skills::SkillConfig::default(),
             marketplace: None,
+            skills_scope: None,
+            export_dir: None,
+            commands: Vec::new(),
             extension_configs: BTreeMap::new(),
             event_capacity: 256,
             journal_capacity: 4096,
@@ -146,6 +161,12 @@ impl HarnessBuilder {
         let registry = Arc::new(ProviderRegistry::new());
         let bus = Arc::new(EventBus::new(self.config.journal_capacity));
         let registrar = Arc::new(Registrar::new(registry.clone()));
+        for command in crate::commands::builtin_commands() {
+            registrar.register_builtin_command(command);
+        }
+        for command in &self.config.commands {
+            registrar.register_builtin_command(command.clone());
+        }
         let cancel = CancellationToken::new();
         let extensions = Arc::new(ExtensionHost::new(
             self.extensions,
@@ -188,6 +209,11 @@ impl HarnessBuilder {
         for (name, text) in &self.config.prompt_sections {
             state.set_prompt_section(name.clone(), text.clone());
         }
+        if let Some(provider) = &self.config.prompt_section_provider {
+            for (name, text) in provider.sections() {
+                state.set_prompt_section(name, text);
+            }
+        }
         if let Some(section) = skills.index_section() {
             state.set_prompt_section(SKILLS_SECTION, section);
         }
@@ -226,11 +252,16 @@ impl HarnessBuilder {
             tracing::warn!("no provider registered a model; the harness starts without a model");
         }
 
+        let commands = extensions.commands();
         let inner = Arc::new(Inner {
             agent,
             registry,
             extensions,
             skills,
+            commands,
+            skills_scope: self.config.skills_scope.clone(),
+            export_dir: self.config.export_dir.clone(),
+            prompt_section_provider: self.config.prompt_section_provider.clone(),
             marketplace: self.config.marketplace.clone(),
             base_tools: self.config.tools,
             cancel,
@@ -248,6 +279,10 @@ struct Inner {
     registry: Arc<ProviderRegistry>,
     extensions: Arc<ExtensionHost>,
     skills: Arc<crate::skills::SkillRuntime>,
+    commands: Vec<Arc<dyn harness_api::Command>>,
+    skills_scope: Option<harness_api::InstallScope>,
+    export_dir: Option<std::path::PathBuf>,
+    prompt_section_provider: Option<Arc<dyn harness_api::PromptSectionProvider>>,
     marketplace: Option<harness_api::SharedMarketplace>,
     /// Tools supplied by the composition layer, kept across reloads.
     base_tools: Vec<Arc<dyn Tool>>,
@@ -270,6 +305,39 @@ fn harness_tools(
         tools.push(Arc::new(crate::skills::SkillTool::new(skills.clone())));
     }
     tools
+}
+
+/// Re-applies the composition layer's sections (project instructions, for
+/// example) so editing them and running `/reload` is enough to pick the change
+/// up. Sections the provider no longer returns are removed, not left stale.
+fn refresh_prompt_sections(inner: &Arc<Inner>) {
+    let Some(provider) = &inner.prompt_section_provider else {
+        return;
+    };
+    let sections = provider.sections();
+    let current = inner
+        .agent
+        .snapshot()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            harness_api::Message::System(system) => Some(system.sections.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    for (name, text) in &sections {
+        if current.get(name) != Some(text) {
+            inner.agent.set_prompt_section(name.clone(), text.clone());
+        }
+    }
+    for name in current.keys() {
+        if !sections.contains_key(name)
+            && !matches!(name.as_str(), crate::state::TOOLS_SECTION | SKILLS_SECTION)
+        {
+            inner.agent.remove_prompt_section(name);
+        }
+    }
+    tracing::info!(sections = ?sections.keys().collect::<Vec<_>>(), "prompt sections refreshed");
 }
 
 /// Re-syncs the skill menu with the index after discovery.
@@ -499,6 +567,7 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     let previous = inner.agent.snapshot().model;
 
     inner.extensions.reload().await;
+    refresh_prompt_sections(inner);
     inner
         .skills
         .rebuild(inner.extensions.registrar().skill_providers())
@@ -675,6 +744,47 @@ impl FrontendApi for AgentHandle {
 
     fn extension_states(&self) -> Vec<ExtensionState> {
         self.inner.extensions.states()
+    }
+
+    fn commands(&self) -> Vec<harness_api::CommandDescriptor> {
+        self.inner
+            .commands
+            .iter()
+            .map(|command| command.descriptor())
+            .collect()
+    }
+
+    async fn run_command(
+        &self,
+        name: &str,
+        args: &str,
+    ) -> Result<harness_api::CommandOutcome, HarnessError> {
+        let name = name.trim().trim_start_matches('/');
+        let command = self
+            .inner
+            .commands
+            .iter()
+            .find(|command| command.descriptor().answers_to(name))
+            .cloned()
+            .ok_or_else(|| HarnessError::UnknownCommand(name.to_string()))?;
+        let context = harness_api::CommandContext {
+            api: Arc::new(self.clone()),
+            args: harness_api::CommandArgs::parse(args),
+            cancel: self.inner.cancel.clone(),
+            install_scope: self.inner.skills_scope.clone(),
+            export_dir: self.inner.export_dir.clone(),
+        };
+        // A command is user-visible code like a tool: a panic must become an
+        // error line, not a dead interface.
+        let outcome = std::panic::AssertUnwindSafe(command.execute(context))
+            .catch_unwind()
+            .await;
+        Ok(match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => harness_api::CommandOutcome::error(format!(
+                "command `/{name}` panicked; the harness kept running"
+            )),
+        })
     }
 
     fn skills(&self) -> Vec<harness_api::SkillState> {

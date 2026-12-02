@@ -23,6 +23,25 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 
 ### Implemented features
 
+**Commands, request dump and designs**
+
+* Slash commands are a capability: `CommandDescriptor` (name, aliases, summary,
+  usage, argument hint, detail lines), `CommandArgs`, `CommandContext` (the public
+  API, install scope, export directory) and `CommandOutcome` (notices, error,
+  prompt, quit). Extensions register them like tools; the harness contributes
+  `reload`, `tools`, `skills`, `context` and `quit`; `/help` and completion are
+  generated from `FrontendApi::commands()`.
+* `/context` writes what is sent to the model as markdown — the system prompt and
+  its named sections, every tool with its JSON schema, and the transcript — into
+  `<config dir>/exports/request.md`, and names the path in the transcript.
+* `/reload` now also refreshes the prompt sections the composition layer owns
+  (`PromptSectionProvider`), so editing `AGENTS.md` and reloading picks it up
+  without a restart.
+* Designs gained component hooks: `input` and `completion` let a design replace
+  the prompt line and the modal, not just the message rendering. `app/own-harness`
+  ships `compact` as a worked example, `docs/designs.md` documents the contract,
+  and `agent-tui` re-exports `ratatui` so a design crate pins no version.
+
 **Skills (packages, progressive disclosure, marketplace)**
 
 * The open package format: `SKILL.md` with YAML frontmatter (`name`,
@@ -169,13 +188,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   367 passed, 0 failed
+cargo test --workspace                                   382 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 12, `harness-core` 130 (32 unit + 98 integration
-across 13 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
-integration), `tool-bash` 18, `agent-tui` 130, `own-harness` 15.
+Test distribution: `harness-api` 17, `harness-core` 140 (35 unit + 105 integration
+across 14 files), `command-code-provider-no-official` 62 (43 unit + 19 HTTP
+integration), `tool-bash` 18, `agent-tui` 127, `own-harness` 18.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -228,7 +247,7 @@ execution (repeated afterwards with the same result, reload in 128 ms instead of
 
 ```text
 Zellij version: zellij 0.46.1
-Temporary session: harness-e2e-1098207
+Temporary session: harness-e2e-388322
 Selected provider: Command Code
 Selected model: recursive/flint-v1.0:free
 Free model verified: Yes
@@ -278,14 +297,14 @@ Conversation rendering                     PASS answer rendered and the run sett
 File attachment                            PASS the referenced file is attached and shown as one line
 Prompt line shows the reference            PASS user text keeps @Cargo.toml
 Token accounting                           PASS input=2,397
-Context metrics                            PASS Context: 2,476 / 262,144 (0.94%)
+Context metrics                            PASS Context: 2,434 / 262,144 (0.93%)
 Unavailable metrics represented correctly  PASS cost labelled free-verified, credits unavailable
 Account credits                            PASS unavailable (not zero)
 Instructions reach the model               PASS it answered from AGENTS.md
 Tool call rendered                         PASS the model called bash in the transcript
-Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-f3uo6h/tool-proof.txt
+Tool executed                              PASS the command ran and wrote /tmp/harness-e2e-1ZDlpq/tool-proof.txt
 Tool result in transcript                  PASS the computed result reached the screen
-Extension reload                           PASS reloaded 3 extension(s), 105 model(s), model Flint (103 ms)
+Extension reload                           PASS reloaded 3 extension(s), 106 model(s), model Flint (159 ms)
 Reload keeps provider and model            PASS still on the verified-free model
 Second reload                              PASS the lifecycle runs again cleanly
 Tool survives reload                       PASS the recomposed tool set still runs commands
@@ -293,6 +312,8 @@ Reloaded tool result rendered              PASS the fresh result reached the scr
 Command menu                               PASS a bare slash lists the commands with their descriptions
 Command completion                         PASS tab completed /too to /tools
 Command runs from the menu                 PASS enter ran the completed command
+Command registry                           PASS /help lists the runtime's commands, /context included
+Request dump                               PASS request.md written with the prompt, tools and transcript
 Skill activation                           PASS /skill:harness-e2e ran and the model followed the instructions
 Skill listed after activation              PASS  * harness-e2e [project] Verification skill for the own-harness end-t
 Skill tool invocation                      PASS the model loaded the skill through the skill tool
@@ -359,6 +380,11 @@ Session isolation                          PASS every pre-existing session survi
   release, initialize, register) in 141 ms, re-fetched the 105-model catalog, kept
   the verified-free Flint selected, and left the panel and the conversation
   intact; the prompts that follow prove the harness still runs requests afterwards.
+* **Command registry / request dump**: `/help` lists what the runtime registered
+  (`/context` included), and `/context` wrote
+  `<config dir>/exports/request.md` (420 lines) whose `## Tools` section holds the
+  two tools with their JSON schemas — the same snapshot the provider request is
+  built from.
 * **Skills listed / resources indexed** (`--list-skills`, no credentials): the
   repository's own `.agents/skills/harness-e2e` package is reported as a project
   skill with its root and `1 reference · tools: bash, skill`, which proves
@@ -394,7 +420,7 @@ Session isolation                          PASS every pre-existing session survi
 
 | Layer | How it was validated |
 |---|---|
-| Core semantics, extension system, provider protocol parsing, TUI rendering, skills (discovery, activation, budgets, resources, marketplace parsing, guard) | automated tests (367), no network |
+| Core semantics, extension system, provider protocol parsing, TUI rendering, skills (discovery, activation, budgets, resources, marketplace parsing, guard) | automated tests (382), no network |
 | Command Code HTTP + SSE | live, two routes on a verified-free model; `/messages` fixture-tested only |
 | Terminal behaviour | automated driving of a real zellij session (`scripts/e2e-zellij.sh`), assertions on dumped screen contents |
 | Manual inspection | the same screens were inspected by hand while debugging the script; no row in the table above is based on manual inspection alone |

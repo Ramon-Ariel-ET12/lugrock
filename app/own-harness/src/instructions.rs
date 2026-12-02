@@ -218,6 +218,55 @@ pub fn section(files: &[InstructionFile]) -> Option<String> {
     Some(text)
 }
 
+/// Supplies the `instructions` section, and re-reads it on every reload.
+///
+/// The files are the composition layer's business: the core takes named sections
+/// and never touches the filesystem, so `/reload` asks this provider for the
+/// current text instead of keeping the one read at startup.
+#[derive(Debug)]
+pub struct InstructionSections {
+    working_dir: PathBuf,
+    config_dir: PathBuf,
+    enabled: bool,
+}
+
+impl InstructionSections {
+    /// A provider over a working directory and the harness config directory.
+    #[must_use]
+    pub fn new(working_dir: PathBuf, config_dir: PathBuf, enabled: bool) -> Self {
+        Self {
+            working_dir,
+            config_dir,
+            enabled,
+        }
+    }
+
+    /// The files that apply right now.
+    #[must_use]
+    pub fn files(&self) -> Vec<InstructionFile> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        discover(&self.working_dir, &self.config_dir)
+    }
+}
+
+impl harness_api::PromptSectionProvider for InstructionSections {
+    fn sections(&self) -> std::collections::BTreeMap<String, String> {
+        let files = self.files();
+        match section(&files) {
+            Some(text) => {
+                tracing::info!(
+                    files = ?files.iter().map(|file| file.path.display().to_string()).collect::<Vec<_>>(),
+                    "instruction files loaded"
+                );
+                std::collections::BTreeMap::from([(SECTION.to_string(), text)])
+            }
+            None => std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

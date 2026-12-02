@@ -230,6 +230,50 @@ async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionEr
 * **Rollback is automatic.** A failed extension loses its providers with its
   other capabilities, and the next rescan drops what it contributed.
 
+## 3d. Commands
+
+A slash command is a capability, so an extension can add `/deploy` without a
+frontend knowing it exists:
+
+```rust
+struct DeployCommand;
+
+#[async_trait]
+impl Command for DeployCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("deploy", "ship the current branch")
+            .with_usage("/deploy [env]")
+            .with_argument_hint("[staging|production]")
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        match context.args.first() {
+            Some(env) => CommandOutcome::prompt(format!("Deploy to {env} and report")),
+            None => CommandOutcome::error("/deploy needs an environment"),
+        }
+    }
+}
+
+async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+    context.register_command(Arc::new(DeployCommand))
+}
+```
+
+* **names and aliases share one namespace** with the built-ins: registering
+  `/quit` or an alias of it fails the second extension, which is then rolled back.
+* **the outcome is the contract**: `notices`, `error`, `prompt` (submitted as if
+  typed, through the frontend's own path so `@path` and steering still work) and
+  `quit`. A command never touches the terminal.
+* **`context.api` is the public surface** — snapshot, prompts, skills, the
+  marketplace, reload — so a command can do anything a frontend can, and the
+  context also carries the install scope and the export directory the composition
+  layer chose.
+* **panics are contained**: a panicking command becomes an error line, not a dead
+  interface.
+* **`/help` and completion are generated** from `FrontendApi::commands()`, so a
+  registered command shows up in the menu and in `/help` immediately, including
+  its aliases, usage row and detail lines.
+
 ## 4. Frontends
 
 ```rust

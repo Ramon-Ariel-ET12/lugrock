@@ -142,7 +142,11 @@ impl Completion {
 }
 
 /// How many notice lines stay in the transcript.
-pub const MAX_NOTICES: usize = 24;
+///
+/// Notices share the transcript with the conversation: a listing that fills the
+/// screen would push the model's answer out of view, so the cap stays small and
+/// commands summarize instead of dumping.
+pub const MAX_NOTICES: usize = 8;
 
 /// Lines one mouse-wheel notch moves, matching what terminals usually scroll.
 pub const WHEEL_LINES: usize = 3;
@@ -189,8 +193,8 @@ pub struct AppState {
     pub design: Arc<dyn Design>,
     /// Instruction files loaded into the prompt, shown in the landing panel.
     pub instructions: Vec<String>,
-    /// Where `/skills <name>` installs, when the composition layer said so.
-    pub skills_scope: Option<harness_api::InstallScope>,
+    /// Commands the runtime offers, for `/help` and completion.
+    pub commands: Vec<harness_api::CommandDescriptor>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// When the active run started, for the elapsed counter.
@@ -221,7 +225,7 @@ impl AppState {
             palette: ColorPalette::from_env(),
             design: design::from_env(),
             instructions: Vec::new(),
-            skills_scope: None,
+            commands: Vec::new(),
             snapshot,
             input: Input::default(),
             scroll_back: 0,
@@ -301,6 +305,13 @@ impl AppState {
             self.notices.remove(0);
         }
         self.scroll_back = 0;
+    }
+
+    /// Records several informational lines, keeping the newest ones.
+    pub fn record_notices(&mut self, lines: Vec<String>) {
+        for line in lines {
+            self.record_notice(line);
+        }
     }
 
     /// Applies an editing or navigation action.
@@ -444,6 +455,11 @@ impl AppState {
         Some((start, typed))
     }
 
+    /// Replaces the command list shown by `/help` and the completion menu.
+    pub fn refresh_commands(&mut self, commands: Vec<harness_api::CommandDescriptor>) {
+        self.commands = commands;
+    }
+
     /// Recomputes the completion list for the token under the cursor.
     ///
     /// A line that starts with `/` and holds no space yet completes commands; an
@@ -464,7 +480,7 @@ impl AppState {
         let (kind, candidates) = if let Some(typed) = self.command_token() {
             (
                 CompletionKind::Command,
-                completion::command_candidates(&typed, &self.snapshot.skills),
+                completion::command_candidates(&typed, &self.commands, &self.snapshot.skills),
             )
         } else if let Some((_, typed)) = self.reference_token() {
             (
@@ -494,51 +510,56 @@ impl AppState {
     ///
     /// Only user-invocable skills are offered: activating the others is refused,
     /// so completing them would build a line that cannot run.
+    /// Arguments of a registered command, from its argument hint and its skills.
+    ///
+    /// `/skills search` offers the words the descriptor advertises; `/skills
+    /// info|update|remove` offer the names of what is installed.
     fn skill_completion(&self) -> Option<Vec<completion::Candidate>> {
         let text = self.input.text();
         if self.input.cursor() != text.chars().count() {
             return None;
         }
-        let rest = text
-            .strip_prefix("/skills ")
-            .or_else(|| text.strip_prefix("/skill "))?;
-        let mut parts = rest.split_whitespace();
-        let first = parts.next()?;
+        let rest = text.strip_prefix('/')?;
+        let (name, arguments) = rest.split_once(char::is_whitespace)?;
+        let descriptor = self
+            .commands
+            .iter()
+            .find(|command| command.answers_to(name))?;
+        let mut parts = arguments.split_whitespace();
+        let first = parts.next();
         let second = parts.next();
-        if second.is_none() && !rest.ends_with(' ') {
-            // Still typing the subcommand.
-            let needle = first.to_lowercase();
-            let mut candidates = crate::command::SKILLS_SUBCOMMANDS
-                .iter()
-                .filter(|(name, _)| name.starts_with(&needle))
-                .map(|(name, hint)| {
-                    completion::Candidate::command(format!("/skills {name}"), *hint)
-                })
-                .collect::<Vec<_>>();
-            candidates.sort_by(|a, b| a.value.cmp(&b.value));
+        if first.is_none() {
+            // Still typing the first word: offer the advertised alternatives.
+            let candidates =
+                completion::argument_candidates("", descriptor.argument_hint.as_deref());
             return (!candidates.is_empty()).then_some(candidates);
         }
-        match first {
-            "info" | "update" | "remove" | "rm" | "uninstall" | "show" | "upgrade" => {
-                let prefix = second.unwrap_or("").to_lowercase();
-                let mut values = self
-                    .snapshot
-                    .skills
-                    .iter()
-                    .map(|skill| skill.name.as_str())
-                    .filter(|name| name.to_lowercase().starts_with(&prefix))
-                    .map(|name| {
-                        completion::Candidate::command(
-                            format!("/skills {first} {name}"),
-                            "installed skill",
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                values.sort_by(|a, b| a.value.cmp(&b.value));
-                (!values.is_empty()).then_some(values)
+        if second.is_none() && !arguments.ends_with(' ') {
+            let candidates = completion::argument_candidates(
+                first.unwrap_or(""),
+                descriptor.argument_hint.as_deref(),
+            );
+            if !candidates.is_empty() {
+                return Some(candidates);
             }
-            _ => None,
         }
+        // A skill name after a subcommand that expects one.
+        let prefix = second.unwrap_or("").to_lowercase();
+        let mut values = self
+            .snapshot
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .filter(|skill| skill.to_lowercase().starts_with(&prefix))
+            .map(|skill| {
+                completion::Candidate::command(
+                    format!("/{name} {} {skill}", first.unwrap_or("")),
+                    "installed skill",
+                )
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(|a, b| a.value.cmp(&b.value));
+        (!values.is_empty()).then_some(values)
     }
 
     /// What was typed after `/` when the line is still a bare command name.

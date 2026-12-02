@@ -38,6 +38,9 @@ pub enum HarnessError {
     /// The skill subsystem rejected an operation.
     #[error(transparent)]
     Skill(#[from] crate::skills::SkillError),
+    /// No command answers to that name.
+    #[error("unknown command `/{0}`")]
+    UnknownCommand(String),
     /// The skills marketplace failed.
     #[error(transparent)]
     Marketplace(#[from] crate::marketplace::MarketplaceError),

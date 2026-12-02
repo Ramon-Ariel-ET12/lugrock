@@ -1,0 +1,435 @@
+//! The commands the harness itself provides.
+//!
+//! These need runtime access (the lifecycle, the tool loadout, the skill
+//! marketplace, the request dump), so they live beside the runtime instead of in
+//! a frontend. They are registered through the same [`harness_api::Command`]
+//! contract an extension uses: a frontend cannot tell them apart, and an
+//! extension can add its own without the interface changing.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_api::{
+    Command, CommandArgs, CommandContext, CommandDescriptor, CommandOutcome, FrontendApi,
+};
+
+use crate::context_dump;
+
+/// Every command the harness registers at build time.
+#[must_use]
+pub fn builtin_commands() -> Vec<Arc<dyn Command>> {
+    vec![
+        Arc::new(ReloadCommand),
+        Arc::new(ToolsCommand),
+        Arc::new(SkillsCommand),
+        Arc::new(ContextCommand),
+        Arc::new(QuitCommand),
+    ]
+}
+
+/// `/reload` — re-runs the extension lifecycle.
+pub struct ReloadCommand;
+
+#[async_trait]
+impl Command for ReloadCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new(
+            "reload",
+            "re-run the extension lifecycle (shutdown, initialize, register)",
+        )
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        match context.api.reload_extensions().await {
+            Ok(report) => {
+                let failures = report.failures();
+                let model = report
+                    .model
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
+                let mut summary = format!(
+                    "reloaded {} extension(s), {} model(s), model {model} ({} ms)",
+                    report.active_count(),
+                    report.models.len(),
+                    report.duration_ms
+                );
+                if !failures.is_empty() {
+                    let names = failures
+                        .iter()
+                        .map(|(id, error)| format!("{id}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let _ = write!(summary, " — failed: {names}");
+                }
+                CommandOutcome::notice(summary)
+            }
+            Err(error) => CommandOutcome::error(format!("/reload failed: {error}")),
+        }
+    }
+}
+
+/// `/tools` — lists what the model can call.
+pub struct ToolsCommand;
+
+#[async_trait]
+impl Command for ToolsCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("tools", "list the tools the model can call").with_alias("tool")
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let tools = context.api.snapshot().tools;
+        if tools.is_empty() {
+            return CommandOutcome::notice(
+                "no tools registered — the model can only answer from memory",
+            );
+        }
+        let names = tools
+            .iter()
+            .map(|tool| format!("{} ({})", tool.name, tool.label))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let noun = if tools.len() == 1 { "tool" } else { "tools" };
+        CommandOutcome::notice(format!("{} {noun}: {names}", tools.len()))
+    }
+}
+
+/// Skills listed by `/skills` before it summarizes the rest.
+const SKILL_ROWS: usize = 6;
+
+/// `/skills` — lists, searches, inspects, installs, updates and removes skills.
+pub struct SkillsCommand;
+
+#[async_trait]
+impl Command for SkillsCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new(
+            "skills",
+            "list skills; search, info, update, remove, or a name to install",
+        )
+        .with_alias("skill")
+        .with_usage("/skills [search|info|update|remove] <name>")
+        .with_argument_hint("[search|info|update|remove] <name>")
+        .with_details(&[
+            "/skills <name>              install a skill from skills.sh",
+            "/skills search|info|update|remove <name>",
+        ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let args = &context.args;
+        let Some(first) = args.first().map(str::to_string) else {
+            return list_skills(context.api.as_ref());
+        };
+        let rest = args.rest_from(1);
+        match first.as_str() {
+            "list" | "ls" => list_skills(context.api.as_ref()),
+            "search" | "find" => search(&context, &rest).await,
+            "info" | "show" => info(&context, &rest).await,
+            "update" | "upgrade" => update(&context, &rest).await,
+            "remove" | "rm" | "uninstall" => remove(&context, &rest).await,
+            _ => install(&context, args.raw()).await,
+        }
+    }
+}
+
+fn list_skills(api: &dyn FrontendApi) -> CommandOutcome {
+    let skills = api.skills();
+    let diagnostics = api.skill_diagnostics();
+    let mut lines = Vec::new();
+    if skills.is_empty() {
+        lines.push(
+            "no skills installed — `/skills <name>` installs one from skills.sh, \
+             `/skills search <query>` looks them up"
+                .to_string(),
+        );
+    } else {
+        let active = skills.iter().filter(|skill| skill.active).count();
+        let noun = if skills.len() == 1 { "skill" } else { "skills" };
+        lines.push(format!(
+            "{} {noun} · {active} active · marketplace skills.sh",
+            skills.len()
+        ));
+        // The transcript is shared with the conversation, so the list is a
+        // summary: active skills first, then the rest up to the cap.
+        let mut ordered = skills.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|skill| !skill.active);
+        for skill in ordered.iter().take(SKILL_ROWS) {
+            lines.push(format!(
+                "{}{} [{}] {}",
+                if skill.active { "* " } else { "  " },
+                skill.name,
+                skill.source.label(),
+                skill.description.lines().next().unwrap_or("")
+            ));
+        }
+        if ordered.len() > SKILL_ROWS {
+            lines.push(format!(
+                "  +{} more — `/skills info <name>` shows one",
+                ordered.len() - SKILL_ROWS
+            ));
+        }
+    }
+    for diagnostic in diagnostics {
+        lines.push(format!("warning: {diagnostic}"));
+    }
+    if !skills.is_empty() {
+        lines.push("activate one with `/skill:<name> [arguments]`".to_string());
+    }
+    CommandOutcome::notices(lines)
+}
+
+async fn search(context: &CommandContext, query: &str) -> CommandOutcome {
+    if query.trim().is_empty() {
+        return CommandOutcome::error("/skills search needs a query");
+    }
+    match context.api.search_skills(query, 10).await {
+        Ok(results) if results.is_empty() => {
+            CommandOutcome::notice(format!("skills.sh has no match for `{query}`"))
+        }
+        Ok(results) => {
+            let mut lines = vec![format!(
+                "skills.sh: {} result(s) for `{query}` — install with `/skills <name>`",
+                results.len()
+            )];
+            for skill in results {
+                let installs = skill
+                    .installs
+                    .map_or_else(String::new, |count| format!(" · {count} installs"));
+                let description = if skill.description.trim().is_empty() {
+                    skill.source.clone()
+                } else {
+                    first_line(&skill.description, 120)
+                };
+                lines.push(format!(
+                    "  {}{} — {description}{installs}",
+                    skill.name,
+                    if skill.installed { " (installed)" } else { "" },
+                ));
+            }
+            CommandOutcome::notices(lines)
+        }
+        Err(error) => CommandOutcome::error(format!("/skills search failed: {error}")),
+    }
+}
+
+async fn info(context: &CommandContext, name: &str) -> CommandOutcome {
+    let name = name.trim();
+    if name.is_empty() {
+        return CommandOutcome::error("/skills info needs a name");
+    }
+    if let Some(skill) = context
+        .api
+        .skills()
+        .into_iter()
+        .find(|skill| skill.name.as_str() == name)
+    {
+        let mut lines = vec![format!("{} [{}]", skill.name, skill.source.label())];
+        lines.push(format!("  {}", first_line(&skill.description, 120)));
+        if let Some(root) = &skill.root {
+            lines.push(format!("  root: {}", root.display()));
+        }
+        lines.push(format!(
+            "  {}{}",
+            skill.resources.summary(),
+            if skill.allowed_tools.is_empty() {
+                String::new()
+            } else {
+                format!(" · allowed-tools: {}", skill.allowed_tools.join(", "))
+            }
+        ));
+        lines.push(format!(
+            "  user-invocable: {} · model-invocable: {} · {}",
+            skill.user_invocable,
+            !skill.disable_model_invocation,
+            if skill.active { "active" } else { "not active" }
+        ));
+        for diagnostic in &skill.diagnostics {
+            lines.push(format!("  warning: {diagnostic}"));
+        }
+        return CommandOutcome::notices(lines);
+    }
+    match context.api.skill_info(name).await {
+        Ok(skill) => {
+            let mut lines = vec![format!("{} — not installed (skills.sh)", skill.name)];
+            if let Some(publisher) = &skill.publisher {
+                lines.push(format!("  publisher: {publisher}"));
+            }
+            lines.push(format!("  source: {}", skill.source));
+            if let Some(repository) = &skill.repository {
+                lines.push(format!("  repository: {repository}"));
+            }
+            if let Some(homepage) = &skill.homepage {
+                lines.push(format!("  page: {homepage}"));
+            }
+            if !skill.description.trim().is_empty() {
+                lines.push(format!("  {}", first_line(&skill.description, 120)));
+            }
+            lines.push(format!("  install with `/skills {}`", skill.name));
+            CommandOutcome::notices(lines)
+        }
+        Err(error) => CommandOutcome::error(format!("/skills info failed: {error}")),
+    }
+}
+
+async fn install(context: &CommandContext, name: &str) -> CommandOutcome {
+    let name = name.trim();
+    if name.is_empty() {
+        return CommandOutcome::error("/skills needs a skill name");
+    }
+    let Some(scope) = context.scope() else {
+        return CommandOutcome::error(
+            "/skills cannot install: the harness was started without an install scope",
+        );
+    };
+    let mut lines = vec![format!(
+        "installing `{name}` from skills.sh ({}…)",
+        scope.label()
+    )];
+    match context.api.install_skill(name, scope).await {
+        Ok(report) => {
+            lines.push(format!(
+                "installed `{}` ({} file(s)) into {}{}",
+                report.skill,
+                report.files.unwrap_or(0),
+                report.path.display(),
+                if report.updated {
+                    ", replacing the previous copy"
+                } else {
+                    ""
+                }
+            ));
+            lines.push(format!(
+                "{} skill(s) available now — `/skill:{}` activates it",
+                context.api.skills().len(),
+                report.skill
+            ));
+            CommandOutcome::notices(lines)
+        }
+        Err(error) => CommandOutcome::error(format!("/skills {name} failed: {error}")),
+    }
+}
+
+async fn update(context: &CommandContext, name: &str) -> CommandOutcome {
+    let name = name.trim();
+    if name.is_empty() {
+        return CommandOutcome::error("/skills update needs a name");
+    }
+    let Some(scope) = context.scope() else {
+        return CommandOutcome::error(
+            "/skills cannot update: the harness was started without an install scope",
+        );
+    };
+    match context.api.update_skill(name, scope).await {
+        Ok(report) => CommandOutcome::notice(format!(
+            "updated `{}` ({} file(s)) in {}",
+            report.skill,
+            report.files.unwrap_or(0),
+            report.path.display()
+        )),
+        Err(error) => CommandOutcome::error(format!("/skills update {name} failed: {error}")),
+    }
+}
+
+async fn remove(context: &CommandContext, name: &str) -> CommandOutcome {
+    let name = name.trim();
+    if name.is_empty() {
+        return CommandOutcome::error("/skills remove needs a name");
+    }
+    let Some(scope) = context.scope() else {
+        return CommandOutcome::error(
+            "/skills cannot remove: the harness was started without an install scope",
+        );
+    };
+    match context.api.remove_skill(name, scope).await {
+        Ok(report) => {
+            let paths = report
+                .paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            CommandOutcome::notice(format!("removed `{}` from {paths}", report.skill))
+        }
+        Err(error) => CommandOutcome::error(format!("/skills remove {name} failed: {error}")),
+    }
+}
+
+/// `/context` — writes what is sent to the model as markdown.
+pub struct ContextCommand;
+
+#[async_trait]
+impl Command for ContextCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new(
+            "context",
+            "write what is sent to the model (prompt, sections, tools, transcript) as markdown",
+        )
+        .with_usage("/context")
+        .with_details(&["/context writes a file and names the path in the transcript"])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let snapshot = context.api.snapshot();
+        let markdown = context_dump::request_markdown(&snapshot);
+        let directory = context
+            .export_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            return CommandOutcome::error(format!(
+                "/context could not create {}: {error}",
+                directory.display()
+            ));
+        }
+        let path = directory.join("request.md");
+        if let Err(error) = std::fs::write(&path, &markdown) {
+            return CommandOutcome::error(format!(
+                "/context could not write {}: {error}",
+                path.display()
+            ));
+        }
+        let lines = markdown.lines().count();
+        CommandOutcome::notices(vec![
+            format!("request written to {} ({lines} lines)", path.display()),
+            "it holds the system prompt and its sections, the tools, and the transcript"
+                .to_string(),
+        ])
+    }
+}
+
+/// `/quit` — leaves the interface.
+pub struct QuitCommand;
+
+#[async_trait]
+impl Command for QuitCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("quit", "leave the interface").with_aliases(&["q", "exit"])
+    }
+
+    async fn execute(&self, _context: CommandContext) -> CommandOutcome {
+        CommandOutcome::quit()
+    }
+}
+
+fn first_line(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > max {
+        line.chars().take(max.saturating_sub(3)).collect::<String>() + "..."
+    } else {
+        line.to_string()
+    }
+}
+
+/// Builds a context for direct use in tests.
+#[must_use]
+pub fn test_context(api: Arc<dyn FrontendApi>, args: &str) -> CommandContext {
+    CommandContext {
+        api,
+        args: CommandArgs::parse(args),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        install_scope: None,
+        export_dir: None,
+    }
+}

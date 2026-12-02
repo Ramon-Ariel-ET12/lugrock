@@ -92,6 +92,20 @@ providers.
 * **`agents/` is indexed but not interpreted.** Vendor per-agent files are listed
   and readable; no agent-specific override logic exists yet.
 
+## Commands
+
+* **A command runs to completion before the next key is read.** The interface
+  awaits it, so a command that downloads (`/skills <name>`) blocks the prompt line
+  for its duration; progress is not streamed.
+* **Commands cannot draw.** They return notices, an error, a prompt or quit; a
+  command that wants a full-screen view has to be a frontend instead.
+* **`/context` writes a file, it does not page.** The markdown lands in
+  `<config dir>/exports/request.md` and the transcript names the path; open it in
+  an editor or a pager.
+* **A command does not survive its extension.** Reload releases the capabilities
+  of a failed extension, so its commands disappear from `/help` on the next
+  refresh.
+
 ## Interface
 
 * **The mouse is captured** so the wheel can scroll the transcript rather than the

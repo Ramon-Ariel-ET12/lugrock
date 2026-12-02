@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod commands;
+mod context_dump;
 mod event_bus;
 mod extension;
 mod harness;
@@ -19,6 +21,8 @@ mod tools;
 #[path = "loop.rs"]
 mod agent_loop;
 
+pub use commands::{ContextCommand, ReloadCommand, SkillsCommand, ToolsCommand, builtin_commands};
+pub use context_dump::request_markdown;
 pub use event_bus::EventBus;
 pub use extension::{ExtensionHost, Registrar};
 pub use harness::{AgentHandle, DEFAULT_SYSTEM_PROMPT, Harness, HarnessBuilder, HarnessConfig};

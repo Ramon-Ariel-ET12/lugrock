@@ -8,7 +8,6 @@
 use std::path::Path;
 
 use crate::attach::SKIP_DIRS;
-use crate::command;
 
 /// Maximum number of candidates offered at once.
 pub const LIMIT: usize = 20;
@@ -44,14 +43,16 @@ impl Candidate {
 
 /// Command candidates for the text typed after `/`.
 ///
-/// Every command is offered when nothing is typed yet, so a lone `/` opens the
-/// list; matching is case-insensitive and prefers a name that starts with the
-/// typed prefix. Installed skills are offered beside the commands as
-/// `/skill:<name>` — `/skill:<name>` is a syntax, not something a menu entry can
-/// complete to. Commands always win the budget: a long skill list must not push
-/// `/skills` or `/quit` out of the menu.
+/// The list comes from the runtime: every command a registered extension (or the
+/// harness itself) provides, matched case-insensitively with prefix matches
+/// first. Installed skills are offered beside them as `/skill:<name>`; the
+/// interface never spells a command out on its own.
 #[must_use]
-pub fn command_candidates(typed: &str, skills: &[harness_api::SkillState]) -> Vec<Candidate> {
+pub fn command_candidates(
+    typed: &str,
+    commands: &[harness_api::CommandDescriptor],
+    skills: &[harness_api::SkillState],
+) -> Vec<Candidate> {
     let needle = typed.to_lowercase();
     // `Some(true)` for a prefix match, `Some(false)` for a substring match.
     let matches = |value: &str| -> Option<bool> {
@@ -66,17 +67,19 @@ pub fn command_candidates(typed: &str, skills: &[harness_api::SkillState]) -> Ve
         }
     };
 
-    let mut commands = command::COMMANDS
+    // Commands keep the budget: a long skill list must not push `/help` or
+    // `/quit` out of the menu.
+    let mut candidates = commands
         .iter()
-        .filter_map(|(name, description)| {
-            matches(name).map(|prefix| (!prefix, *name, *description))
+        .filter_map(|command| {
+            let value = format!("/{}", command.name);
+            matches(&value).map(|prefix| (prefix, value, command.summary.clone()))
         })
         .collect::<Vec<_>>();
-    commands.sort_unstable();
-
-    let mut candidates = commands
+    candidates.sort_by(|a, b| (!a.0, &a.1).cmp(&(!b.0, &b.1)));
+    let mut out = candidates
         .into_iter()
-        .map(|(_, name, description)| Candidate::command(name, description))
+        .map(|(_, value, summary)| Candidate::command(value, summary))
         .collect::<Vec<_>>();
 
     let mut skill_candidates = skills
@@ -91,19 +94,44 @@ pub fn command_candidates(typed: &str, skills: &[harness_api::SkillState]) -> Ve
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            matches(&value).map(|prefix| (!prefix, value, hint))
+            matches(&value).map(|prefix| (prefix, value, hint))
         })
         .collect::<Vec<_>>();
-    skill_candidates.sort_unstable();
-
-    let room = LIMIT.saturating_sub(candidates.len());
-    candidates.extend(
+    skill_candidates.sort_by(|a, b| (!a.0, &a.1).cmp(&(!b.0, &b.1)));
+    let room = LIMIT.saturating_sub(out.len());
+    out.extend(
         skill_candidates
             .into_iter()
             .take(room)
             .map(|(_, value, hint)| Candidate::command(value, hint)),
     );
-    candidates
+    out
+}
+
+/// Words a command accepts after its name, taken from its argument hint.
+///
+/// A hint such as `[search|info|update|remove] <name>` offers those four words;
+/// a command that describes no alternatives offers nothing, which is the right
+/// default (the user types a name).
+#[must_use]
+pub fn argument_candidates(typed: &str, hint: Option<&str>) -> Vec<Candidate> {
+    let Some(hint) = hint else {
+        return Vec::new();
+    };
+    let Some(start) = hint.find('[') else {
+        return Vec::new();
+    };
+    let Some(end) = hint[start..].find(']').map(|end| start + end) else {
+        return Vec::new();
+    };
+    let needle = typed.to_lowercase();
+    hint[start + 1..end]
+        .split('|')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .filter(|word| word.to_lowercase().starts_with(&needle))
+        .map(|word| Candidate::command(word.to_string(), "argument"))
+        .collect()
 }
 
 /// Completion candidates for the text typed after `@`.
@@ -179,6 +207,27 @@ mod tests {
         dir
     }
 
+    /// The built-in descriptors, as the runtime would hand them over.
+    fn commands() -> Vec<harness_api::CommandDescriptor> {
+        use harness_api::CommandDescriptor;
+        vec![
+            CommandDescriptor::new(
+                "reload",
+                "re-run the extension lifecycle (shutdown, initialize, register)",
+            ),
+            CommandDescriptor::new("tools", "list the tools the model can call"),
+            CommandDescriptor::new(
+                "skills",
+                "list skills; search, info, update, remove, or a name to install",
+            )
+            .with_alias("skill")
+            .with_argument_hint("[search|info|update|remove] <name>"),
+            CommandDescriptor::new("context", "write what is sent to the model"),
+            CommandDescriptor::new("help", "show this list"),
+            CommandDescriptor::new("quit", "leave the interface").with_aliases(&["q", "exit"]),
+        ]
+    }
+
     /// The candidate values, for concise assertions.
     fn values(items: &[Candidate]) -> Vec<&str> {
         items.iter().map(|item| item.value.as_str()).collect()
@@ -238,10 +287,10 @@ mod tests {
 
     #[test]
     fn a_bare_slash_offers_every_command_with_its_description() {
-        let items = command_candidates("", &[]);
+        let items = command_candidates("", &commands(), &[]);
         assert_eq!(
             values(&items),
-            vec!["/help", "/quit", "/reload", "/skills", "/tools"],
+            vec!["/context", "/help", "/quit", "/reload", "/skills", "/tools"],
             "every command, in name order"
         );
         let reload = items
@@ -286,7 +335,7 @@ mod tests {
             skill("playwright-cli", "Automate a browser"),
         ];
         // `/s` opens the command list, and the skills come with it by name.
-        let candidates = command_candidates("s", &skills);
+        let candidates = command_candidates("s", &commands(), &skills);
         let offered = values(&candidates);
         assert!(offered.contains(&"/skills"), "{offered:?}");
         assert!(offered.contains(&"/skill:pdf-tools"), "{offered:?}");
@@ -297,28 +346,44 @@ mod tests {
         );
         // `skill:` narrows to the skills themselves.
         assert_eq!(
-            values(&command_candidates("skill:pdf", &skills)),
+            values(&command_candidates("skill:pdf", &commands(), &skills)),
             vec!["/skill:pdf-tools"]
         );
         // A skill that may not be invoked by the user is not offered.
         let mut hidden = skill("secret", "Internal only");
         hidden.user_invocable = false;
-        assert!(!values(&command_candidates("secret", &[hidden])).contains(&"/skill:secret"));
+        assert!(
+            !values(&command_candidates("secret", &commands(), &[hidden]))
+                .contains(&"/skill:secret")
+        );
+    }
+
+    #[test]
+    fn argument_words_come_from_the_descriptor_hint() {
+        let hint = Some("[search|info|update|remove] <name>");
+        let words = values(&argument_candidates("", hint))
+            .iter()
+            .map(|word| (*word).to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(words, vec!["search", "info", "update", "remove"]);
+        assert_eq!(values(&argument_candidates("u", hint)), vec!["update"]);
+        assert!(argument_candidates("zzz", hint).is_empty());
+        assert!(argument_candidates("x", None).is_empty());
     }
 
     #[test]
     fn command_prefixes_filter_and_prefer_a_prefix_match() {
         assert_eq!(
-            values(&command_candidates("re", &[])),
+            values(&command_candidates("re", &commands(), &[])),
             vec!["/reload"],
             "prefix match"
         );
         assert_eq!(
-            values(&command_candidates("o", &[])),
-            vec!["/reload", "/tools"],
-            "a substring match still shows, after prefix matches"
+            values(&command_candidates("o", &commands(), &[])),
+            vec!["/context", "/reload", "/tools"],
+            "substring matches still show, in name order"
         );
-        assert!(command_candidates("zzz", &[]).is_empty());
+        assert!(command_candidates("zzz", &commands(), &[]).is_empty());
     }
 
     #[test]
@@ -326,10 +391,10 @@ mod tests {
         let skills = (0..40)
             .map(|index| skill(&format!("skill-{index:02}"), "a skill"))
             .collect::<Vec<_>>();
-        let candidates = command_candidates("", &skills);
+        let candidates = command_candidates("", &commands(), &skills);
         assert_eq!(candidates.len(), LIMIT);
         let offered = values(&candidates);
-        for command in ["/reload", "/tools", "/skills", "/help", "/quit"] {
+        for command in ["/reload", "/tools", "/skills", "/context", "/help", "/quit"] {
             assert!(
                 offered.contains(&command),
                 "{command} must survive the skill list: {offered:?}"
