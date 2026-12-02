@@ -238,17 +238,24 @@ Every question the interface asks goes through one frontend-independent contract
 a model or provider picker, a multi-select, a confirmation, a text prompt, a
 composite form, and the guardrails permission prompt. The runtime owns the request
 lifecycle (ids, session context, pending queue, validation, cancellation,
-timeouts) and any frontend renders it; the Ratatui modal is the first
-implementation. `/model` selects from the live catalog through it, the session
+timeouts) and any frontend renders it; the Ratatui picker is the first
+implementation, drawn in the prompt area rather than as a floating dialog. `/model` selects from the live catalog through it, the session
 picker (`ctrl+s`) is a picker the interface owns, and the Guardrails `ask` presents
 a tool decision:
 
 ```bash
-/model                     # single choice over the provider catalogs
+/model                     # single choice over the provider catalogs; type to search
 ```
 
-Keys inside the modal: `↑`/`↓` move, `space` toggles, `Tab`/`Shift+Tab` change
-field, `Enter` submits, `Esc` dismisses (unless the request is mandatory).
+Models are grouped under a provider heading and the list has a search line, so a
+large catalog stays navigable: type to filter (label, id, description or the
+provider heading), `Esc` clears the query, `Esc` again dismisses.
+
+The block replaces the prompt: a rule, a header (the question and its details),
+the body (options, notes, fields) and a footer with the keys it accepts — e.g.
+`↑↓ select · ⏎ confirm · ⇥ notes · esc cancel`. `↑`/`↓` move, `space` toggles,
+`Tab`/`Shift+Tab` change field, `Enter` submits, `Esc` dismisses (unless the
+request is mandatory).
 [`docs/interactions.md`](docs/interactions.md) is the reference.
 
 ## Sessions

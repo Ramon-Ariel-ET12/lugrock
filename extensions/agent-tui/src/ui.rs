@@ -22,6 +22,7 @@ use crate::attach;
 use crate::design::{self, BlockView, Border, Design};
 use crate::format;
 use crate::icons::{Icon, IconPack};
+use crate::interaction;
 use crate::layout::{pad_to, wrap};
 use crate::palette::{self, ColorPalette};
 
@@ -115,7 +116,27 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
         (chunks.to_vec(), chunks[2])
     };
 
-    draw_conversation(frame, chunks[0], app, &look);
+    // The picker sits where the input is: it takes its rows from the bottom of
+    // the conversation, directly above the prompt line, and the transcript keeps
+    // the rest. Nothing floats over the interface.
+    let conversation = chunks[0];
+    match app.interactions.open() {
+        Some(open) => {
+            let popup = open.render(conversation, look.palette, look.icons);
+            let rows = conversation.height.saturating_sub(popup.area.height);
+            draw_conversation(
+                frame,
+                Rect {
+                    height: rows,
+                    ..conversation
+                },
+                app,
+                &look,
+            );
+            draw_interaction(frame, &popup);
+        }
+        None => draw_conversation(frame, conversation, app, &look),
+    }
     if !boxed_input {
         draw_rule(frame, chunks[1], &look);
         draw_rule(frame, chunks[3], &look);
@@ -123,22 +144,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     draw_input(frame, input_area, app, &look);
     draw_footer(frame, chunks[chunks.len() - 1], &rows, &look);
     draw_completion(frame, input_area, app, &look);
-    // Last, because it is the modal: it covers the transcript, the prompt and the
-    // footer, and owns the terminal cursor while a text field is being edited.
-    draw_interaction(frame, area, app, &look);
 }
 
 /// Draws the open interaction request, if there is one.
-fn draw_interaction(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
-    let Some(open) = app.interactions.open() else {
-        return;
-    };
-    let popup = open.render(area, look.palette, look.icons);
+fn draw_interaction(frame: &mut Frame<'_>, popup: &interaction::RenderedPopup) {
     if popup.area.width == 0 || popup.area.height == 0 {
         return;
     }
+    // The block owns its rows: clearing them is what keeps the landing panel or a
+    // stale transcript line from showing through on either side.
     frame.render_widget(Clear, popup.area);
-    frame.render_widget(Paragraph::new(popup.lines), popup.area);
+    frame.render_widget(Paragraph::new(popup.lines.clone()), popup.area);
     if let Some((x, y)) = popup.cursor {
         frame.set_cursor_position((x, y));
     }
@@ -980,6 +996,10 @@ fn push_assistant(
             color,
             &line,
             width,
+            Details {
+                header: Some(&call.name),
+                footer: None,
+            },
         );
     }
     let text = assistant.text_content();
@@ -1038,20 +1058,42 @@ fn push_tool_result(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let (block_name, glyph, role) = if result.is_error {
-        (
-            design::block::ERROR,
-            look.icons.of(Icon::Error),
-            palette::role::ERROR,
-        )
+    // A tool result is a message the model reads, failed or not: the failure is
+    // the color and the footer, never a local-only row.
+    let (glyph, role) = if result.is_error {
+        (look.icons.of(Icon::Error), palette::role::ERROR)
     } else {
-        (
-            design::block::RESULT,
-            look.icons.of(Icon::Result),
-            palette::role::MUTED,
-        )
+        (look.icons.of(Icon::Result), palette::role::MUTED)
     };
-    push_block(lines, look, block_name, glyph, role, &text, width);
+    let footer = match result.duration_ms {
+        Some(ms) if result.is_error => {
+            format!("{} failed in {ms} ms", look.icons.of(Icon::Check))
+        }
+        Some(ms) => format!("{} done in {ms} ms", look.icons.of(Icon::Check)),
+        None if result.is_error => "failed".to_string(),
+        None => "done".to_string(),
+    };
+    push_block_styled(
+        lines,
+        look,
+        design::block::RESULT,
+        glyph,
+        look.style(role),
+        &text,
+        width,
+        Details {
+            header: Some(&result.tool_name),
+            footer: Some(&footer),
+        },
+    );
+}
+
+/// The dynamic parts of a block: a title the interface knows (a tool's name) and
+/// one detail line (how long it took, whether it failed).
+#[derive(Debug, Clone, Copy, Default)]
+struct Details<'a> {
+    header: Option<&'a str>,
+    footer: Option<&'a str>,
 }
 
 /// Pushes one block through the active design.
@@ -1072,12 +1114,14 @@ fn push_block(
         look.style(role),
         text,
         width,
+        Details::default(),
     );
 }
 
 /// Pushes one block with an explicit body style (tool calls carry their own
 /// `tool.<name>` color). The design decides the shape; the interface only
 /// supplies the content, the glyph, the color and the width.
+#[allow(clippy::too_many_arguments)]
 fn push_block_styled(
     lines: &mut Vec<Line<'static>>,
     look: &Look<'_>,
@@ -1086,6 +1130,7 @@ fn push_block_styled(
     style: Style,
     text: &str,
     width: usize,
+    details: Details<'_>,
 ) {
     // The design may repaint the body and indent the block; the interface keeps
     // choosing the glyph, so the transcript stays icon-rich.
@@ -1102,6 +1147,9 @@ fn push_block_styled(
         palette: look.palette,
         icons: look.icons,
         indent: block.map_or(0, |block| block.indent),
+        background: block.and_then(|block| block.background.as_deref()),
+        header: details.header,
+        footer: details.footer,
     };
     look.design.render(&view, lines);
 }

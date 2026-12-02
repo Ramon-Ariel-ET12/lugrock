@@ -62,7 +62,7 @@ pub struct TuiConfig {
     pub icons: Option<icons::IconPack>,
     /// Color palette; defaults to `HARNESS_PALETTE` or the built-in dark palette.
     pub palette: Option<palette::ColorPalette>,
-    /// Presentation design; defaults to `HARNESS_DESIGN` or `claude`.
+    /// Presentation design; defaults to `HARNESS_DESIGN` or `cards`.
     pub design: Option<std::sync::Arc<dyn design::Design>>,
     /// Instruction files the composition layer loaded into the prompt, for the
     /// landing panel. The interface never reads them itself.
@@ -1611,8 +1611,15 @@ mod tests {
         let screen = render_ascii(&mut app, 100, 30);
 
         assert!(screen.contains("HARNESS_OK"), "{screen}");
-        assert!(screen.contains("> Reply with exactly"), "{screen}");
-        assert!(screen.contains("* HARNESS_OK"), "{screen}");
+        assert!(
+            screen.contains("Reply with exactly: HARNESS_OK"),
+            "{screen}"
+        );
+        assert!(screen.contains(" user "), "the prompt is a card:\n{screen}");
+        assert!(
+            screen.contains(" agent "),
+            "the answer is a card:\n{screen}"
+        );
         assert!(screen.contains("streaming…"));
         assert!(screen.contains("Status: Streaming"));
     }
@@ -2138,8 +2145,8 @@ mod tests {
         let mut app = AppState::with_root(snapshot, root);
         let screen = render_ascii(&mut app, 100, 40);
 
-        assert!(screen.contains("> see @notes.txt"), "{screen}");
-        assert!(screen.contains("f @notes.txt · 1 lines"), "{screen}");
+        assert!(screen.contains("see @notes.txt"), "{screen}");
+        assert!(screen.contains("@notes.txt · 1 lines"), "{screen}");
         assert!(
             !screen.contains("hello from the file"),
             "the file body stays out of the transcript"
@@ -2304,8 +2311,8 @@ mod tests {
             "the empty screen names what the model can call:\n{screen}"
         );
         assert!(
-            screen.contains("design claude"),
-            "the active design is visible before the first prompt:\n{screen}"
+            screen.contains("design cards"),
+            "the active design (the default) is visible before the first prompt:\n{screen}"
         );
     }
 
@@ -2668,24 +2675,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cards_design_frames_every_conversation_block() {
+    async fn the_cards_design_frames_what_the_model_sees_and_fills_the_rest() {
         let mut app = AppState::with_root(conversation_snapshot(), std::env::temp_dir());
         app.design = design::cards();
         let screen = render_ascii(&mut app, 100, 40);
 
-        for caption in ["user", "thinking", "tool", "agent", "result"] {
+        // A message the model is sent again: framed, with a title in the border.
+        // A tool call and its result are titled with the tool's own name.
+        for caption in ["user", "agent", "bash"] {
             assert!(
-                screen.contains(&format!(" {caption} ")),
-                "the `{caption}` block has a caption:\n{screen}"
+                screen
+                    .lines()
+                    .any(|line| line.contains('╭') && line.contains(&format!(" {caption} "))),
+                "the `{caption}` block is a card:\n{screen}"
             );
         }
-        assert!(screen.contains('╭'), "frames are drawn");
-        assert!(screen.contains('╰'), "frames are closed");
+        // A card says what it is, what it contains and how it went.
+        assert!(
+            screen.contains("done in 4 ms"),
+            "the tool result footer carries the duration and status:\n{screen}"
+        );
         let body_rows = screen
             .lines()
             .filter(|line| line.contains('│') && line.contains("here is the answer"))
             .count();
         assert_eq!(body_rows, 1, "the answer sits inside a framed row");
+
+        // Reasoning is not replayed to the model, so it is a band: no frame, and
+        // not framed even though it sits between two cards.
+        assert!(
+            screen.contains("weighing the options"),
+            "the reasoning is still shown:\n{screen}"
+        );
+        assert!(
+            !screen
+                .lines()
+                .any(|line| line.contains('╭') && line.contains(" thinking ")),
+            "reasoning is a band, not a card:\n{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_result_is_still_a_card() {
+        // A tool that fails is reported back to the model, so the row is part of
+        // the conversation: a card with a failed footer, not a local-only band.
+        let mut snapshot = conversation_snapshot();
+        snapshot.messages = Arc::new(vec![
+            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::ToolResult(harness_api::ToolResultMessage {
+                tool_call_id: "1".into(),
+                tool_name: "bash".into(),
+                content: vec![Content::text("permission denied")],
+                details: None,
+                usage: None,
+                is_error: true,
+                duration_ms: Some(7),
+                timestamp: 0,
+            }),
+        ]);
+        let mut app = AppState::with_root(snapshot, std::env::temp_dir());
+        app.design = design::cards();
+        let screen = render_ascii(&mut app, 100, 40);
+        assert!(
+            screen.contains('╭') && screen.contains(" bash "),
+            "the failed result keeps its card and its tool name:\n{screen}"
+        );
+        assert!(
+            screen.contains("failed in 7 ms"),
+            "the footer says what happened:\n{screen}"
+        );
     }
 
     #[tokio::test]
@@ -2695,17 +2753,29 @@ mod tests {
         let screen = render_ascii(&mut app, 100, 40);
         let top = screen
             .lines()
-            .find(|line| line.contains("╭") && line.contains(" thinking "))
-            .expect("a thinking card");
-        // The transcript area is the terminal width minus the scrollbar column;
-        // the renderer pads the rest of the terminal row with spaces.
+            .find(|line| line.contains('╭') && line.contains(" user "))
+            .expect("a user card");
+        // The transcript column is the terminal width minus the scrollbar
+        // column, and the test buffer exposes the whole terminal row.
         assert_eq!(
             top.trim_end().chars().count(),
             99,
-            "the card fills the row: {top:?}"
+            "the card fills the transcript column: {top:?}"
         );
         let bottom = screen.lines().filter(|line| line.contains('╰')).count();
         assert!(bottom >= 5, "every card is closed: {bottom}");
+        // A band is padded to the same width, so its fill covers the row.
+        let band = screen
+            .lines()
+            .find(|line| line.contains("weighing the options"))
+            .expect("the reasoning band");
+        // A band pads itself to the whole transcript width, so its fill covers
+        // the row (a card's last cell is its corner, hence one column less).
+        assert_eq!(
+            band.chars().count(),
+            100,
+            "the band fills the row: {band:?}"
+        );
     }
 
     #[tokio::test]
@@ -3093,6 +3163,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_picker_takes_the_prompt_region_and_shrinks_the_transcript() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let request = interaction_request("Select a model");
+        let before = render_ascii(&mut app, 100, 30);
+        apply_harness_event(
+            &mut app,
+            runtime.as_ref(),
+            &interaction_event(
+                harness_api::InteractionEventKind::Requested,
+                pending_request("int-1", request),
+                None,
+            ),
+        );
+        let after = render_ascii(&mut app, 100, 30);
+        let lines_of = |screen: &str| screen.lines().map(str::to_string).collect::<Vec<_>>();
+        let rows = lines_of(&after);
+        // The block's rows end where the prompt box starts, and they span the
+        // whole width: it is the prompt area, not a window over the interface.
+        let title = rows
+            .iter()
+            .position(|row| row.contains("Select a model"))
+            .expect("the header is drawn");
+        assert!(
+            rows[title - 1].chars().all(|c| c == '─') && rows[title - 1].chars().count() == 100,
+            "a full-width rule opens the block: {:?}",
+            rows[title - 1]
+        );
+        let hint = rows
+            .iter()
+            .position(|row| row.contains("↑↓ select"))
+            .expect("the hints are drawn");
+        assert!(
+            rows[hint + 1].contains('╭') || rows[hint + 1].contains('─'),
+            "the prompt line follows the block: {:?}",
+            rows[hint + 1]
+        );
+        // Nothing of the floating dialog is left: no wall beside the rows.
+        assert!(
+            !rows[title].trim_end().ends_with('│'),
+            "no box wall on the header: {:?}",
+            rows[title]
+        );
+        // The interface still fills the screen: the block took rows from the
+        // transcript, it did not add any.
+        assert_eq!(lines_of(&before).len(), 30);
+        assert_eq!(after.lines().count(), 30);
+    }
+
+    #[tokio::test]
     async fn a_runtime_request_is_presented_and_answered_from_the_keyboard() {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut app = bootstrap(runtime.as_ref());
@@ -3116,7 +3236,10 @@ mod tests {
             screen.contains("the first one"),
             "descriptions are rendered"
         );
-        assert!(screen.contains("move"), "the keys are explained: {screen}");
+        assert!(
+            screen.contains("↑↓ select · ⏎ confirm"),
+            "the keys are explained in the picker footer: {screen}"
+        );
 
         handle_key(&mut app, runtime.as_ref(), key(KeyCode::Enter))
             .await

@@ -46,20 +46,21 @@ picker: the runtime lists sessions and moves the execution context, the
 interface renders the shared interaction component.
 
 ```text
-╭ > Resume a session ──────────────────────────────────────────────╮
-│ left/right switches tabs · type to search … · enter resumes      │
-│                                                                  │
-│ < All | Workspace >                                              │
-│                                                                  │
-│ search: type to filter                                           │
-│                                                                  │
-│ ❯ Fix the parser in the config loader                            │
-│   /home/u/project · 5 min ago · mock/main · 12 message(s)        │
-│   Refactor the session store                                     │
-│   /home/u/other · 2 h ago · 31 message(s)                        │
-│                                                                  │
-│ ↑↓ move · ⏎ choose · esc cancel                                  │
-╰──────────────────────────────────────────────────────────────────╯
+────────────────────────────────────────────────────────────────────
+ > Resume a session
+   left/right switches tabs · type to search · enter resumes
+
+ < All | Workspace >
+
+ search: type to filter
+
+ ❯ Fix the parser in the config loader
+   /home/u/project · 5 min ago · mock/main · 12 message(s)
+   Refactor the session store
+   /home/u/other · 2 h ago · 31 message(s)
+
+ ↑↓ select · ⏎ confirm · esc cancel
+────────────────────────────────────────────────────────────────────
 ```
 
 ## The two tabs

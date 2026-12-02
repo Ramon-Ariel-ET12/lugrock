@@ -142,7 +142,8 @@ crates/harness-core/src/interaction.rs  InteractionHub: ids, pending, routing, v
 
 The TUI side is one component (`extensions/agent-tui/src/interaction.rs`): a queue
 (one open, the rest in core order), a pure key state machine, and one renderer
-drawn last as a modal. Frontend-local pickers reuse it through
+that draws a full-width block in the prompt area (rule, header, body, key hints)
+instead of a floating dialog. Frontend-local pickers reuse it through
 `Queue::open_local`. `docs/interactions.md` is the reference.
 
 ## Public state and commands

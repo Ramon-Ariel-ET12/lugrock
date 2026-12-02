@@ -26,7 +26,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use harness_api::{
     ConfirmSpec, FormField, FormFieldKind, InteractionAnswer, InteractionBody, InteractionId,
     InteractionOption, InteractionRequest, InteractionSeverity, NotesSpec, OptionId,
-    PendingInteraction, SelectFilter, SelectSpec,
+    PendingInteraction, SelectFilter, SelectSection, SelectSpec,
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -38,12 +38,24 @@ use crate::icons::{Icon, IconPack};
 use crate::layout::columns;
 use crate::palette::{self, ColorPalette};
 
-/// Option rows the popup shows before the list scrolls.
+/// Option rows the picker shows before the list scrolls.
 pub const VISIBLE_OPTIONS: usize = 10;
-/// Widest the popup grows, so a wide terminal still reads as a dialog.
-const MAX_WIDTH: u16 = 92;
-/// Narrowest the popup shrinks to; the terminal itself may be narrower.
-const MIN_WIDTH: u16 = 28;
+/// Left margin of every picker row, so the block reads as part of the prompt
+/// area rather than as a separate window.
+const MARGIN: u16 = 1;
+/// Rows the picker spends before the body: the rule and the header.
+const CHROME_ROWS: usize = 2;
+
+/// One rendered line of an option list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// A heading, by index into the spec's sections.
+    Section(usize),
+    /// Blank space between two headings.
+    Gap,
+    /// An option, by index into the spec's options.
+    Option(usize),
+}
 
 /// Which part of the popup owns the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +134,13 @@ impl OpenInteraction {
             InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => {
                 open.chosen.extend(spec.defaults());
                 open.cursor = default_cursor(&spec.options);
+                // Open on the default, centred: a list long enough to scroll
+                // starts around the highlighted row instead of at the top of
+                // the catalog (and the row is in view, never below the fold).
+                open.scroll = open
+                    .cursor
+                    .saturating_sub(VISIBLE_OPTIONS / 2)
+                    .min(spec.options.len().saturating_sub(VISIBLE_OPTIONS));
             }
             InteractionBody::Confirm(_) => open.cursor = 0,
             InteractionBody::Text(spec) => {
@@ -484,6 +503,24 @@ impl OpenInteraction {
                 .as_ref()
                 .is_some_and(|description| description.to_lowercase().contains(&query))
             || option.id.as_str().to_lowercase().contains(&query)
+            // A provider (or any heading) is a way to find its options: typing
+            // `command-code` narrows the list to that section.
+            || self.section_heading(option).is_some_and(|section| {
+                section.label.to_lowercase().contains(&query)
+                    || section
+                        .description
+                        .as_ref()
+                        .is_some_and(|description| description.to_lowercase().contains(&query))
+            })
+    }
+
+    fn section_heading(&self, option: &InteractionOption) -> Option<&SelectSection> {
+        match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => {
+                spec.section_of(option)
+            }
+            _ => None,
+        }
     }
 
     /// Moves the highlight to the first visible, enabled option.
@@ -565,7 +602,7 @@ impl OpenInteraction {
                 }
                 let options = self.request_options();
                 self.cursor = step_visible(&options, &visible, self.cursor, delta);
-                self.keep_visible(&visible);
+                self.keep_visible();
             }
             Focus::Field(index) => {
                 let len = match self.form_field(index).map(|field| &field.kind) {
@@ -659,19 +696,50 @@ impl OpenInteraction {
         self.pending.request.options().to_vec()
     }
 
-    fn keep_visible(&mut self, visible: &[usize]) {
-        let position = visible
+    /// The rows the list is made of: section headings, gaps between them, and
+    /// the options that survive the active tab and the search query.
+    fn rows(&self) -> Vec<Row> {
+        let (InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec)) =
+            &self.pending.request.body
+        else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let mut current: Option<&str> = None;
+        for index in self.visible_indices() {
+            if !spec.sections.is_empty() {
+                let id = spec.options[index].section.as_deref();
+                if id != current {
+                    if !rows.is_empty() {
+                        rows.push(Row::Gap);
+                    }
+                    if let Some(position) = spec
+                        .sections
+                        .iter()
+                        .position(|section| Some(section.id.as_str()) == id)
+                    {
+                        rows.push(Row::Section(position));
+                    }
+                    current = id;
+                }
+            }
+            rows.push(Row::Option(index));
+        }
+        rows
+    }
+
+    fn keep_visible(&mut self) {
+        let rows = self.rows();
+        let position = rows
             .iter()
-            .position(|index| *index == self.cursor)
+            .position(|row| matches!(row, Row::Option(index) if *index == self.cursor))
             .unwrap_or(0);
         if position < self.scroll {
             self.scroll = position;
         } else if position >= self.scroll + VISIBLE_OPTIONS {
             self.scroll = position + 1 - VISIBLE_OPTIONS;
         }
-        self.scroll = self
-            .scroll
-            .min(visible.len().saturating_sub(VISIBLE_OPTIONS));
+        self.scroll = self.scroll.min(rows.len().saturating_sub(VISIBLE_OPTIONS));
     }
 
     /// Cycle the focusable parts: the list, the notes field, form fields.
@@ -707,16 +775,17 @@ impl OpenInteraction {
         }
     }
 
-    /// Renders the popup into `area`, clamped to the space available.
+    /// Renders the picker into `area`.
+    ///
+    /// The block is as wide as the area and anchored to its bottom, directly
+    /// above the prompt line, so a request appears where the input is instead of
+    /// floating over the conversation. Its rows are: a rule, the header (title),
+    /// the body, and a footer carrying the key hints.
     #[must_use]
     pub fn render(&self, area: Rect, palette: &ColorPalette, icons: IconPack) -> RenderedPopup {
         let request = &self.pending.request;
-        let width = area
-            .width
-            .saturating_sub(2)
-            .clamp(MIN_WIDTH.min(area.width.max(1)), MAX_WIDTH)
-            .min(area.width.max(1));
-        let inner = usize::from(width).saturating_sub(4);
+        let width = area.width.max(1);
+        let inner = usize::from(width.saturating_sub(2 * MARGIN)).max(1);
 
         let text = Style::default().fg(palette.color(palette::role::TEXT));
         let muted = Style::default().fg(palette.color(palette::role::MUTED));
@@ -806,15 +875,12 @@ impl OpenInteraction {
                     content.push(Line::from(""));
                 }
                 let visible = self.visible_indices();
-                let shown = visible.len().min(VISIBLE_OPTIONS);
-                let label_column = option_label_column(&spec.options, shown, inner);
-                let end = (self.scroll + shown).min(visible.len());
-                for index in visible
-                    .iter()
-                    .skip(self.scroll)
-                    .take(end.saturating_sub(self.scroll))
-                    .copied()
-                {
+                let label_column = option_label_column(&spec.options, visible.len(), inner);
+                // Every visible option is laid out once; the window below picks
+                // which rows of the list (headings, gaps, options) are shown.
+                let mut option_lines: Vec<Option<Line<'static>>> =
+                    (0..spec.options.len()).map(|_| None).collect();
+                for index in visible.iter().copied() {
                     let option = &spec.options[index];
                     let highlighted = index == self.cursor && self.list_focused();
                     let marker = if highlighted {
@@ -866,7 +932,38 @@ impl OpenInteraction {
                             ));
                         }
                     }
-                    content.push(Line::from(spans));
+                    option_lines[index] = Some(Line::from(spans));
+                }
+                let heading = Style::default()
+                    .fg(palette.color(palette::role::SECONDARY))
+                    .add_modifier(Modifier::BOLD);
+                let rows = self.rows();
+                let end = (self.scroll + VISIBLE_OPTIONS).min(rows.len());
+                for row in rows
+                    .iter()
+                    .skip(self.scroll)
+                    .take(end.saturating_sub(self.scroll))
+                {
+                    match row {
+                        Row::Gap => content.push(Line::from("")),
+                        Row::Section(index) => {
+                            let section = &spec.sections[*index];
+                            content.push(Line::from(Span::styled(section.label.clone(), heading)));
+                            for chunk in section
+                                .description
+                                .as_deref()
+                                .map(|description| wrap_text(description, inner))
+                                .unwrap_or_default()
+                            {
+                                content.push(Line::from(Span::styled(chunk, dim)));
+                            }
+                        }
+                        Row::Option(index) => {
+                            if let Some(line) = option_lines[*index].take() {
+                                content.push(line);
+                            }
+                        }
+                    }
                 }
                 if visible.is_empty() {
                     content.push(Line::from(Span::styled(
@@ -1007,23 +1104,22 @@ impl OpenInteraction {
                 error_style,
             )));
         }
-        content.push(Line::from(Span::styled(self.hint_line(), muted)));
 
-        let height = u16::try_from(content.len() + 2)
+        // The rule and the header are always drawn; the key hints take a row of
+        // their own when there is room, and the body gets whatever is left.
+        let available = usize::from(area.height).max(1);
+        let hint_rows = usize::from(available > CHROME_ROWS);
+        let hint_gap = usize::from(available > CHROME_ROWS + 1);
+        let body_max = available.saturating_sub(CHROME_ROWS + hint_rows + hint_gap);
+        let body = content.iter().take(body_max).cloned().collect::<Vec<_>>();
+        let gap = usize::from(!body.is_empty()) * hint_gap;
+        let height = u16::try_from(CHROME_ROWS + body.len() + gap + hint_rows)
             .unwrap_or(u16::MAX)
             .min(area.height.max(1));
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let y = area.y + area.height.saturating_sub(height) / 2;
+        let x = area.x;
+        let y = area.y + area.height.saturating_sub(height);
         let rect = Rect::new(x, y, width, height);
-        let visible_rows = usize::from(height.saturating_sub(2));
-        let inner_width = usize::from(width).saturating_sub(4);
         let wall = Style::default().fg(palette.color(palette::role::BORDER));
-
-        let title = format!(
-            " {} {} ",
-            icons.of(Icon::Command),
-            truncate(&request.title, inner.saturating_sub(8).max(8))
-        );
         let title_style = match request.severity {
             InteractionSeverity::Info => Style::default()
                 .fg(palette.color(palette::role::PRIMARY))
@@ -1035,32 +1131,38 @@ impl OpenInteraction {
                 .fg(palette.color(palette::role::CRITICAL))
                 .add_modifier(Modifier::BOLD),
         };
-        let fill = usize::from(width).saturating_sub(2 + columns(&title));
-        let mut lines = Vec::with_capacity(usize::from(height));
-        lines.push(Line::from(vec![
-            Span::styled("╭", wall),
-            Span::styled(title, title_style),
-            Span::styled(format!("{}╮", "─".repeat(fill)), wall),
-        ]));
-        for line in content.iter().take(visible_rows) {
-            lines.push(framed(line, inner_width, wall));
-        }
-        for _ in content.len()..visible_rows {
-            lines.push(framed(&Line::from(""), inner_width, wall));
-        }
-        lines.push(Line::from(vec![Span::styled(
-            format!("╰{}╯", "─".repeat(usize::from(width).saturating_sub(2))),
-            wall,
-        )]));
 
-        let cursor = cursor.and_then(|(column, row)| {
-            (row < visible_rows).then(|| {
+        let mut lines = Vec::with_capacity(usize::from(height));
+        lines.push(Line::from(Span::styled(
+            "─".repeat(usize::from(width)),
+            wall,
+        )));
+        lines.push(row(
+            &Line::from(vec![
+                Span::styled(format!("{} ", icons.of(Icon::Command)), title_style),
+                Span::styled(request.title.clone(), title_style),
+            ]),
+            width,
+        ));
+        for line in &body {
+            lines.push(row(line, width));
+        }
+        if gap == 1 {
+            lines.push(row(&Line::from(""), width));
+        }
+        if hint_rows == 1 {
+            lines.push(row(
+                &Line::from(Span::styled(self.hint_line(), muted)),
+                width,
+            ));
+        }
+
+        let cursor = cursor.and_then(|(column, row_index)| {
+            (row_index < body.len()).then(|| {
                 (
-                    x + 1
-                        + 1
-                        + u16::try_from(column.min(inner_width.saturating_sub(1)))
-                            .unwrap_or(u16::MAX),
-                    y + 1 + u16::try_from(row).unwrap_or(u16::MAX),
+                    x + MARGIN
+                        + u16::try_from(column.min(inner.saturating_sub(1))).unwrap_or(u16::MAX),
+                    y + u16::try_from(CHROME_ROWS + row_index).unwrap_or(u16::MAX),
                 )
             })
         });
@@ -1086,7 +1188,7 @@ impl OpenInteraction {
         };
         match &self.pending.request.body {
             InteractionBody::SelectOne(_) => {
-                let mut hint = String::from("↑↓ move · ⏎ choose");
+                let mut hint = String::from("↑↓ select · ⏎ confirm");
                 if notes {
                     hint.push_str(" · ⇥ notes");
                 }
@@ -1094,14 +1196,14 @@ impl OpenInteraction {
                 hint
             }
             InteractionBody::SelectMany(_) => {
-                let mut hint = String::from("↑↓ move · space toggle · ⏎ submit");
+                let mut hint = String::from("↑↓ select · space toggle · ⏎ confirm");
                 if notes {
                     hint.push_str(" · ⇥ notes");
                 }
                 hint.push_str(cancel);
                 hint
             }
-            InteractionBody::Confirm(_) => format!("↑↓ move · ⏎ confirm · y yes · n no{cancel}"),
+            InteractionBody::Confirm(_) => format!("↑↓ select · ⏎ confirm · y yes · n no{cancel}"),
             InteractionBody::Text(_) => format!("⏎ submit{cancel}"),
             InteractionBody::Form(spec) => {
                 let select = spec
@@ -1109,7 +1211,7 @@ impl OpenInteraction {
                     .iter()
                     .any(|field| matches!(field.kind, FormFieldKind::Select { .. }));
                 if select {
-                    format!("↑↓ change · ⇥ field · ⏎ submit{cancel}")
+                    format!("⇥ field · ↑↓ change · ⏎ submit{cancel}")
                 } else {
                     format!("⇥ field · ⏎ submit{cancel}")
                 }
@@ -1412,23 +1514,26 @@ fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-/// A `│ content │` row, clipped and padded to the popup's inner width.
+/// One picker row: a left margin, the content, and padding to the block width.
 ///
 /// Clipping here is what keeps a long hint or a long option label inside the
-/// frame on a narrow terminal: a row wider than the popup would paint over its
-/// right wall and outside the modal.
-fn framed(line: &Line<'static>, inner_width: usize, wall: Style) -> Line<'static> {
-    let mut spans = Vec::with_capacity(line.spans.len() + 3);
-    spans.push(Span::styled("│ ", wall));
-    let mut budget = inner_width;
+/// block on a narrow terminal: a row wider than the area would paint over the
+/// prompt line or past the edge of the screen.
+fn row(line: &Line<'static>, width: u16) -> Line<'static> {
+    let margin = usize::from(MARGIN.min(width));
+    let mut budget = usize::from(width).saturating_sub(margin);
+    let mut spans = Vec::with_capacity(line.spans.len() + 2);
+    if margin > 0 {
+        spans.push(Span::raw(" ".repeat(margin)));
+    }
     for span in &line.spans {
         if budget == 0 {
             break;
         }
-        let width = columns(&span.content);
-        if width <= budget {
+        let width_of = columns(&span.content);
+        if width_of <= budget {
             spans.push(span.clone());
-            budget -= width;
+            budget -= width_of;
             continue;
         }
         let clipped = truncate(&span.content, budget);
@@ -1440,7 +1545,6 @@ fn framed(line: &Line<'static>, inner_width: usize, wall: Style) -> Line<'static
     if budget > 0 {
         spans.push(Span::raw(" ".repeat(budget)));
     }
-    spans.push(Span::styled(" │", wall));
     Line::from(spans)
 }
 
@@ -1507,7 +1611,9 @@ fn text_field_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{FormSpec, InteractionOrigin, InteractionRequest, OptionId, TextSpec};
+    use harness_api::{
+        FormSpec, InteractionOrigin, InteractionRequest, OptionId, SelectSection, TextSpec,
+    };
 
     /// Options with no preselection, so the list starts on the first row.
     fn no_defaults() -> Vec<InteractionOption> {
@@ -2006,6 +2112,171 @@ mod tests {
         assert!(open.text().is_empty());
     }
 
+    /// Two providers, so a sectioned list has more than one heading.
+    fn sectioned() -> SelectSpec {
+        SelectSpec::one(vec![
+            InteractionOption::new("a1", "Alpha One")
+                .described("first of alpha")
+                .in_section("alpha"),
+            InteractionOption::new("a2", "Alpha Two").in_section("alpha"),
+            InteractionOption::new("b1", "Beta One").in_section("beta"),
+            InteractionOption::new("b2", "Beta Two")
+                .disabled("retired")
+                .in_section("beta"),
+        ])
+        .with_sections([
+            SelectSection::new("alpha", "Provider Alpha"),
+            SelectSection::new("beta", "Provider Beta").described("the second provider"),
+        ])
+        .searchable()
+    }
+
+    #[test]
+    fn render_groups_the_options_under_their_section_headings() {
+        let palette = ColorPalette::default_dark();
+        let open = present(InteractionRequest::select_one(
+            origin(),
+            "pick a model",
+            sectioned(),
+        ));
+        let popup = open.render(Rect::new(0, 0, 60, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let alpha = text.find("Provider Alpha").expect("the first heading");
+        let first = text.find("Alpha One").expect("the first option");
+        let beta = text.find("Provider Beta").expect("the second heading");
+        let second = text.find("Beta One").expect("the beta option");
+        assert!(alpha < first && first < beta && beta < second, "{text}");
+        assert!(
+            text.contains("the second provider"),
+            "a heading carries its description:\n{text}"
+        );
+        assert!(
+            !text.contains("retired") || text.contains("disabled: retired"),
+            "a disabled option keeps its reason:\n{text}"
+        );
+        assert_eq!(
+            open.rows().len(),
+            7,
+            "2 headings, 2 gaps, 3 enabled options"
+        );
+    }
+
+    #[test]
+    fn the_search_matches_a_heading_and_narrows_to_that_section() {
+        let palette = ColorPalette::default_dark();
+        let mut open = present(InteractionRequest::select_one(
+            origin(),
+            "pick a model",
+            sectioned(),
+        ));
+        type_str(&mut open, "something");
+        assert!(
+            open.visible_indices().is_empty(),
+            "nothing matches that query"
+        );
+        open.query.clear();
+        type_str(&mut open, "beta");
+        assert_eq!(
+            open.visible_indices(),
+            vec![2, 3],
+            "the heading is a way to find its options"
+        );
+        let popup = open.render(Rect::new(0, 0, 60, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Provider Beta"), "{text}");
+        assert!(
+            !text.contains("Provider Alpha") && !text.contains("Alpha One"),
+            "the other section is hidden with its options:\n{text}"
+        );
+        // Clearing the query restores both sections.
+        for _ in 0..4 {
+            press(&mut open, KeyCode::Backspace);
+        }
+        assert_eq!(open.visible_indices().len(), 4);
+    }
+
+    #[test]
+    fn a_sectioned_list_scrolls_by_rendered_rows() {
+        let mut open = present(InteractionRequest::select_one(
+            origin(),
+            "pick",
+            SelectSpec::one(
+                (0..20)
+                    .map(|index| {
+                        InteractionOption::new(format!("o{index}"), format!("Option {index}"))
+                            .in_section(if index < 10 { "one" } else { "two" })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .with_sections([
+                SelectSection::new("one", "First ten"),
+                SelectSection::new("two", "Second ten"),
+            ]),
+        ));
+        // Rows: heading, 10 options, gap, heading, 10 options = 23.
+        assert_eq!(open.rows().len(), 23);
+        for _ in 0..12 {
+            press(&mut open, KeyCode::Down);
+        }
+        assert_eq!(open.cursor(), 12);
+        // Row 15 is the highlight: heading, ten options, gap, heading, then the
+        // third option of the second section. The window follows it, so the
+        // scroll offset counts rendered rows, not options.
+        assert_eq!(open.scroll(), 6, "scroll counts rendered rows, not options");
+        let palette = ColorPalette::default_dark();
+        let popup = open.render(Rect::new(0, 0, 60, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("❯ Option 12"), "{text}");
+        assert!(text.contains("Second ten"), "{text}");
+    }
+
+    #[test]
+    fn the_default_row_is_in_view_when_the_list_opens() {
+        let palette = ColorPalette::default_dark();
+        let options = (0..40)
+            .map(|index| {
+                let mut option =
+                    InteractionOption::new(format!("o{index}"), format!("Row {index}"));
+                if index == 33 {
+                    option = option.default_selected();
+                }
+                option
+            })
+            .collect::<Vec<_>>();
+        let open = present(InteractionRequest::select_one(
+            origin(),
+            "pick",
+            SelectSpec::one(options),
+        ));
+        assert_eq!(open.cursor(), 33);
+        let popup = open.render(Rect::new(0, 0, 60, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("❯ Row 33"),
+            "the default is highlighted on open:\n{text}"
+        );
+    }
+
     #[test]
     fn a_long_list_scrolls_to_keep_the_highlight_visible() {
         let options = (0..30)
@@ -2165,6 +2436,84 @@ mod tests {
             .join("\n");
         assert!(text.contains("! "), "the error is shown:\n{text}");
         assert!(text.contains("required"), "{text}");
+    }
+
+    #[test]
+    fn render_is_a_full_width_block_anchored_above_the_prompt() {
+        let palette = ColorPalette::default_dark();
+        let open = present(
+            InteractionRequest::select_one(origin(), "Select a model", SelectSpec::one(options()))
+                .with_description("resolved through the registry"),
+        );
+        let popup = open.render(Rect::new(0, 0, 64, 24), &palette, IconPack::Ascii);
+        assert_eq!(popup.area.width, 64, "the block spans the whole area");
+        assert_eq!(
+            popup.area.y + popup.area.height,
+            24,
+            "the block sits on the bottom edge, right above the prompt line"
+        );
+        let rows = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(
+            rows[0].chars().all(|c| c == '─') && rows[0].chars().count() == 64,
+            "a rule opens the block"
+        );
+        assert!(rows[1].contains("Select a model"), "then the header");
+        assert!(
+            rows[rows.len() - 1].contains("↑↓ select · ⏎ confirm"),
+            "and the key hints close it: {:?}",
+            rows[rows.len() - 1]
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains('│')),
+            "no side walls: this is a block in the prompt area, not a window"
+        );
+    }
+
+    #[test]
+    fn render_hides_the_body_before_the_header_and_the_hints() {
+        let palette = ColorPalette::default_dark();
+        let open = present(InteractionRequest::select_one(
+            origin(),
+            "Select a model",
+            SelectSpec::one(options()),
+        ));
+        // Six rows: two of chrome, two body rows, a gap and the hints.
+        let popup = open.render(Rect::new(0, 0, 40, 6), &palette, IconPack::Ascii);
+        assert_eq!(popup.area.height, 6);
+        assert_eq!(
+            popup.area.y + popup.area.height,
+            6,
+            "still anchored to the bottom"
+        );
+        let rows = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(rows[1].contains("Select a model"), "{rows:?}");
+        assert!(rows[2].contains("Flint"), "the body starts: {rows:?}");
+        assert!(
+            rows[5].contains("↑↓ select"),
+            "the hints keep their row: {rows:?}"
+        );
+        // Four rows: the body is dropped before the header or the hints are.
+        let popup = open.render(Rect::new(0, 0, 40, 4), &palette, IconPack::Ascii);
+        assert_eq!(popup.area.height, 3);
+        let rows = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(rows[1].contains("Select a model"), "{rows:?}");
+        assert!(rows[2].contains("↑↓ select"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("Flint")),
+            "no room for the body: {rows:?}"
+        );
     }
 
     #[test]

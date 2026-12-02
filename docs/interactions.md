@@ -9,7 +9,7 @@ implementation, not the definition.
 - contract and validation: `crates/harness-api/src/interaction.rs`
 - pending requests, routing, cancellation: `crates/harness-core/src/interaction.rs`
 - the reusable terminal component: `extensions/agent-tui/src/interaction.rs`
-- consumers in the composition layer: `app/own-harness/src/interactions.rs`
+- the command that consumes it: `app/own-harness/src/interactions.rs` (`/model`)
 - a policy that asks: `crates/harness-core/src/policy.rs` (the guardrails `ask`)
 
 ## The shape of the exchange
@@ -97,27 +97,38 @@ let request = InteractionRequest::select_one(
 .without_cancel();
 ```
 
-### Tabs and search
+### Tabs, sections and search
 
 A list can carry chrome without becoming a new kind. `SelectSpec::with_filters`
 adds tabs (`SelectFilter { id, label, options }`, each naming the option ids it
-shows; an empty list means every option), and `SelectSpec::searchable()` offers a
-search line. Both default to off, so every existing request renders exactly as
-before.
+shows; an empty list means every option), `SelectSpec::with_sections` groups the
+options under headings (`SelectSection { id, label, description }`; each option
+names one with `InteractionOption::in_section`), and `SelectSpec::searchable()`
+offers a search line. All three default to off, so a plain request renders as a
+flat list.
 
 - The TUI renders the tabs as `< All | Workspace >`, switches with
   `Left`/`Right` (and `Tab` when the request has no notes field), and keeps the
   highlight on a visible row.
-- Search matches label, description and option id, case-insensitively. The first
-  `Esc` clears the query, the second dismisses the request.
+- Search matches label, description, option id and the option's section heading,
+  case-insensitively: typing `command-code` narrows the list to that provider, and
+  typing `flint` finds the model. The first `Esc` clears the query, the second
+  dismisses the request.
+- Sections render as a heading row (label in secondary bold, its description
+  under it in muted) with the options of that section beneath, separated by a
+  blank row. A section with no visible option is not rendered, so a filter or a
+  query cannot leave an empty heading behind. Headings and gaps are rows, which is
+  what the scroll offset counts — the highlight always follows a real option.
 - An answer must be a **visible** row: a filter or query that hides the highlight
   makes `Enter` refuse instead of submitting an option the user cannot see.
 - A tab whose options are all hidden shows `nothing to show`; a query with no
   matches shows `nothing matches "…"`. Empty states are the requester's job: the
   session selector passes a disabled placeholder row per tab.
 
-The session selector ([docs/sessions.md](sessions.md)) is the first consumer;
-`/model` could gain provider tabs with the same fields.
+Two consumers use this chrome today: `/model` ships a search line and one section
+per provider (a second provider arrives as a second heading), and the session
+selector ([docs/sessions.md](sessions.md)) ships tabs, a search line and a
+disabled placeholder row per empty tab.
 
 ## Answer and outcome
 
@@ -238,19 +249,31 @@ hanging.
 
 ## How the TUI renders each kind
 
-`extensions/agent-tui/src/interaction.rs` renders one modal from
-`PendingInteraction`, drawn last by `ui::draw` over the transcript, prompt and
-footer:
+`extensions/agent-tui/src/interaction.rs` renders one block from
+`PendingInteraction`. It is not a floating dialog: the block is as wide as the
+interface and takes its rows from the bottom of the transcript, directly above the
+prompt line, so a request appears where the input is. Its rows are a rule, a
+header (title, then the requester's description and any detail lines), the body,
+and a footer with the key hints:
 
 ```text
-╭ > Select a model ──────────────────────────────────────────────╮
-│ The choice is resolved through the provider registry.          │
-│ ❯ [ ] Flint  (recursive/flint-v1.0:free)  free · context 262k  │
-│   [ ] Deep   (stealth/glyph-cluster:free) priced · context 256k│
-│ Notes:                                                         │
-│ ↑↓ move · ⏎ choose · ⇥ notes · esc cancel                      │
-╰────────────────────────────────────────────────────────────────╯
+────────────────────────────────────────────────────────────────────
+ > Select a model
+   The choice is resolved through the provider registry.
+ ❯ Flint      (recursive/flint-v1.0:free)   free · context 262k
+   Deep       (stealth/glyph-cluster:free)   priced · context 256k
+   Additional notes (optional): what for?
+
+ ↑↓ select · ⏎ confirm · ⇥ notes · esc cancel
+────────────────────────────────────────────────────────────────────
 ```
+
+The header carries the title in the severity colour (`info` primary, `warning`
+warn, `danger` critical), the body scrolls when it does not fit, and the footer is a
+`key action · key action` helper that names only the keys this request accepts —
+`↑↓ select · space toggle · ⏎ confirm`, `⇥ notes`, `esc cancel` (or
+`must be answered` when the request cannot be dismissed), `y yes · n no` for a
+confirmation, `⇥ field · ↑↓ change · ⏎ submit` for a form.
 
 | kind | rendering |
 |---|---|
@@ -269,8 +292,8 @@ interface. A long list scrolls in a ten-row window that follows the highlight;
 navigation skips disabled rows. The terminal cursor is placed in the focused text
 field, so typing feels like the prompt line.
 
-A refused submit (invalid answer, or the runtime rejecting it) is shown inside the
-popup and the request stays open — the popup and the core use the same
+A refused submit (invalid answer, or the runtime rejecting it) is shown in the
+block's body and the request stays open — the popup and the core use the same
 `validate_answer`, so the message explains exactly what the core refused.
 
 State is pure: `OpenInteraction::handle_key` returns `Redraw`, `Cancel` or

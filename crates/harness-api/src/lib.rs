@@ -65,7 +65,7 @@ pub use interaction::{
     InteractionAnswer, InteractionBody, InteractionError, InteractionEvent, InteractionEventKind,
     InteractionHost, InteractionId, InteractionKind, InteractionOption, InteractionOrigin,
     InteractionOutcome, InteractionRequest, InteractionResponse, InteractionSeverity, NotesSpec,
-    OptionId, PendingInteraction, SelectFilter, SelectSpec, TextSpec,
+    OptionId, PendingInteraction, SelectFilter, SelectSection, SelectSpec, TextSpec,
 };
 pub use marketplace::{
     InstallReport, InstallScope, MarketplaceError, MarketplaceSkill, RemoveReport, ResolvedSkill,

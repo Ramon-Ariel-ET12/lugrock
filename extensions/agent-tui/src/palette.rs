@@ -36,6 +36,9 @@ pub mod role {
     pub const MUTED: &str = "muted";
     /// Rules and borders.
     pub const BORDER: &str = "border";
+    /// Background behind a block the model never sees (reasoning, chips,
+    /// notices, local failures). A fill, not a text color.
+    pub const PANEL: &str = "panel";
     /// Success.
     pub const SUCCESS: &str = "success";
     /// Warning: unavailable metrics, unknown pricing.
@@ -483,7 +486,7 @@ fn role_chain(role: &str) -> Vec<&str> {
 ///
 /// Colors are Catppuccin-flavoured: legible on a dark background without being
 /// saturated, and distinguishable in a terminal that only renders 256 colors.
-pub const DEFAULT_DARK: [(&str, &str); 34] = [
+pub const DEFAULT_DARK: [(&str, &str); 35] = [
     // Base.
     (role::TEXT, "#cdd6f4"),
     (role::PRIMARY, "#89b4fa"),
@@ -491,6 +494,7 @@ pub const DEFAULT_DARK: [(&str, &str); 34] = [
     (role::ACCENT, "#f9e2af"),
     (role::MUTED, "#7f849c"),
     (role::BORDER, "#45475a"),
+    (role::PANEL, "#1e2030"),
     // Feedback.
     (role::SUCCESS, "#a6e3a1"),
     (role::WARN, "#f9e2af"),
@@ -623,6 +627,7 @@ mod tests {
             role::ACCENT,
             role::MUTED,
             role::BORDER,
+            role::PANEL,
             role::SUCCESS,
             role::WARN,
             role::INFO,

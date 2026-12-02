@@ -9,6 +9,7 @@ mod designs;
 mod instructions;
 mod interactions;
 mod marketplace;
+mod session_cli;
 mod skills;
 use std::sync::Arc;
 
@@ -56,7 +57,8 @@ struct Args {
     #[arg(long, value_name = "PACK")]
     icons: Option<String>,
 
-    /// Presentation design: `claude` (marker lines, default) or `cards` (framed blocks).
+    /// Presentation design: `cards` (default: a frame for what the model is sent,
+    /// a filled band for what it is not) or `claude` (marker lines).
     #[arg(long, value_name = "DESIGN")]
     design: Option<String>,
 
@@ -124,11 +126,29 @@ struct Args {
     /// providers. Reusing an id resumes the same scratch directory.
     #[arg(long, value_name = "ID")]
     session_id: Option<String>,
+
+    /// Print the stored sessions and exit.
+    ///
+    /// Reads the same directory the interface writes to (`--session-dir`, or
+    /// `<config dir>/sessions`): id, workspace, last activity, message count and
+    /// title, newest first. `/resume` shows the same rows in the interface.
+    #[arg(long)]
+    list_sessions: bool,
+
+    /// Resume a stored session (id or unambiguous prefix) in its own workspace.
+    ///
+    /// The process moves to the directory the session belongs to before anything
+    /// reads the working directory, so instructions, the Guardrails search paths
+    /// and the session workspace all follow it. A session another live process
+    /// holds, and a session whose directory is gone, are refused rather than
+    /// redirected.
+    #[arg(long, value_name = "ID")]
+    resume: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
     if !args.no_dotenv {
         let _ = dotenvy::dotenv();
     }
@@ -140,9 +160,8 @@ async fn main() -> Result<()> {
         .or_else(|| (!args.no_tui && !args.list_models).then(|| PathBuf::from("own-harness.log")));
     init_tracing(log_target.as_ref(), args.no_tui)?;
 
-    // The interaction consumers live here, not in the core: `/model` and the
-    // `/interact` reference command ask through the public contract like any
-    // extension would.
+    // The interaction consumer lives here, not in the core: `/model` asks
+    // through the public contract like any extension would.
     let mut config = HarnessConfig {
         commands: interactions::commands(),
         ..HarnessConfig::default()
@@ -153,8 +172,37 @@ async fn main() -> Result<()> {
 
     // Instructions are the composition layer's job: the core takes named prompt
     // sections and does no file I/O of its own.
-    let working_dir = std::env::current_dir().context("reading the working directory")?;
     let config_dir = instructions::config_dir();
+    // Sessions are inspectable and resumable without starting a provider: this
+    // is the command line view of the picker, and `--resume` must move the
+    // process before the working directory is read below.
+    let session_store = session_cli::store(args.session_dir.as_deref(), &config_dir);
+    if args.list_sessions {
+        if args.no_session_store {
+            bail!("`--list-sessions` needs the session store, but `--no-session-store` is set");
+        }
+        print!(
+            "{}",
+            session_cli::listing(&session_store).map_err(anyhow::Error::msg)?
+        );
+        return Ok(());
+    }
+    if let Some(query) = args.resume.clone() {
+        if args.no_session_store {
+            bail!("`--resume` needs the session store, but `--no-session-store` is set");
+        }
+        let resolved = session_cli::resolve(&session_store, &query, std::process::id())
+            .map_err(anyhow::Error::msg)?;
+        std::env::set_current_dir(&resolved.workspace)
+            .with_context(|| format!("moving to {}", resolved.workspace.display()))?;
+        eprintln!(
+            "resumed session `{}` in {}",
+            resolved.id,
+            resolved.workspace.display()
+        );
+        args.session_id = Some(resolved.id);
+    }
+    let working_dir = std::env::current_dir().context("reading the working directory")?;
     let instruction_files = if args.no_instructions {
         Vec::new()
     } else {

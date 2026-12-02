@@ -201,6 +201,12 @@ pub struct InteractionOption {
     pub disabled: Option<String>,
     /// Preselected when the interaction opens.
     pub default: bool,
+    /// Section this option is grouped under, when the list is sectioned.
+    ///
+    /// Must name a section of the request's `SelectSpec`; a frontend renders a
+    /// header per section, in the spec's order, and keeps this order inside it.
+    #[serde(default)]
+    pub section: Option<String>,
 }
 
 impl InteractionOption {
@@ -213,6 +219,7 @@ impl InteractionOption {
             description: None,
             disabled: None,
             default: false,
+            section: None,
         }
     }
 
@@ -234,6 +241,13 @@ impl InteractionOption {
     #[must_use]
     pub fn default_selected(mut self) -> Self {
         self.default = true;
+        self
+    }
+
+    /// Groups the option under a section of the request.
+    #[must_use]
+    pub fn in_section(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
         self
     }
 
@@ -307,6 +321,41 @@ impl Default for NotesSpec {
     }
 }
 
+/// One heading in a sectioned option list.
+///
+/// Sections group options under a heading (a provider, a directory, a kind) so a
+/// long list stays readable. They are presentation only: an answer never names
+/// one, and an option answers on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectSection {
+    /// Stable identifier options name in [`InteractionOption::section`].
+    pub id: String,
+    /// Text the user reads as the heading.
+    pub label: String,
+    /// One line of explanation under the heading.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl SelectSection {
+    /// A section with a heading and no description.
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+        }
+    }
+
+    /// Adds a line under the heading.
+    #[must_use]
+    pub fn described(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
 /// Options, selection bounds and an optional notes field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectSpec {
@@ -331,6 +380,12 @@ pub struct SelectSpec {
     /// regard to case. A frontend that cannot search ignores it.
     #[serde(default)]
     pub searchable: bool,
+    /// Headings the options are grouped under, in presentation order.
+    ///
+    /// Empty (the default) means a flat list; options then carry no section. A
+    /// section with no visible option is not rendered.
+    #[serde(default)]
+    pub sections: Vec<SelectSection>,
 }
 
 /// One tab of a list: a label and the options it contains.
@@ -384,6 +439,7 @@ impl SelectSpec {
             notes: None,
             filters: Vec::new(),
             searchable: false,
+            sections: Vec::new(),
         }
     }
 
@@ -397,6 +453,7 @@ impl SelectSpec {
             notes: None,
             filters: Vec::new(),
             searchable: false,
+            sections: Vec::new(),
         }
     }
 
@@ -434,6 +491,20 @@ impl SelectSpec {
     pub fn searchable(mut self) -> Self {
         self.searchable = true;
         self
+    }
+
+    /// Groups the list under headings, in this order.
+    #[must_use]
+    pub fn with_sections(mut self, sections: impl IntoIterator<Item = SelectSection>) -> Self {
+        self.sections = sections.into_iter().collect();
+        self
+    }
+
+    /// The section an option belongs to, when the spec is sectioned.
+    #[must_use]
+    pub fn section_of(&self, option: &InteractionOption) -> Option<&SelectSection> {
+        let id = option.section.as_deref()?;
+        self.sections.iter().find(|section| section.id == id)
     }
 
     /// Ids of the options selected by default.
@@ -1185,6 +1256,7 @@ impl InteractionRequest {
 
 fn validate_select(body: &InteractionBody, spec: &SelectSpec) -> Result<(), InteractionError> {
     validate_options(&spec.options)?;
+    validate_sections(spec)?;
     let enabled = spec
         .options
         .iter()
@@ -1214,6 +1286,54 @@ fn validate_select(body: &InteractionBody, spec: &SelectSpec) -> Result<(), Inte
             return Err(InteractionError::invalid_request(
                 "more options are preselected than the maximum allows",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sections(spec: &SelectSpec) -> Result<(), InteractionError> {
+    if spec.sections.is_empty() {
+        if let Some(option) = spec.options.iter().find(|option| option.section.is_some()) {
+            return Err(InteractionError::invalid_request(format!(
+                "option `{}` names section `{}`, but the request declares no sections",
+                option.id,
+                option.section.as_deref().unwrap_or_default()
+            )));
+        }
+        return Ok(());
+    }
+    let mut seen = BTreeSet::new();
+    for section in &spec.sections {
+        if section.id.trim().is_empty() {
+            return Err(InteractionError::invalid_request(
+                "a section needs a non-empty id",
+            ));
+        }
+        if section.label.trim().is_empty() {
+            return Err(InteractionError::invalid_request(format!(
+                "section `{}` needs a label",
+                section.id
+            )));
+        }
+        if !seen.insert(section.id.as_str()) {
+            return Err(InteractionError::invalid_request(format!(
+                "duplicate section id `{}`",
+                section.id
+            )));
+        }
+    }
+    for option in &spec.options {
+        let Some(section) = option.section.as_deref() else {
+            return Err(InteractionError::invalid_request(format!(
+                "option `{}` names no section, but the request declares sections",
+                option.id
+            )));
+        };
+        if !seen.contains(section) {
+            return Err(InteractionError::invalid_request(format!(
+                "option `{}` names unknown section `{section}`",
+                option.id
+            )));
         }
     }
     Ok(())
@@ -1940,6 +2060,77 @@ mod tests {
             impossible.validate(),
             Err(InteractionError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn sections_group_the_options_and_are_checked() {
+        let spec = SelectSpec::one(vec![
+            InteractionOption::new("a", "A").in_section("alpha"),
+            InteractionOption::new("b", "B").in_section("beta"),
+        ])
+        .with_sections([
+            SelectSection::new("alpha", "Alpha"),
+            SelectSection::new("beta", "Beta").described("the other one"),
+        ]);
+        let request = InteractionRequest::select_one(InteractionOrigin::new("test"), "pick", spec);
+        request.validate().expect("a sectioned list is valid");
+        let spec = request.select_spec().expect("a selection");
+        let alpha = spec
+            .section_of(&spec.options[0])
+            .expect("the first section");
+        assert_eq!(alpha.label, "Alpha");
+        assert_eq!(
+            spec.section_of(&spec.options[1])
+                .and_then(|section| section.description.as_deref()),
+            Some("the other one")
+        );
+
+        // An option that names no section, a section nothing names, a duplicate
+        // and a blank label are all refused before a frontend sees the request.
+        let unnamed = InteractionRequest::select_one(
+            InteractionOrigin::new("test"),
+            "pick",
+            SelectSpec::one(vec![InteractionOption::new("a", "A")])
+                .with_sections([SelectSection::new("alpha", "Alpha")]),
+        );
+        assert!(unnamed.validate().is_err());
+
+        let unknown = InteractionRequest::select_one(
+            InteractionOrigin::new("test"),
+            "pick",
+            SelectSpec::one(vec![InteractionOption::new("a", "A").in_section("nope")])
+                .with_sections([SelectSection::new("alpha", "Alpha")]),
+        );
+        assert!(unknown.validate().is_err());
+
+        let declared_only_section = InteractionRequest::select_one(
+            InteractionOrigin::new("test"),
+            "pick",
+            SelectSpec::one(vec![InteractionOption::new("a", "A").in_section("alpha")]),
+        );
+        assert!(
+            declared_only_section.validate().is_err(),
+            "a section without a declaration is refused"
+        );
+
+        let duplicate = InteractionRequest::select_one(
+            InteractionOrigin::new("test"),
+            "pick",
+            SelectSpec::one(vec![InteractionOption::new("a", "A").in_section("alpha")])
+                .with_sections([
+                    SelectSection::new("alpha", "Alpha"),
+                    SelectSection::new("alpha", "Alpha again"),
+                ]),
+        );
+        assert!(duplicate.validate().is_err());
+
+        let blank = InteractionRequest::select_one(
+            InteractionOrigin::new("test"),
+            "pick",
+            SelectSpec::one(vec![InteractionOption::new("a", "A").in_section("alpha")])
+                .with_sections([SelectSection::new("alpha", "  ")]),
+        );
+        assert!(blank.validate().is_err());
     }
 
     #[test]

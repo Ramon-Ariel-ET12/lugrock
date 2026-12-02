@@ -132,17 +132,17 @@ their own limits are in [sessions.md](sessions.md),
 * **Text fields are single-line.** A text request and the form's text fields take
   one line; a long value scrolls inside its field rather than wrapping. Long prose
   belongs in the prompt line, not in an interaction.
-* **No pointer input.** The modal is keyboard-only by design; the mouse wheel is
+* **No pointer input.** The picker is keyboard-only by design; the mouse wheel is
   ignored while it is open so the transcript does not scroll behind it.
-* **The frame is measured in terminal columns, not bytes.** A row is padded and
-  clipped to the popup width using `unicode-width`, so CJK and emoji stay inside
-  the frame. A terminal that renders East Asian *ambiguous* glyphs (the `↑↓`,
-  `⏎`, `⇥`, `·` hints) two cells wide may shift the right wall of the hint row by
-  a column; the content and keys are unaffected.
-* **A very small terminal truncates the popup.** The popup is built from real
-  content rows and clamped to the screen; on a terminal shorter than the request
-  needs, the last rows (hints, an error line, the notes field) are cut off rather
-  than shrinking the option list further.
+* **Rows are measured in terminal columns, not bytes.** Every row is clipped and
+  padded to the block width using `unicode-width`, so CJK and emoji stay inside
+  it. A terminal that renders East Asian *ambiguous* glyphs (the `↑↓`, `⏎`, `⇥`,
+  `·` hints) two cells wide may leave trailing padding short by a column; the
+  content and the keys are unaffected.
+* **A very small terminal truncates the picker.** The block sits in the prompt
+  area and takes its rows from the transcript; the rule, the header and the key
+  hints are kept, and on a terminal with no room the body (options, notes, an
+  error line) is dropped first rather than pushing the prompt off the screen.
 * **No listener on the contract.** A hook or tool asks and awaits; there is no
   "interaction started/finished" callback for extensions that want to observe
   someone else's request.

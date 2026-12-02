@@ -217,7 +217,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("cache-control", "no-cache")
         self.send_header("connection", "close")
         self.end_headers()
-        # Three deltas then a terminal chunk with usage, like the real gateway.
+        # One reasoning delta, then the answer in three deltas and a terminal
+        # chunk with usage, like the real gateway.
+        self.emit(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning": "checking the request"},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        )
         for chunk in (text[: len(text) // 3], text[len(text) // 3 : 2 * len(text) // 3], text[2 * len(text) // 3 :]):
             self.emit(
                 {

@@ -44,7 +44,7 @@ ever names an extension, if an extension references `harness_core`, or if
 | `src/lib.rs` (2) | the manifest declares policy, tools and commands, and initialization registers one policy, one `bash` tool and one command |
 | `tests/sandbox.rs` (8) | the real launcher (skipped with a message when the kernel has no Landlock): the probe, an allowed write, a refused outside write, `/dev/null`, `--no-network` refusing TCP, an env variable, a usage error exiting 64, and a missing directory not created |
 
-### `own-harness` (31)
+### `own-harness` (39)
 
 `tests/guardrails_end_to_end.rs` runs the shipped code — the gateway, the
 Guardrails policy and analyzer, the real `bash` tool, the interaction contract and
@@ -56,7 +56,7 @@ reported as a rejection, plan mode refuses the workspace but allows inspection, 
 token in the output is redacted before the model sees it, two live sessions with
 the same id never share a temp file, and `/guardrails` is registered and answers.
 
-### `harness-api` (51)
+### `harness-api` (52)
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers, the command contract (arguments, aliases, help rows, outcomes, the name index)
@@ -70,7 +70,7 @@ an active claim exposes its pid), the skill contract — name
 validation (rejects uppercase, empty, leading/trailing separators, over-long),
 argument rendering (`$ARGUMENTS`, `$1`/`${2}`, `{{key}}`, quoted spaces, the
 append-when-no-placeholder rule, missing positional values), `/skill:` parsing,
-and source precedence. `src/interaction.rs` (12) covers the interaction
+and source precedence. `src/interaction.rs` (13) covers the interaction
 contract: a single choice accepts exactly one enabled option, notes are refused
 when the request has none, a multi-selection honours its bounds and rejects
 duplicates, required notes are enforced, a disabled option cannot be answered, a
@@ -113,7 +113,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/extension_host.rs` (6) | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/zero_extensions.rs` (2) | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` (31)
+### `own-harness` (39)
 
 | File | What it proves |
 |---|---|
@@ -129,7 +129,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
 | `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (186)
+### `agent-tui` (195)
 
 | Module | What it proves |
 |---|---|
@@ -145,8 +145,8 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `completion.rs` (10) | directories first, case-insensitive prefix, nested levels, hidden files, ignored directories, bound; a bare slash offers every command with its description, and command prefixes filter with prefix matches first |
 | `sessions.rs` (5) | the selector's rows: both tabs exist and Workspace holds only the exact directory, the current and a held session are disabled with their reason, empty states are per tab, it is searchable and cancellable, and a long title is clamped while the directory and message count are shown |
 | `command.rs` (4) | `/name arguments` becomes a named invocation (unknown names are reported by the runtime, not here), and `/skill:<name>` keeps the name and arguments apart, with an unusable name reported as a skill error |
-| `interaction.rs` (22) | the reusable component without a terminal: a single choice starts on its default and submits it; navigation skips disabled rows and stops at the ends; a multi-select toggles with space, submits the set and refuses one below its minimum; required notes block a submit and then travel with the answer, while typing with the list focused edits nothing; a text request edits one value (home/backspace/delete at both ends), refuses an empty required value and enforces the character limit in place; both confirmation outcomes work and a `dangerous` confirmation puts the safe row first; a form moves between fields, submits their values, enforces a required one, and changes a select field with the arrows; escape cancels only when allowed; Ctrl chords stay with the interface; a long list scrolls a ten-row window that follows the highlight; a late request waits behind the open one and a duplicate announcement is presented once; and the renderer marks the highlight, the checks, the descriptions, the disabled reasons and the focused field with its cursor, shows a refused submit inside the popup, keeps every row exactly the popup width, and clamps to a small screen |
-| `lib.rs` (74) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |
+| `interaction.rs` (38) | the reusable component without a terminal: a single choice starts on its default and submits it; a sectioned list renders a heading per section with a gap between them and hides a heading whose options are all filtered out, the search matches a heading and narrows to that section, and the scroll offset counts rendered rows; navigation skips disabled rows and stops at the ends; a multi-select toggles with space, submits the set and refuses one below its minimum; required notes block a submit and then travel with the answer, while typing with the list focused edits nothing; a text request edits one value (home/backspace/delete at both ends), refuses an empty required value and enforces the character limit in place; both confirmation outcomes work and a `dangerous` confirmation puts the safe row first; a form moves between fields, submits their values, enforces a required one, and changes a select field with the arrows; escape cancels only when allowed; Ctrl chords stay with the interface; a long list scrolls a ten-row window that follows the highlight; a late request waits behind the open one and a duplicate announcement is presented once; and the renderer marks the highlight, the checks, the descriptions, the disabled reasons and the focused field with its cursor, shows a refused submit in the body, keeps every row exactly the block width, and drops the body before the header and hints on a short screen |
+| `lib.rs` (72) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing each conversation block at the full transcript width, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), and the popup spans the available width |
 
 ## Live smoke (needs credentials)
 
@@ -258,7 +258,9 @@ Interaction rows drive the shared component through the real interface: `/model`
 opens a single choice over the live catalog with the current model preselected and
 the answer reported as `model set to …`, and a second `/model` reaches the request's
 notes field with `Tab`, types into it and shows the note in the notice — the real
-consumer's answer path, end to end. The modal's other shapes (multi-select, text,
+consumer's answer path, end to end. A third `/model` types a query that matches
+nothing (`nothing matches`), then two escapes clear it and dismiss the request, so
+the catalog search is exercised without changing the session's model. The picker's other shapes (multi-select, text,
 form, confirmation, a mandatory request) have no shipped consumer to drive them
 from, so they are covered where they belong: the component tests render each one
 through `TestBackend` and the core tests resolve each one through the contract.

@@ -1,9 +1,10 @@
 //! Presentation designs.
 //!
 //! The TUI is design-agnostic: it owns state, palette and input, and asks a
-//! [`Design`] to turn one block of conversation into terminal lines. The default
-//! is the Claude-Code style (marker lines); [`cards`] is a second design that
-//! frames each block. Nothing in the interface knows which one it got.
+//! [`Design`] to turn one block of conversation into terminal lines. The default,
+//! [`cards`], frames every block the model is sent again and paints a filled band
+//! behind every block it never sees; [`claude`] is the marker-line reading.
+//! Nothing in the interface knows which one it got.
 //!
 //! Two properties make this extensible without touching the renderer:
 //!
@@ -74,6 +75,12 @@ pub struct BlockStyle {
     /// Palette role for the body; `None` keeps the color the interface chose
     /// (a tool call keeps its `tool.<name>` color, for example).
     pub body_role: Option<String>,
+    /// Palette role painted behind every cell of the block, or `None` for the
+    /// terminal's own background.
+    ///
+    /// This is the shape the model relationship asks for: a block the model sees
+    /// again is a card, a block it never sees is a band.
+    pub background: Option<String>,
 }
 
 impl BlockStyle {
@@ -107,10 +114,23 @@ impl BlockStyle {
         self
     }
 
+    /// Paints the block's cells with a palette role (a band).
+    #[must_use]
+    pub fn filled(mut self, role: impl Into<String>) -> Self {
+        self.background = Some(role.into());
+        self
+    }
+
     /// True when this block is drawn as a frame.
     #[must_use]
     pub fn is_framed(&self) -> bool {
         self.border != Border::None
+    }
+
+    /// True when this block is painted with a background.
+    #[must_use]
+    pub fn is_filled(&self) -> bool {
+        self.background.is_some()
     }
 }
 
@@ -145,6 +165,13 @@ pub struct BlockView<'a> {
     pub icons: IconPack,
     /// Columns the block is indented (from its [`BlockStyle`]).
     pub indent: usize,
+    /// Palette role painted behind the block (from its [`BlockStyle`]).
+    pub background: Option<&'a str>,
+    /// Title the interface chose for the card's top border, overriding the
+    /// style's static caption (a tool call is titled with its tool's name).
+    pub header: Option<&'a str>,
+    /// One line of details drawn under the body: duration, status, exit code.
+    pub footer: Option<&'a str>,
 }
 
 /// How one kind of block becomes terminal lines.
@@ -265,6 +292,11 @@ pub struct Popup {
 }
 
 /// Marker layout: `<glyph> text`, continuation lines aligned under the body.
+///
+/// A block whose style carries a background becomes a band: every row is padded
+/// to the full width and painted, so the fill reads as one surface instead of
+/// ragged text. A footer keeps its detail visible as one dim line under the body,
+/// because that information is not decoration.
 pub fn render_marker(view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
     let indent = view.indent;
     let width = view.width.saturating_sub(indent + 2);
@@ -282,24 +314,66 @@ pub fn render_marker(view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
         } else {
             Span::raw("  ")
         };
-        lines.push(Line::from(vec![
+        let line = Line::from(vec![
             Span::raw(" ".repeat(indent)),
             prefix,
             Span::styled(chunk, view.style),
-        ]));
+        ]);
+        lines.push(paint(line, view));
     }
+    if let Some(footer) = view.footer {
+        let inner = view.width.saturating_sub(indent + 2);
+        for chunk in wrap(footer, inner) {
+            let line = Line::from(vec![
+                Span::raw(" ".repeat(indent + 2)),
+                Span::styled(
+                    chunk,
+                    Style::default().fg(view.palette.color(palette::role::MUTED)),
+                ),
+            ]);
+            lines.push(paint(line, view));
+        }
+    }
+}
+
+/// Paints a row with the block's background and pads it to the block width.
+///
+/// No background means no padding: a marker line keeps its natural width so a
+/// following block is not pushed around by invisible cells.
+fn paint(mut line: Line<'static>, view: &BlockView<'_>) -> Line<'static> {
+    let Some(role) = view.background else {
+        return line;
+    };
+    let color = view.palette.color(role);
+    let painted = line.to_string();
+    let used = UnicodeWidthStr::width(painted.as_str());
+    if used < view.width {
+        line.spans.push(Span::styled(
+            " ".repeat(view.width - used),
+            Style::default().bg(color),
+        ));
+    }
+    for span in &mut line.spans {
+        span.style = span.style.bg(color);
+    }
+    line
 }
 
 /// Card layout:
 ///
 /// ```text
-/// ╭ <glyph> caption ───────────────────────────╮
-/// │ wrapped body text                            │
-/// ╰──────────────────────────────────────────────╯
+/// ╭ <glyph> header ────────────────────────────╮
+/// │ wrapped body text                          │
+/// │                                            │
+/// │ ✔ done in 12 ms                            │
+/// ╰────────────────────────────────────────────╯
 /// ```
 ///
-/// The caption carries the block's color, the walls use the palette's `border`
-/// role. There is no fill: a card is outline and text only.
+/// The header goes in the top border (the interface's dynamic title wins over
+/// the style's static caption), the body is the content, and the footer is one
+/// detail row inside the frame: a card says what is speaking, what it said and
+/// how it went. The caption carries the block's color, the walls use the
+/// palette's `border` role.
 pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<Line<'static>>) {
     // "│ " + body + " │"
     let inner = view.width.saturating_sub(4);
@@ -308,6 +382,7 @@ pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<
         return;
     }
 
+    let caption = view.header.or(caption);
     let title = match (view.marker.is_empty(), caption) {
         (true, None) => String::new(),
         (true, Some(caption)) => format!(" {caption} "),
@@ -336,11 +411,39 @@ pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<
     lines.push(Line::from(top));
 
     for chunk in body {
-        lines.push(Line::from(vec![
+        let row = Line::from(vec![
             Span::styled("│ ", wall),
             Span::styled(pad_to(&chunk, inner), view.style),
             Span::styled(" │", wall),
-        ]));
+        ]);
+        lines.push(paint(row, view));
+    }
+
+    if let Some(footer) = view.footer {
+        let details = Style::default().fg(view.palette.color(palette::role::MUTED));
+        for (index, chunk) in wrap(footer, inner).into_iter().enumerate() {
+            let row = if index == 0 {
+                // A blank row separates the body from its details.
+                let blank = Line::from(vec![
+                    Span::styled("│ ", wall),
+                    Span::styled(pad_to("", inner), view.style),
+                    Span::styled(" │", wall),
+                ]);
+                lines.push(paint(blank, view));
+                Line::from(vec![
+                    Span::styled("│ ", wall),
+                    Span::styled(pad_to(&chunk, inner), details),
+                    Span::styled(" │", wall),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("│ ", wall),
+                    Span::styled(pad_to(&chunk, inner), details),
+                    Span::styled(" │", wall),
+                ])
+            };
+            lines.push(paint(row, view));
+        }
     }
 
     lines.push(Line::from(vec![Span::styled(
@@ -415,39 +518,56 @@ impl SpecDesign {
         design
     }
 
-    /// Framed blocks with the block name in the top border.
+    /// Framed blocks for messages the model is sent, a filled band for the rows
+    /// it never sees.
+    ///
+    /// The split follows the transcript itself: a user message, the answer, a
+    /// tool call and its result are replayed to the model, so they are cards;
+    /// reasoning (the providers drop it from the replayed assistant message), an
+    /// attachment chip, a notice and a local failure are only ever shown here,
+    /// so they are bands.
     #[must_use]
     pub fn cards() -> Self {
         let mut design = Self::new(
             "cards",
             "Cards",
-            "framed blocks: the block name sits in the top border",
+            "a card for what the model sees, a band for what it does not",
         );
         for name in BOOK_BLOCKS {
             design.blocks.insert(name.to_string(), BlockStyle::marker());
         }
-        for (name, caption) in [
-            (block::USER, "user"),
-            (block::AGENT, "agent"),
-            (block::THINKING, "thinking"),
-            (block::TOOL, "tool"),
-            (block::RESULT, "result"),
-            (block::ERROR, "error"),
-        ] {
+        // Sent to the model, and replayed to it on the next turn.
+        for name in [block::USER, block::AGENT] {
+            design.blocks.insert(
+                name.to_string(),
+                BlockStyle::card(name).body(crate::palette::role::TEXT),
+            );
+        }
+        // A tool call and its result keep the interface's own colors: the tool's
+        // `<name>` color, muted output, or `error` when the call failed. A failed
+        // tool result is still a message the model reads, so it stays a card.
+        for name in [block::TOOL, block::RESULT] {
             design
                 .blocks
-                .insert(name.to_string(), BlockStyle::card(caption));
+                .insert(name.to_string(), BlockStyle::card(name));
         }
+        // Local only: never part of a request.
         for (name, role) in [
-            (block::USER, crate::palette::role::TEXT),
-            (block::AGENT, crate::palette::role::TEXT),
             (block::THINKING, crate::palette::role::MUTED),
-            (block::RESULT, crate::palette::role::MUTED),
             (block::ERROR, crate::palette::role::ERROR),
         ] {
-            if let Some(style) = design.blocks.get_mut(name) {
-                style.body_role = Some(role.to_string());
-            }
+            design.blocks.insert(
+                name.to_string(),
+                BlockStyle::marker()
+                    .body(role)
+                    .filled(crate::palette::role::PANEL),
+            );
+        }
+        for name in [block::ATTACHMENT, block::NOTE] {
+            design.blocks.insert(
+                name.to_string(),
+                BlockStyle::marker().filled(crate::palette::role::PANEL),
+            );
         }
         design.surfaces = Surfaces {
             input: Border::Rounded,
@@ -506,27 +626,28 @@ pub const DESIGN_ENV: &str = "HARNESS_DESIGN";
 /// The built-in design names, in the order interfaces list them.
 #[must_use]
 pub fn names() -> &'static [&'static str] {
-    &["claude", "cards"]
+    &["cards", "claude"]
 }
 
-/// The default design: Claude-Code-style marker lines.
-#[must_use]
-pub fn claude() -> Arc<dyn Design> {
-    Arc::new(SpecDesign::claude())
-}
-
-/// Framed cards.
+/// The default design: a card for what the model is sent, a band for what it is
+/// not.
 #[must_use]
 pub fn cards() -> Arc<dyn Design> {
     Arc::new(SpecDesign::cards())
+}
+
+/// Marker lines: the Claude-Code reading, one glyph per block.
+#[must_use]
+pub fn claude() -> Arc<dyn Design> {
+    Arc::new(SpecDesign::claude())
 }
 
 /// Resolves a design by name (case-insensitive), with a couple of aliases.
 #[must_use]
 pub fn from_name(name: &str) -> Option<Arc<dyn Design>> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "claude" | "default" | "markers" => Some(claude()),
-        "cards" | "card" | "framed" | "boxes" => Some(cards()),
+        "cards" | "default" | "framed" | "boxes" => Some(cards()),
+        "claude" | "markers" => Some(claude()),
         _ => None,
     }
 }
@@ -540,11 +661,11 @@ pub fn from_env() -> Arc<dyn Design> {
             tracing::warn!(
                 requested = name,
                 available = ?names(),
-                "unknown design; using claude"
+                "unknown design; using cards"
             );
-            claude()
+            cards()
         }),
-        _ => claude(),
+        _ => cards(),
     }
 }
 
@@ -553,7 +674,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_design_is_marker_lines() {
+    fn the_claude_design_is_marker_lines() {
         let design = claude();
         assert_eq!(design.id(), "claude");
         let thinking = design.style(block::THINKING).expect("a style");
@@ -580,29 +701,28 @@ mod tests {
     }
 
     #[test]
-    fn the_cards_design_frames_the_conversation_blocks() {
+    fn the_cards_design_frames_what_the_model_sees_and_fills_the_rest() {
         let design = cards();
-        for name in [
-            block::USER,
-            block::AGENT,
-            block::THINKING,
-            block::TOOL,
-            block::RESULT,
-            block::ERROR,
-        ] {
+        for name in [block::USER, block::AGENT, block::TOOL, block::RESULT] {
             let style = design.style(name).expect("a style");
             assert_eq!(style.border, Border::Rounded, "{name} is framed");
             assert_eq!(style.caption.as_deref(), Some(name), "{name} is captioned");
+            assert!(!style.is_filled(), "{name} is not a band");
         }
-        assert!(
-            !design.style(block::NOTE).is_some_and(BlockStyle::is_framed),
-            "a one-line notice stays a line"
-        );
-        assert!(
-            !design
-                .style(block::ATTACHMENT)
-                .is_some_and(BlockStyle::is_framed)
-        );
+        for name in [
+            block::THINKING,
+            block::ERROR,
+            block::ATTACHMENT,
+            block::NOTE,
+        ] {
+            let style = design.style(name).expect("a style");
+            assert_eq!(style.border, Border::None, "{name} has no frame");
+            assert!(style.is_filled(), "{name} is a band");
+            assert_eq!(
+                style.background.as_deref(),
+                Some(crate::palette::role::PANEL)
+            );
+        }
     }
 
     #[test]
@@ -618,6 +738,9 @@ mod tests {
             palette: &ColorPalette::default_dark(),
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         design.render(&view, &mut lines);
@@ -662,7 +785,7 @@ mod tests {
             Some("claude".into())
         );
         assert!(from_name("neon").is_none());
-        assert_eq!(names(), &["claude", "cards"]);
+        assert_eq!(names(), &["cards", "claude"]);
     }
 
     #[test]
@@ -676,6 +799,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_band_pads_to_the_block_width_and_paints_every_cell() {
+        let palette = ColorPalette::default_dark();
+        let fill = palette.color(crate::palette::role::PANEL);
+        let view = BlockView {
+            kind: block::THINKING,
+            text: "short",
+            marker: "~",
+            style: Style::default(),
+            width: 40,
+            palette: &palette,
+            icons: IconPack::Ascii,
+            indent: 0,
+            background: Some(crate::palette::role::PANEL),
+            header: None,
+            footer: None,
+        };
+        let mut lines = Vec::new();
+        cards().render(&view, &mut lines);
+        assert_eq!(lines.len(), 1, "one row of reasoning");
+        let row = &lines[0];
+        assert_eq!(
+            UnicodeWidthStr::width(row.to_string().as_str()),
+            40,
+            "the band is padded to the block width: {row:?}"
+        );
+        assert!(
+            row.spans.iter().all(|span| span.style.bg == Some(fill)),
+            "every cell carries the fill: {row:?}"
+        );
+        assert!(row.to_string().starts_with("~ short"), "{}", row);
+    }
+
+    #[test]
+    fn a_marker_line_without_a_fill_keeps_its_natural_width() {
+        let palette = ColorPalette::default_dark();
+        let view = BlockView {
+            kind: block::USER,
+            text: "hi",
+            marker: ">",
+            style: Style::default(),
+            width: 40,
+            palette: &palette,
+            icons: IconPack::Ascii,
+            indent: 0,
+            background: None,
+            header: None,
+            footer: None,
+        };
+        let mut lines = Vec::new();
+        render_marker(&view, &mut lines);
+        assert_eq!(lines[0].to_string(), "> hi", "no invisible padding");
+    }
+
+    #[test]
+    fn the_claude_design_paints_no_background() {
+        let design = claude();
+        for name in BOOK_BLOCKS {
+            let style = design.style(name).expect("a style");
+            assert!(!style.is_filled(), "{name} has no fill");
+        }
+    }
+
+    #[test]
+    fn a_header_overrides_the_static_caption() {
+        let palette = ColorPalette::default_dark();
+        let view = BlockView {
+            kind: block::TOOL,
+            text: "{\"command\":\"ls\"}",
+            marker: "+",
+            style: Style::default(),
+            width: 40,
+            palette: &palette,
+            icons: IconPack::Ascii,
+            indent: 0,
+            background: None,
+            header: Some("bash"),
+            footer: None,
+        };
+        let mut lines = Vec::new();
+        cards().render(&view, &mut lines);
+        let top = lines[0].to_string();
+        assert!(top.contains(" bash "), "the header names the tool: {top}");
+        assert!(
+            !top.contains(" tool "),
+            "the static caption is replaced: {top}"
+        );
+    }
+
+    #[test]
+    fn a_footer_sits_inside_the_frame_above_the_bottom_border() {
+        let palette = ColorPalette::default_dark();
+        let view = BlockView {
+            kind: block::RESULT,
+            text: "file-a\nfile-b",
+            marker: "|",
+            style: Style::default(),
+            width: 40,
+            palette: &palette,
+            icons: IconPack::Ascii,
+            indent: 0,
+            background: None,
+            header: Some("bash"),
+            footer: Some("v done in 4 ms"),
+        };
+        let mut lines = Vec::new();
+        cards().render(&view, &mut lines);
+        let rendered = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(rendered[0].starts_with('╭'), "{rendered:?}");
+        assert!(
+            rendered[rendered.len() - 1].starts_with('╰'),
+            "{rendered:?}"
+        );
+        let footer = rendered
+            .iter()
+            .position(|line| line.contains("done in 4 ms"))
+            .expect("the footer row");
+        assert_eq!(
+            footer,
+            rendered.len() - 2,
+            "the footer is the last row inside the frame: {rendered:?}"
+        );
+        assert!(
+            rendered[footer - 1]
+                .trim_matches(|c: char| c == '│' || c == ' ')
+                .is_empty(),
+            "a blank row separates the body from its details: {rendered:?}"
+        );
+        for row in &rendered {
+            assert_eq!(
+                UnicodeWidthStr::width(row.as_str()),
+                40,
+                "every row keeps the card width: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_line_shows_its_footer_as_one_dim_row() {
+        let palette = ColorPalette::default_dark();
+        let muted = palette.color(crate::palette::role::MUTED);
+        let view = BlockView {
+            kind: block::RESULT,
+            text: "out",
+            marker: "|",
+            style: Style::default(),
+            width: 40,
+            palette: &palette,
+            icons: IconPack::Ascii,
+            indent: 0,
+            background: None,
+            header: Some("bash"),
+            footer: Some("v done in 4 ms"),
+        };
+        let mut lines = Vec::new();
+        render_marker(&view, &mut lines);
+        assert_eq!(lines.len(), 2, "body and one detail row");
+        let footer = lines[1].to_string();
+        assert!(footer.contains("done in 4 ms"), "{footer}");
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .any(|span| span.style.fg == Some(muted)),
+            "the details are dimmed"
+        );
     }
 
     #[test]
@@ -719,6 +1010,9 @@ mod tests {
             palette: &ColorPalette::default_dark(),
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         Terse.render(&view, &mut lines);
@@ -737,6 +1031,9 @@ mod tests {
             palette: &palette,
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         render_card(&view, Some("thinking"), &mut lines);
@@ -753,9 +1050,11 @@ mod tests {
     #[test]
     fn a_caption_that_does_not_fit_falls_back_to_markers() {
         let palette = ColorPalette::default_dark();
-        for width in [12, 13, 14, 15] {
+        // " ~ agent " is nine columns; a frame needs two corners, the caption and
+        // at least two dashes.
+        for width in [8, 9, 10, 11, 12] {
             let view = BlockView {
-                kind: block::THINKING,
+                kind: block::AGENT,
                 text: "x",
                 marker: "~",
                 style: Style::default(),
@@ -763,6 +1062,9 @@ mod tests {
                 palette: &palette,
                 icons: IconPack::Ascii,
                 indent: 0,
+                background: None,
+                header: None,
+                footer: None,
             };
             let mut lines = Vec::new();
             cards().render(&view, &mut lines);
@@ -772,21 +1074,24 @@ mod tests {
             );
         }
 
-        // One column more than corners+caption+dashes: the frame fits exactly.
+        // Corners, two dashes and the caption: the frame fits exactly.
         let view = BlockView {
-            kind: block::THINKING,
+            kind: block::AGENT,
             text: "x",
-            marker: "",
+            marker: "~",
             style: Style::default(),
-            width: 16,
+            width: 13,
             palette: &palette,
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         cards().render(&view, &mut lines);
         assert!(lines[0].to_string().contains('╭'));
-        assert_eq!(UnicodeWidthStr::width(lines[0].to_string().as_str()), 16);
+        assert_eq!(UnicodeWidthStr::width(lines[0].to_string().as_str()), 13);
     }
 
     #[test]
@@ -801,6 +1106,9 @@ mod tests {
             palette: &palette,
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         render_card(&view, Some("agent"), &mut lines);
@@ -826,6 +1134,9 @@ mod tests {
             palette: &palette,
             icons: IconPack::Ascii,
             indent: 0,
+            background: None,
+            header: None,
+            footer: None,
         };
         let mut lines = Vec::new();
         cards().render(&view, &mut lines);

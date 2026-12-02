@@ -2,23 +2,61 @@
 
 The terminal frontend does not draw a conversation: it hands pieces to a
 **design** and the design decides what they look like. Two designs ship
-(`claude` and `cards`); `compact` lives in the composition binary as a worked
-example of a design that replaces components, not just colours.
+(`cards`, the default, and `claude`); `compact` lives in the composition binary
+as a worked example of a design that replaces components, not just colours.
 
 A design is an `Arc<dyn agent_tui::design::Design>`. Pick one with `--design` or
 `HARNESS_DESIGN`:
 
 ```bash
-own-harness --design cards
+own-harness                        # cards: the default
+own-harness --design claude        # marker lines
 own-harness --design compact       # the example in app/own-harness/src/designs.rs
 ```
+
+## The rule the default design follows
+
+The transcript mixes two kinds of row, and the shape says which is which:
+
+| Row | Sent to the model? | Shape |
+| --- | --- | --- |
+| user message | yes | card |
+| assistant answer | yes | card |
+| tool call | yes (replayed as the assistant's `tool_calls`) | card |
+| tool result | yes | card |
+| reasoning | **no** — providers drop it from the replayed assistant message | filled band |
+| attachment chip (`@path`) | no (the *content* rides inside the user message) | filled band |
+| notice (`/reload`, `resumed …`) | no | filled band |
+| local failure | no | filled band |
+
+A card has three regions, and the interface fills the two it knows:
+
+```text
+╭ <glyph> header ─────────────────────────╮   what is speaking (a tool's name, a role)
+│ body text                               │   what it said (output, arguments, a diff)
+│                                         │
+│ footer                                  │   how it went (duration, status, exit code)
+╰─────────────────────────────────────────╯
+```
+
+The header is the design's static caption unless the interface has a better
+title (a tool call is titled `bash`, not `tool`); the footer is one dim row
+inside the frame, preceded by a blank row, and comes from the row itself — a
+tool result reads `done in 4 ms` or `failed in 7 ms`. A block with no details
+gets no footer, so a plain message is header and body only.
+
+A band is the same text on a `role::PANEL` fill with no frame, padded to the
+transcript width so it reads as one surface; its footer, when it has one, is a
+dim row under the body. `claude` is the marker-line reading of the same blocks
+and paints no fills, so switching designs never changes what is in the
+transcript — only what it looks like.
 
 ## What a design controls
 
 | Hook | What it draws | Default |
 | --- | --- | --- |
-| `render(&BlockView, &mut Vec<Line>)` | one conversation block (user, agent, thinking, tool call, result, error, notice, …) | marker line, or a card when the block style asks for one |
-| `style(&str) -> Option<&BlockStyle>` | the style of one block kind: framed or not, caption, indent, body role | built-in specs |
+| `render(&BlockView, &mut Vec<Line>)` | one conversation block (user, agent, thinking, tool call, result, error, notice, …) | a card when the style is framed, a filled band when it has a background, a marker line otherwise |
+| `style(&str) -> Option<&BlockStyle>` | the style of one block kind: framed or not, caption, indent, body role, background | built-in specs |
 | `surfaces() -> Surfaces` | whether the prompt box and the completion popup are framed | per design |
 | `input(&InputView) -> Option<Field>` | the prompt line itself | boxed (3 rows) or plain (1 row) prompt |
 | `completion(&CompletionView) -> Option<Popup>` | the completion popup — commands, skill names, `@paths` | the built-in list |
@@ -45,6 +83,17 @@ pub struct CompletionRow<'a> { pub value: &'a str, pub hint: Option<&'a str>,
                                pub selected: bool }
 
 pub struct Popup { pub width: u16, pub lines: Vec<Line<'static>> }
+```
+
+`BlockStyle` is the data a design can set per block kind:
+
+```rust
+BlockStyle::card("tool")        // rounded frame, caption in the top border
+    .body(role::TEXT)           // repaint the body
+    .indented(2)                // nest a result under its call
+    .filled(role::PANEL)        // paint every cell (a band)
+
+BlockStyle::marker().filled(role::PANEL)   // a band with no frame
 ```
 
 The interface owns matching, ordering, the selection index, scrolling, and the
@@ -123,6 +172,7 @@ Any crate can do the same: depend on `agent-tui`, implement `Design`, and pass
 | tool result | `role::TEXT`, indented under the call |
 | error | `role::ERROR` |
 | notice | `role::MUTED` |
+| a band behind a local-only row | `role::PANEL` (a fill, not a text color) |
 | prompt marker | `role::PRIMARY` |
 | prompt box | `role::BORDER` |
 | selection | `Style::default().add_modifier(Modifier::BOLD)` or a background from `role::ACCENT` |
