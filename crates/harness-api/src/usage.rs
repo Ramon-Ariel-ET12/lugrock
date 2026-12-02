@@ -122,45 +122,136 @@ impl Cost {
     }
 }
 
-/// Per-million-token prices reported by a provider catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Unit a provider's prices are expressed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PricingUnit {
+    /// Price per one million tokens (the usual catalog unit).
+    #[default]
+    PerMillionTokens,
+    /// Price per one token.
+    PerToken,
+}
+
+impl PricingUnit {
+    /// Divides a price by its unit to get a per-token amount.
+    #[must_use]
+    fn per_token(self, price: f64) -> f64 {
+        match self {
+            Self::PerMillionTokens => price / 1_000_000.0,
+            Self::PerToken => price,
+        }
+    }
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+
+/// Prices reported by a provider catalog.
+///
+/// Every tier is optional: a provider that publishes only input and output
+/// prices leaves the cache tiers `None`, and [`ModelPricing::estimate`] returns
+/// `None` when the usage actually needs an unpublished tier. Missing pricing is
+/// never turned into zero.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
-    /// USD per million input tokens.
-    pub input_per_mtok: f64,
-    /// USD per million output tokens.
-    pub output_per_mtok: f64,
-    /// USD per million cache-read tokens.
-    pub cache_read_per_mtok: f64,
-    /// USD per million cache-write tokens.
-    pub cache_write_per_mtok: f64,
+    /// ISO currency code the prices are denominated in.
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    /// Unit the prices use.
+    #[serde(default)]
+    pub unit: PricingUnit,
+    /// Input-token price, when published.
+    ///
+    /// `input_per_mtok` is the field name earlier descriptors used; it is still
+    /// accepted so a stored session reads back without inventing a price.
+    #[serde(default, alias = "input_per_mtok")]
+    pub input: Option<f64>,
+    /// Output-token price, when published.
+    #[serde(default, alias = "output_per_mtok")]
+    pub output: Option<f64>,
+    /// Cache-read price, when published.
+    #[serde(default, alias = "cache_read_per_mtok")]
+    pub cache_read: Option<f64>,
+    /// Cache-write price, when published.
+    #[serde(default, alias = "cache_write_per_mtok")]
+    pub cache_write: Option<f64>,
+    /// Provider-specific billing dimensions (per-token prices in `currency`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, f64>,
+}
+
+impl Default for ModelPricing {
+    fn default() -> Self {
+        Self {
+            currency: default_currency(),
+            unit: PricingUnit::PerMillionTokens,
+            input: None,
+            output: None,
+            cache_read: None,
+            cache_write: None,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl ModelPricing {
-    /// Estimates the cost of one response.
+    /// Builds per-million-token USD pricing from the four usual tiers.
+    #[must_use]
+    pub fn per_mtok_usd(input: f64, output: f64, cache_read: f64, cache_write: f64) -> Self {
+        Self {
+            input: Some(input),
+            output: Some(output),
+            cache_read: Some(cache_read),
+            cache_write: Some(cache_write),
+            ..Self::default()
+        }
+    }
+
+    /// Estimates the cost of one response, `None` when a needed tier is unpublished.
+    ///
+    /// A token bucket with zero tokens needs no price; a bucket the usage actually
+    /// uses requires one, or the whole estimate is unavailable.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
-    pub fn estimate(&self, usage: &Usage) -> Cost {
-        let per_mtok = |tokens: u64, price: f64| (tokens as f64) * price / 1_000_000.0;
-        let input = per_mtok(usage.input, self.input_per_mtok);
-        let output = per_mtok(usage.output, self.output_per_mtok);
-        let cache_read = per_mtok(usage.cache_read, self.cache_read_per_mtok);
-        let cache_write = per_mtok(usage.cache_write.unwrap_or(0), self.cache_write_per_mtok);
-        Cost {
+    pub fn estimate(&self, usage: &Usage) -> Option<Cost> {
+        let cost = |tokens: u64, price: Option<f64>| -> Option<f64> {
+            if tokens == 0 {
+                return Some(0.0);
+            }
+            price.map(|price| (tokens as f64) * self.unit.per_token(price))
+        };
+        let input = cost(usage.input, self.input)?;
+        let output = cost(usage.output, self.output)?;
+        let cache_read = cost(usage.cache_read, self.cache_read)?;
+        let cache_write = cost(usage.cache_write.unwrap_or(0), self.cache_write)?;
+        Some(Cost {
             input,
             output,
             cache_read,
             cache_write,
             total: input + output + cache_read + cache_write,
-        }
+        })
     }
 
-    /// True when every tier is priced at zero.
+    /// True when at least one tier is published and every published tier is zero.
     #[must_use]
-    pub fn is_zero(&self) -> bool {
-        self.input_per_mtok == 0.0
-            && self.output_per_mtok == 0.0
-            && self.cache_read_per_mtok == 0.0
-            && self.cache_write_per_mtok == 0.0
+    pub fn is_all_zero(&self) -> bool {
+        let published = [self.input, self.output, self.cache_read, self.cache_write]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        !published.is_empty() && published.iter().all(|price| *price == 0.0)
+    }
+
+    /// True when any published tier is non-zero.
+    #[must_use]
+    pub fn is_priced(&self) -> bool {
+        [self.input, self.output, self.cache_read, self.cache_write]
+            .into_iter()
+            .flatten()
+            .any(|price| price > 0.0)
     }
 }
 
@@ -273,14 +364,68 @@ mod tests {
 
     #[test]
     fn zero_pricing_is_free_and_estimate_is_zero() {
+        let pricing = ModelPricing::per_mtok_usd(0.0, 0.0, 0.0, 0.0);
+        assert!(pricing.is_all_zero());
+        assert!(!pricing.is_priced());
+        assert_eq!(
+            pricing
+                .estimate(&Usage::new(1000, 1000, 2000))
+                .map(|cost| cost.total),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn a_missing_tier_is_unavailable_not_zero() {
         let pricing = ModelPricing {
-            input_per_mtok: 0.0,
-            output_per_mtok: 0.0,
-            cache_read_per_mtok: 0.0,
-            cache_write_per_mtok: 0.0,
+            input: Some(3.0),
+            output: Some(5.0),
+            ..ModelPricing::default()
         };
-        assert!(pricing.is_zero());
-        assert_eq!(pricing.estimate(&Usage::new(1000, 1000, 2000)).total, 0.0);
+        assert!(
+            pricing.estimate(&Usage::new(1000, 1000, 2000)).is_some(),
+            "input and output cover this usage"
+        );
+        assert!(
+            pricing
+                .estimate(&Usage {
+                    cache_read: 10,
+                    ..Usage::new(1, 0, 1)
+                })
+                .is_none(),
+            "a cache read needs the cache-read price"
+        );
+        assert!(!pricing.is_all_zero());
+        assert!(pricing.is_priced());
+    }
+
+    #[test]
+    fn pricing_accepts_the_earlier_per_mtok_field_names() {
+        let pricing: ModelPricing = serde_json::from_value(serde_json::json!({
+            "input_per_mtok": 1.0,
+            "output_per_mtok": 2.0,
+            "cache_read_per_mtok": 0.0,
+            "cache_write_per_mtok": 0.0
+        }))
+        .expect("parses");
+        assert_eq!(pricing.currency, "USD");
+        assert_eq!(pricing.unit, PricingUnit::PerMillionTokens);
+        assert_eq!(pricing.input, Some(1.0));
+        assert_eq!(pricing.output, Some(2.0));
+    }
+
+    #[test]
+    fn per_token_pricing_is_not_scaled() {
+        let pricing = ModelPricing {
+            unit: PricingUnit::PerToken,
+            input: Some(0.000_001),
+            output: Some(0.000_002),
+            ..ModelPricing::default()
+        };
+        let cost = pricing
+            .estimate(&Usage::new(1000, 1000, 2000))
+            .expect("priced");
+        assert!((cost.total - 0.003).abs() < 1e-12);
     }
 
     #[test]

@@ -38,6 +38,7 @@ fn info(id: &str) -> ModelInfo {
         pricing: None,
         cost_class: CostClass::VerifiedFree,
         base_url: None,
+        ..ModelInfo::default()
     }
 }
 

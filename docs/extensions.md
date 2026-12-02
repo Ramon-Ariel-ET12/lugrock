@@ -51,6 +51,7 @@ context.register_provider(Arc<dyn Provider>)
 context.register_frontend(Arc<dyn Frontend>)
 context.register_tool(Arc<dyn Tool>)
 context.register_policy(Arc<dyn ToolPolicy>)   // the security gateway
+context.register_modes(Arc<dyn ModeSwitcher>)  // plan/auto/… an interface can show
 context.register_capability(Capability)        // forward-compatible slot
 ```
 
@@ -79,6 +80,9 @@ shows the failure and its message.
 trait Provider: Send + Sync {
     fn metadata(&self) -> ProviderMetadata;
     async fn discover_models(&self, cancel: CancellationToken) -> Result<Vec<ModelInfo>, ProviderError>;
+    async fn refresh_models(&self, cancel: CancellationToken) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.discover_models(cancel).await
+    }
     fn default_model(&self) -> Option<ModelId> { None }
     async fn stream(&self, request: CompletionRequest, cancel: CancellationToken)
         -> Result<ProviderStream, ProviderError>;
@@ -98,7 +102,17 @@ Rules that matter:
   drops.
 * Fill `ModelInfo` honestly. If the catalog publishes no price, set
   `pricing: None` and `cost_class: CostClass::Unknown`; leaving those out (rather
-  than claiming zero) is what keeps the UI from inventing a free model.
+  than claiming zero) is what keeps the UI from inventing a free model. The
+  descriptor carries input and output modalities, tri-state capabilities
+  (streaming, tools, parallel tools, structured output, reasoning and its
+  advertised levels, prompt caching, vision), every supported protocol,
+  input/output token limits, family/version/description, and
+  `provider_metadata` for fields that do not fit the common schema. A missing
+  entry is `Support::Unknown`, never `Support::Supported`.
+* `discover_models()` returns the cached catalog; `refresh_models()` fetches the
+  live one. The default implementation calls `discover_models()`, so a provider
+  without a separate live source needs no extra code. The core keeps a failed
+  refresh's previous models and reports the error per provider.
 * Emit `Arc<AssistantMessage>` partials that reflect the message so far. The
   runtime forwards them; it never reconstructs provider output.
 * Model policy belongs here: `default_model()` is how a provider expresses "use
@@ -106,6 +120,26 @@ Rules that matter:
 
 The Command Code extension is a full worked example, including three wire
 formats and SSE decoding (`extensions/command-code-provider-no-official/src`).
+
+### Model catalogs
+
+The core is the single source of truth for model metadata. It loads every
+provider's catalog when the harness is built (concurrently, best effort), keeps
+the models with `fetched_at` and the last error, and exposes:
+
+```rust
+fn model_catalog(&self) -> ModelCatalog;                         // synchronous snapshot
+async fn refresh_model_catalog(&self, provider: Option<String>)
+    -> Result<CatalogRefreshReport, HarnessError>;               // live refresh
+```
+
+`ModelCatalog` lists providers with their status (`not_loaded`, `ready`, `stale`,
+`unavailable`) and models; it resolves by `ModelId` or `"provider/model"`, filters
+by provider, protocol, modality or capability, and serializes to JSON. Availability
+is per provider and separate from a model's intrinsic capabilities: an unreachable
+provider does not make its models lose a capability. Duplicate model ids within
+one provider are dropped and counted. Removing or adding a provider is reflected
+on the next snapshot; no frontend keeps its own registry.
 
 ## 3a. Reloading: make the lifecycle idempotent
 
@@ -352,10 +386,19 @@ trait Frontend: Send + Sync {
 `FrontendApi` is the whole surface: `snapshot()`, `subscribe()`,
 `subscribe_with_replay()`, `prompt()`, `continue_run()`, `steer()`,
 `follow_up()`, `abort()`, `wait_for_idle()`, the queue clears and modes,
-`set_model()`, `models()`, `providers()`, `set_thinking_level()`, `credits()`,
-`extension_states()`, `reload_extensions()`, and the interaction half inherited
-from `InteractionHost` (`request_interaction()`, `respond_interaction()`,
-`cancel_interaction()`, `pending_interactions()`).
+`set_model()`, `models()`, `modes()`, `active_mode()`, `set_mode()`,
+`providers()`, `set_thinking_level()`, `credits()`, `extension_states()`,
+`reload_extensions()`, and the interaction half inherited from `InteractionHost`
+(`request_interaction()`, `respond_interaction()`, `cancel_interaction()`,
+`pending_interactions()`).
+
+The three mode methods are the generic half of a security policy: an extension
+contributes named modes through `register_modes()` (Guardrails contributes
+`plan`, `auto` and any mode file), the runtime routes a switch to the provider
+that owns the id, and a frontend only has to render `Mode: <name>` and offer a
+picker — it never learns what the mode means. With no mode provider,
+`modes()` is empty and `set_mode()` fails, which a frontend must treat as
+"unchanged".
 
 Things a frontend must not do, and cannot:
 

@@ -10,6 +10,50 @@ providers. (Sessions, compaction, skills and a session selector are implemented;
 their own limits are in [sessions.md](sessions.md),
 [compaction.md](compaction.md) and [skills.md](skills.md).)
 
+## Providers and model metadata
+
+* **The live catalog publishes less than the descriptor can carry.**
+  `GET /provider/v1/models` returns ids, names, context windows and endpoints;
+  it has no pricing, modalities, reasoning or maximum-output fields today. The
+  descriptor has slots for all of them, but the extension only fills a slot when
+  the API provides evidence. It does **not** guess capabilities from model-id
+  families (the official pi provider does, for `claude-*`/`gpt-*`/`google/*`);
+  absent metadata is `Unknown`, not `Supported`. A model can therefore support
+  tools or vision without the catalog saying so.
+* **Pricing is unavailable, not zero.** Non-free models are `CostClass::Unknown`
+  until the API publishes prices, and the extension refuses to call them unless
+  `CMD_ALLOW_PAID=1`. This is a local cost policy, not an API rule; the live
+  prices are on `commandcode.ai/models`.
+* **`CMD_ALLOW_PAID` does not override a plan restriction.** A 403
+  (`MODEL_NOT_IN_PLAN`, region, content policy) is reported as
+  `PermissionDenied`; retrying or changing the cost gate cannot fix it.
+* **Refresh keeps stale data.** A failed catalog refresh keeps the previous
+  models and marks the provider `stale`; a provider whose *first* load failed is
+  `unavailable` until an explicit refresh or `/reload`. There is no background
+  retry, so a temporarily offline provider does not generate requests forever.
+  A successful refresh does not re-select the running model, because switching
+  models mid-session is a user decision (`/model` or `--model`).
+* **The 32 MiB limit is enforced before the request is sent.** The check covers
+  the serialized JSON body; the message tells the user to drop earlier images or
+  compact the transcript. A body that the upstream rejects for a different
+  reason is still classified from its response.
+* **SystemOne is not implemented.** `/provider/v1/systemone` answers typed
+  decision questions with probabilities, never a chat message, and has no
+  representation in the provider contract. Decision models are absent from the
+  live model list today; a future extension would need a new capability, not a
+  new `ModelInfo` protocol.
+* **The Messages route is conditionally live-tested.** Free models are served on
+  chat/responses; the Messages path was verified live against
+  `deepseek/deepseek-v4.1-flash` (a documented Messages model), not against a
+  Claude model, because those require a higher plan. Thinking parameters are
+  derived from the official provider reference and the Anthropic protocol, not
+  from Command Code's docs: adaptive for newer Claude models, budget form
+  otherwise, sent only when a level is requested. Tool-result images are not
+  encoded for Messages.
+* **External MCP/built-in tools are never claimed.** The Requests encoders send
+  function tools only, matching the official provider; nothing assumes remote
+  MCP or provider-hosted tools exist.
+
 ## Tools
 
 * **One tool: `bash`.** Deliberate. A shell covers reading, searching, editing,

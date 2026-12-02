@@ -102,10 +102,12 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
         "model": request.model.id.model,
         "stream": stream,
         "input": input,
-        "store": false,
     });
     if !instructions.is_empty() {
         payload["instructions"] = json!(instructions);
+    }
+    if let Some(effort) = super::advertised_reasoning_effort(request) {
+        payload["reasoning"] = json!({"effort": effort});
     }
     if !request.tools.is_empty() {
         payload["tools"] = Value::Array(
@@ -118,7 +120,6 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
                         "name": tool.name,
                         "description": tool.description,
                         "parameters": tool.parameters,
-                        "strict": false,
                     })
                 })
                 .collect(),
@@ -135,11 +136,16 @@ struct ResponsesDecoder {
     partial: PartialResponse,
     pending: VecDeque<ProviderEvent>,
     usage: harness_api::Usage,
-    /// Tool calls in progress, keyed by output index.
-    tools: Vec<ResponsesTool>,
+    /// Tool calls in progress, keyed by the response's `output_index`.
+    tools: std::collections::BTreeMap<u64, ResponsesTool>,
+    /// Most recent tool item, used when a delta omits `output_index`.
+    last_tool: Option<u64>,
+    stop: StopReason,
+    terminal: bool,
     finished: bool,
 }
 
+#[derive(Default)]
 struct ResponsesTool {
     call_id: String,
     name: String,
@@ -158,7 +164,10 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
         partial,
         pending,
         usage: harness_api::Usage::default(),
-        tools: Vec::new(),
+        tools: std::collections::BTreeMap::new(),
+        last_tool: None,
+        stop: StopReason::Stop,
+        terminal: false,
         finished: false,
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
@@ -172,7 +181,13 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
             match state.events.next().await {
                 Some(Ok(event)) => state.handle(&event),
                 Some(Err(error)) => state.fail(&error.to_string()),
-                None => state.complete(),
+                None => {
+                    if state.terminal {
+                        state.complete();
+                    } else {
+                        state.fail("the stream ended before a terminal event");
+                    }
+                }
             }
         }
     }))
@@ -181,7 +196,11 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 impl ResponsesDecoder {
     fn handle(&mut self, event: &SseEvent) {
         if event.is_done() {
+            self.terminal = true;
             self.complete();
+            return;
+        }
+        if event.data.trim().is_empty() {
             return;
         }
         let value = match event.json() {
@@ -193,13 +212,16 @@ impl ResponsesDecoder {
         };
         let kind = field_str(&value, "type").unwrap_or(event.event.as_str());
         match kind {
-            "response.reasoning.delta" | "response.reasoning_text.delta" => {
+            "response.reasoning.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta" => {
                 if let Some(delta) = field_str(&value, "delta") {
                     let events = self.partial.thinking(delta);
                     self.pending.extend(events);
                 }
             }
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(delta) = field_str(&value, "delta") {
                     let events = self.partial.text(delta);
                     self.pending.extend(events);
@@ -207,22 +229,22 @@ impl ResponsesDecoder {
             }
             "response.output_item.added" => {
                 if let Some(item) = value.get("item") {
-                    self.track_item(item, false);
+                    self.track_item(&value, item, false);
                 }
             }
             "response.output_item.done" => {
                 if let Some(item) = value.get("item") {
-                    self.track_item(item, true);
+                    self.track_item(&value, item, true);
                 }
             }
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = field_str(&value, "delta") {
-                    self.push_arguments(delta);
+                    self.push_arguments(&value, delta);
                 }
             }
             "response.function_call_arguments.done" => {
                 if let Some(arguments) = field_str(&value, "arguments") {
-                    self.set_arguments(arguments);
+                    self.set_arguments(&value, arguments);
                 }
             }
             "response.completed" => {
@@ -233,87 +255,118 @@ impl ResponsesDecoder {
                 {
                     self.usage = parsed.normalize();
                 }
+                self.terminal = true;
                 self.complete();
             }
-            "response.failed" | "response.incomplete" | "error" => {
+            "response.incomplete" => {
+                let reason = value
+                    .get("response")
+                    .and_then(|response| response.get("incomplete_details"))
+                    .and_then(|details| field_str(details, "reason"));
+                if reason == Some("max_output_tokens") {
+                    self.stop = StopReason::Length;
+                }
+                self.terminal = true;
+                self.complete();
+            }
+            "response.failed" | "error" => {
                 let message = value
                     .get("response")
                     .and_then(|response| response.get("error"))
                     .and_then(|error| field_str(error, "message"))
                     .or_else(|| field_str(&value, "message"))
                     .unwrap_or("the response failed");
+                self.terminal = true;
                 self.fail(message);
             }
             _ => {}
         }
     }
 
-    fn track_item(&mut self, item: &Value, done: bool) {
+    fn output_index(value: &Value, item: &Value) -> Option<u64> {
+        value
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .or_else(|| item.get("output_index").and_then(Value::as_u64))
+    }
+
+    fn track_item(&mut self, value: &Value, item: &Value, done: bool) {
         let item_type = field_str(item, "type").unwrap_or_default();
         if item_type != "function_call" {
             return;
         }
-        let call_id = field_str(item, "call_id")
-            .or_else(|| field_str(item, "id"))
-            .unwrap_or_default()
-            .to_string();
-        let name = field_str(item, "name").unwrap_or_default().to_string();
-        let arguments = field_str(item, "arguments").unwrap_or_default().to_string();
-        let output_index = usize::try_from(
-            item.get("output_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        if let Some(existing) = self.tools.get_mut(output_index) {
-            if !call_id.is_empty() {
-                existing.call_id = call_id;
-            }
-            if !name.is_empty() {
-                existing.name = name;
-            }
-            if !arguments.is_empty() {
-                existing.arguments = arguments;
-            }
-        } else {
-            self.tools.push(ResponsesTool {
-                call_id,
-                name,
-                arguments,
-                done: false,
-            });
+        let index = Self::output_index(value, item)
+            .or(self.last_tool)
+            .unwrap_or_else(|| self.tools.keys().next_back().map_or(0, |last| last + 1));
+        let tool = self.tools.entry(index).or_default();
+        if let Some(call_id) = field_str(item, "call_id").or_else(|| field_str(item, "id"))
+            && !call_id.is_empty()
+        {
+            tool.call_id = call_id.to_string();
         }
-        if done && let Some(tool) = self.tools.get_mut(output_index) {
+        if let Some(name) = field_str(item, "name")
+            && !name.is_empty()
+        {
+            tool.name = name.to_string();
+        }
+        if let Some(arguments) = field_str(item, "arguments")
+            && !arguments.is_empty()
+        {
+            tool.arguments = arguments.to_string();
+        }
+        if done {
             tool.done = true;
         }
+        self.last_tool = Some(index);
     }
 
-    fn push_arguments(&mut self, delta: &str) {
-        if let Some(tool) = self.tools.iter_mut().find(|tool| !tool.done) {
+    fn argument_index(&self, value: &Value) -> Option<u64> {
+        value
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .or(self.last_tool)
+    }
+
+    fn push_arguments(&mut self, value: &Value, delta: &str) {
+        if let Some(index) = self.argument_index(value)
+            && let Some(tool) = self.tools.get_mut(&index)
+        {
             tool.arguments.push_str(delta);
         }
     }
 
-    fn set_arguments(&mut self, arguments: &str) {
-        if let Some(tool) = self.tools.iter_mut().find(|tool| !tool.done) {
+    fn set_arguments(&mut self, value: &Value, arguments: &str) {
+        if let Some(index) = self.argument_index(value)
+            && let Some(tool) = self.tools.get_mut(&index)
+        {
             tool.arguments = arguments.to_string();
         }
     }
 
     fn complete(&mut self) {
+        if self.finished {
+            return;
+        }
+        let had_tools = !self.tools.is_empty();
         self.pending.extend(self.partial.close());
-        for tool in std::mem::take(&mut self.tools) {
+        for tool in std::mem::take(&mut self.tools).into_values() {
             let events = self
                 .partial
                 .add_tool_call(&tool.call_id, &tool.name, &tool.arguments);
             self.pending.extend(events);
         }
-        let event = self.partial.finish(self.usage, StopReason::Stop, None);
+        let stop = match self.stop {
+            StopReason::Length => StopReason::Length,
+            _ if had_tools => StopReason::ToolUse,
+            _ => StopReason::Stop,
+        };
+        let event = self.partial.finish(self.usage, stop, None);
         self.pending.push_back(event);
         self.finished = true;
     }
 
     fn fail(&mut self, message: &str) {
+        self.terminal = true;
         let event = self.partial.fail(message);
         self.pending.push_back(event);
         self.finished = true;
@@ -337,6 +390,7 @@ mod tests {
             pricing: None,
             cost_class: harness_api::CostClass::VerifiedFree,
             base_url: None,
+            ..ModelInfo::default()
         }
     }
 
@@ -493,6 +547,6 @@ mod tests {
         assert_eq!(payload["input"][0]["role"], "user");
         assert_eq!(payload["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(payload["tools"][0]["name"], "get_time");
-        assert_eq!(payload["store"], false);
+        assert!(payload.get("store").is_none(), "no undocumented parameter");
     }
 }

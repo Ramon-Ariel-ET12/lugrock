@@ -160,6 +160,48 @@ pub enum ProviderError {
         /// Explanation from the provider.
         message: String,
     },
+    /// The credentials are valid but the plan, region or content policy refused the request.
+    #[error("permission denied (HTTP {status}): {message}")]
+    PermissionDenied {
+        /// HTTP status code.
+        status: u16,
+        /// Provider error code, when present.
+        code: Option<String>,
+        /// Error message.
+        message: String,
+    },
+    /// The request body or route was invalid; retrying the same request cannot help.
+    #[error("invalid request (HTTP {status}): {message}")]
+    InvalidRequest {
+        /// HTTP status code.
+        status: u16,
+        /// Provider error code, when present.
+        code: Option<String>,
+        /// Error message.
+        message: String,
+    },
+    /// The request body exceeds the provider's documented limit.
+    #[error("request body too large: {message}")]
+    RequestTooLarge {
+        /// Explanation, including the limit when known.
+        message: String,
+    },
+    /// The provider rate-limited the request after the retry budget was spent.
+    #[error("rate limited: {message}")]
+    RateLimited {
+        /// Retry delay the provider asked for, when it sent one.
+        retry_after_ms: Option<u64>,
+        /// Error message.
+        message: String,
+    },
+    /// Zero-data-retention routing was requested and no ZDR upstream can serve it.
+    #[error("zero data retention unavailable: {message}")]
+    ZdrUnavailable {
+        /// Model that was refused, when known.
+        model: Option<String>,
+        /// Error message.
+        message: String,
+    },
     /// The request was rejected or the endpoint failed.
     #[error("HTTP {status}: {message}")]
     Http {
@@ -194,12 +236,27 @@ pub trait Provider: Send + Sync {
     /// Static metadata.
     fn metadata(&self) -> ProviderMetadata;
 
-    /// Fetches the current model catalog. Called at most once per harness
-    /// lifetime, and again only when a caller asks for a refresh.
+    /// Returns the provider's model catalog.
+    ///
+    /// The core reaches a provider through [`Provider::refresh_models`], whose
+    /// default calls this method. Implement this when one discovery is enough; a
+    /// provider with a separate live endpoint implements `refresh_models` and can
+    /// keep this as the cached initial fetch (as the Command Code extension does).
     async fn discover_models(
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<ModelInfo>, ProviderError>;
+
+    /// Fetches the live model catalog, replacing the cached one on success.
+    ///
+    /// The core calls this for the first load and for `refresh_model_catalog`.
+    /// The default rediscovers through [`Provider::discover_models`].
+    async fn refresh_models(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.discover_models(cancel).await
+    }
 
     /// Provider-selected default model, for example a model it verified as free.
     fn default_model(&self) -> Option<ModelId> {

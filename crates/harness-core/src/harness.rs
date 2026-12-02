@@ -7,12 +7,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt as _;
 use harness_api::{
-    AccountCredits, AgentHooks, AgentSnapshot, CancellationReason, CreditsCapability,
-    ExecutionContext, ExtensionConfig, ExtensionError, ExtensionState, Frontend, FrontendApi,
-    FrontendError, HarnessError, HarnessExtension, InteractionHost, InteractionId,
-    InteractionOutcome, InteractionRequest, InteractionResponse, Message, ModelId, ModelInfo,
-    PendingInteraction, QueueMode, RunId, SessionSummary, Subscription, ThinkingLevel, Tool,
-    ToolExecutionMode,
+    AccountCredits, AgentHooks, AgentSnapshot, CancellationReason, CatalogRefreshReport,
+    CreditsCapability, ExecutionContext, ExtensionConfig, ExtensionError, ExtensionState, Frontend,
+    FrontendApi, FrontendError, HarnessError, HarnessExtension, InteractionHost, InteractionId,
+    InteractionOutcome, InteractionRequest, InteractionResponse, Message, ModelCatalog, ModelId,
+    ModelInfo, PendingInteraction, QueueMode, RunId, SessionSummary, Subscription, ThinkingLevel,
+    Tool, ToolExecutionMode,
 };
 use std::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -366,6 +366,11 @@ impl HarnessBuilder {
             agent.set_session_store(store);
         }
         agent.set_policy(policy);
+
+        // Load every provider's catalog before the frontend sees it: a first
+        // snapshot without models is indistinguishable from a provider that
+        // offers none. Failures are per-provider and never block the build.
+        registry.catalog().await;
 
         if let Some(model) = registry.default_model().await {
             tracing::info!(
@@ -827,9 +832,47 @@ impl Harness {
         self.inner.registry.models().await
     }
 
+    /// The provider-agnostic model catalog snapshot (no network request).
+    #[must_use]
+    pub fn model_catalog(&self) -> ModelCatalog {
+        self.inner.registry.snapshot()
+    }
+
+    /// Fetches the live catalog again, for one provider or all of them.
+    ///
+    /// A failed refresh keeps the previously published models and reports the
+    /// failure per provider.
+    pub async fn refresh_model_catalog(
+        &self,
+        provider: Option<String>,
+    ) -> Result<CatalogRefreshReport, HarnessError> {
+        self.inner.registry.refresh(provider.as_deref()).await
+    }
+
     /// Selects a model by id.
     pub async fn set_model(&self, id: ModelId) -> Result<ModelInfo, HarnessError> {
         set_model(&self.inner, id).await
+    }
+
+    /// Every mode the attached extensions offer.
+    #[must_use]
+    pub fn modes(&self) -> Vec<harness_api::ModeInfo> {
+        self.inner.extensions.registrar().mode_list()
+    }
+
+    /// The mode currently in effect, when an extension offers modes.
+    #[must_use]
+    pub fn active_mode(&self) -> Option<harness_api::ModeInfo> {
+        self.inner.extensions.registrar().active_mode()
+    }
+
+    /// Switches the active mode by id.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no extension offers modes, or the id is unknown.
+    pub fn set_mode(&self, id: &str) -> Result<harness_api::ModeInfo, HarnessError> {
+        self.inner.extensions.registrar().set_mode(id)
     }
 
     /// Selects the provider-chosen default model.
@@ -1260,8 +1303,31 @@ impl FrontendApi for AgentHandle {
         set_model(&self.inner, id).await
     }
 
+    fn modes(&self) -> Vec<harness_api::ModeInfo> {
+        self.inner.extensions.registrar().mode_list()
+    }
+
+    fn active_mode(&self) -> Option<harness_api::ModeInfo> {
+        self.inner.extensions.registrar().active_mode()
+    }
+
+    async fn set_mode(&self, id: &str) -> Result<harness_api::ModeInfo, HarnessError> {
+        self.inner.extensions.registrar().set_mode(id)
+    }
+
     async fn models(&self) -> Vec<ModelInfo> {
         self.inner.registry.models().await
+    }
+
+    fn model_catalog(&self) -> ModelCatalog {
+        self.inner.registry.snapshot()
+    }
+
+    async fn refresh_model_catalog(
+        &self,
+        provider: Option<String>,
+    ) -> Result<CatalogRefreshReport, HarnessError> {
+        self.inner.registry.refresh(provider.as_deref()).await
     }
 
     fn providers(&self) -> Vec<harness_api::ProviderMetadata> {

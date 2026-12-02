@@ -161,6 +161,7 @@ prompt()              continue_run()         abort()             wait_for_idle()
 steer()               follow_up()            clear_steering_queue()
 clear_follow_up_queue()  clear_all_queues()  set_steering_mode()  set_follow_up_mode()
 set_model()           models()               providers()          set_thinking_level()
+model_catalog()       refresh_model_catalog()
 credits()             extension_states()
 request_interaction() respond_interaction()  cancel_interaction() pending_interactions()
 ```
@@ -337,7 +338,14 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
 5. **Unavailable is not zero.** `cache_write`, `reasoning`, `cost` and credits are
    optional values end to end, so a provider that publishes no pricing can never
    be displayed as free or as `$0`.
-6. **Transcript is the source of truth for the prompt and tools.** The leading
+6. **The model catalog is core state, not provider state.** Providers publish
+   `ModelInfo` descriptors; the registry caches them per provider with a
+   timestamp, freshness and last error. `FrontendApi::model_catalog()` is a
+   synchronous snapshot any interface renders, and `refresh_model_catalog()`
+   asks one or all providers for a live catalog while keeping the previous one
+   when the refresh fails. Capabilities are tri-state: absent metadata is
+   `Unknown`, never `Supported`.
+7. **Transcript is the source of truth for the prompt and tools.** The leading
    system message carries the prompt and the tool declarations; a changed tool
    loadout is announced in a system message before the next request, as Pi does.
    The loadout is also described to the model in a named prompt section (`tools`):
@@ -346,7 +354,7 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
    it), so a reload updates the guidance instead of stacking a second copy; the
    provider encoders merge sections across the transcript before sending, and the
    frontend-facing `system_prompt` stays the user's text.
-7. **Hooks are optional trait objects.** `prepare_request`, `prepare_next_turn`,
+8. **Hooks are optional trait objects.** `prepare_request`, `prepare_next_turn`,
    `finish_turn`, `before_tool_call`, `after_tool_call` are implemented, because
    they are part of Pi's loop control flow. `convert_to_llm` is not applicable
    (our transcript is always LLM-shaped); context compaction, which Pi leaves to

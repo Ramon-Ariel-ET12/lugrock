@@ -42,6 +42,7 @@ pub struct Registrar {
     skill_providers: Mutex<Vec<Arc<dyn harness_api::SkillProvider>>>,
     commands: Mutex<Vec<Arc<dyn harness_api::Command>>>,
     policies: Mutex<Vec<Arc<dyn harness_api::ToolPolicy>>>,
+    modes: Mutex<Vec<Arc<dyn harness_api::ModeSwitcher>>>,
     capabilities: Mutex<Vec<CapabilityRecord>>,
     active: Mutex<Option<String>>,
 }
@@ -65,6 +66,7 @@ impl Registrar {
             skill_providers: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             policies: Mutex::new(Vec::new()),
+            modes: Mutex::new(Vec::new()),
             capabilities: Mutex::new(Vec::new()),
             active: Mutex::new(None),
         }
@@ -132,6 +134,10 @@ impl Registrar {
                     let id = policy.id().to_string();
                     self.lock_policies().retain(|existing| existing.id() != id);
                 }
+                Capability::Modes(modes) => {
+                    let id = modes.id().to_string();
+                    self.lock_modes().retain(|existing| existing.id() != id);
+                }
                 _ => {}
             }
         }
@@ -166,6 +172,58 @@ impl Registrar {
     #[must_use]
     pub fn policies(&self) -> Vec<Arc<dyn harness_api::ToolPolicy>> {
         self.lock_policies().clone()
+    }
+
+    /// Every registered source of modes, in registration order.
+    #[must_use]
+    pub fn modes(&self) -> Vec<Arc<dyn harness_api::ModeSwitcher>> {
+        self.lock_modes().clone()
+    }
+
+    /// Every mode on offer, in registration order.
+    ///
+    /// Two providers offering the same id is a misconfiguration, not a merge: the
+    /// first one wins and the duplicate is skipped, so a switch by id is
+    /// unambiguous.
+    #[must_use]
+    pub fn mode_list(&self) -> Vec<harness_api::ModeInfo> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut modes = Vec::new();
+        for provider in self.modes() {
+            for mode in provider.modes() {
+                if seen.insert(mode.id.clone()) {
+                    modes.push(mode);
+                }
+            }
+        }
+        modes
+    }
+
+    /// The mode currently in effect, from the first provider that reports one.
+    #[must_use]
+    pub fn active_mode(&self) -> Option<harness_api::ModeInfo> {
+        self.modes().iter().find_map(|provider| provider.active())
+    }
+
+    /// Switches to a mode by id, through the provider that offers it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no provider offers the id, or the provider refuses the switch.
+    pub fn set_mode(&self, id: &str) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+        for provider in self.modes() {
+            if provider.modes().iter().any(|mode| mode.id == id) {
+                return provider.switch(id);
+            }
+        }
+        Err(harness_api::HarnessError::Message(format!(
+            "unknown mode `{id}` (available: {})",
+            self.mode_list()
+                .iter()
+                .map(|mode| mode.id.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
     }
 
     /// Registers a command the harness itself provides, attributed to no
@@ -218,6 +276,12 @@ impl Registrar {
 
     fn lock_policies(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::ToolPolicy>>> {
         self.policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_modes(&self) -> std::sync::MutexGuard<'_, Vec<Arc<dyn harness_api::ModeSwitcher>>> {
+        self.modes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -347,6 +411,27 @@ impl ExtensionRegistrar for Registrar {
         Ok(())
     }
 
+    fn register_modes(
+        &self,
+        modes: std::sync::Arc<dyn harness_api::ModeSwitcher>,
+    ) -> Result<(), ExtensionError> {
+        let extension_id = self.current()?;
+        let id = modes.id().to_string();
+        if id.trim().is_empty() {
+            return Err(ExtensionError::InvalidManifest(
+                "a mode provider needs a non-empty id".into(),
+            ));
+        }
+        if self.lock_modes().iter().any(|existing| existing.id() == id) {
+            return Err(ExtensionError::Registration(format!(
+                "duplicate mode provider id: {id}"
+            )));
+        }
+        self.lock_modes().push(modes.clone());
+        self.record(extension_id, Capability::Modes(modes));
+        Ok(())
+    }
+
     fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
         match capability {
             Capability::Provider(provider) => self.register_provider(provider),
@@ -355,6 +440,7 @@ impl ExtensionRegistrar for Registrar {
             Capability::Skill(provider) => self.register_skill_provider(provider),
             Capability::Command(command) => self.register_command(command),
             Capability::Policy(policy) => self.register_policy(policy),
+            Capability::Modes(modes) => self.register_modes(modes),
             other => Err(ExtensionError::Registration(format!(
                 "capability kind `{}` is not supported yet",
                 other.kind()
@@ -630,6 +716,7 @@ fn capability_detail(capability: &Capability, rollback: bool) -> String {
         Capability::Skill(provider) => format!("{prefix}skills:{}", provider.id()),
         Capability::Command(command) => format!("{prefix}command:{}", command.descriptor().name),
         Capability::Policy(policy) => format!("{prefix}policy:{}", policy.id()),
+        Capability::Modes(modes) => format!("{prefix}modes:{}", modes.id()),
         _ => format!("{prefix}unsupported:{}", capability.kind()),
     }
 }
@@ -732,6 +819,108 @@ mod tests {
             BTreeMap::new(),
         ));
         (host, bus, registrar)
+    }
+
+    /// A mode provider that keeps its choice in memory.
+    struct TestModes {
+        active: Mutex<Option<String>>,
+    }
+
+    impl harness_api::ModeSwitcher for TestModes {
+        fn id(&self) -> &'static str {
+            "test-modes"
+        }
+
+        fn modes(&self) -> Vec<harness_api::ModeInfo> {
+            vec![
+                harness_api::ModeInfo::new("strict", "Strict").described("nothing passes"),
+                harness_api::ModeInfo::new("loose", "Loose").described("everything passes"),
+            ]
+        }
+
+        fn active(&self) -> Option<harness_api::ModeInfo> {
+            let id = self.active.lock().unwrap().clone()?;
+            self.modes().into_iter().find(|mode| mode.id == id)
+        }
+
+        fn switch(&self, id: &str) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+            let mode = self
+                .modes()
+                .into_iter()
+                .find(|mode| mode.id == id)
+                .ok_or_else(|| {
+                    harness_api::HarnessError::Message(format!("unknown mode `{id}`"))
+                })?;
+            *self.active.lock().unwrap() = Some(mode.id.clone());
+            Ok(mode)
+        }
+    }
+
+    struct ModesExt {
+        modes: Arc<TestModes>,
+    }
+
+    #[async_trait::async_trait]
+    impl HarnessExtension for ModesExt {
+        fn manifest(&self) -> ExtensionManifest {
+            ExtensionManifest::new("modes", "Modes", "0.1.0", "test modes")
+                .with_capability(harness_api::CapabilityKind::Modes)
+        }
+
+        async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+            *self.modes.active.lock().unwrap() = Some("strict".into());
+            context.register_modes(self.modes.clone())
+        }
+
+        async fn shutdown(&self) -> Result<(), ExtensionError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn modes_are_routed_through_the_registrar() {
+        let modes = Arc::new(TestModes {
+            active: Mutex::new(None),
+        });
+        let (host, _bus, registrar) = build(vec![Arc::new(ModesExt {
+            modes: modes.clone(),
+        })]);
+        assert!(registrar.mode_list().is_empty(), "nothing before start");
+        assert!(registrar.active_mode().is_none());
+        host.start().await;
+
+        assert_eq!(
+            registrar
+                .mode_list()
+                .iter()
+                .map(|mode| mode.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["strict", "loose"]
+        );
+        assert_eq!(
+            registrar.active_mode().map(|mode| mode.id),
+            Some("strict".to_string()),
+            "the provider's active mode reaches the interface"
+        );
+        let switched = registrar.set_mode("loose").expect("switch");
+        assert_eq!(switched.id, "loose");
+        assert_eq!(switched.description, "everything passes");
+        assert_eq!(
+            registrar.active_mode().map(|mode| mode.id),
+            Some("loose".to_string())
+        );
+        let error = registrar.set_mode("nope").expect_err("unknown");
+        assert!(
+            error.to_string().contains("unknown mode `nope`"),
+            "the message names the id: {error}"
+        );
+        assert_eq!(
+            registrar.active_mode().map(|mode| mode.id),
+            Some("loose".to_string()),
+            "a refused switch leaves the mode alone"
+        );
+
+        host.shutdown().await;
     }
 
     #[tokio::test]

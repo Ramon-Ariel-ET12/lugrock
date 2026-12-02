@@ -2,9 +2,11 @@
 //!
 //! Two envelopes exist in the wild: the route-level OpenAI/Anthropic shapes and
 //! a gateway shape (`{"success":false,"error":{code,status,message,docs}}`).
-//! Both are parsed here, and mapped onto [`ProviderError`] by the provider.
+//! Both are parsed here and mapped onto the classified [`ProviderError`]
+//! variants by [`from_response`].
 
 use harness_api::ProviderError;
+
 /// A parsed error body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ErrorBody {
@@ -59,16 +61,50 @@ fn excerpt(body: &str) -> String {
     trimmed.to_string()
 }
 
-/// Maps a failed response onto a provider error.
+/// True for statuses the documented API says to retry with backoff.
+///
+/// A rate limit and the upstream-availability answers (502/503) are raised
+/// before the request is billed; a 5xx is the same class of transient failure.
+/// A 4xx describing the request itself is never retried.
+#[must_use]
+pub fn retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504) || (500..600).contains(&status)
+}
+
+/// Maps a failed response onto a classified provider error.
 #[must_use]
 pub fn from_response(status: u16, body: &str) -> ProviderError {
     let parsed = parse_error_body(body);
     match status {
-        401 | 403 if parsed.code.as_deref() == Some("authentication_error") || status == 401 => {
-            ProviderError::Auth {
+        401 => ProviderError::Auth {
+            message: parsed.message,
+        },
+        403 => ProviderError::PermissionDenied {
+            status,
+            code: parsed.code,
+            message: parsed.message,
+        },
+        422 if parsed.code.as_deref() == Some("cmd_zdr_no_providers") => {
+            ProviderError::ZdrUnavailable {
+                model: None,
                 message: parsed.message,
             }
         }
+        400 | 422 => ProviderError::InvalidRequest {
+            status,
+            code: parsed.code,
+            message: parsed.message,
+        },
+        413 => ProviderError::RequestTooLarge {
+            message: format!(
+                "{} (the documented limit is 32 MiB; drop earlier images or compact the transcript)",
+                parsed.message
+            ),
+        },
+        429 => ProviderError::RateLimited {
+            retry_after_ms: None,
+            message: parsed.message,
+        },
         _ => ProviderError::Http {
             status,
             message: parsed.message,
@@ -113,26 +149,67 @@ mod tests {
     }
 
     #[test]
-    fn maps_401_to_authentication_failure() {
-        let error = from_response(
-            401,
-            r#"{"success":false,"error":{"code":"UNAUTHORIZED","message":"nope"}}"#,
-        );
-        assert!(matches!(error, ProviderError::Auth { .. }));
+    fn classifies_the_documented_statuses() {
+        assert!(matches!(
+            from_response(401, r#"{"error":{"message":"nope"}}"#),
+            ProviderError::Auth { .. }
+        ));
+        assert!(matches!(
+            from_response(
+                403,
+                r#"{"error":{"code":"upgrade_required","message":"add credits"}}"#
+            ),
+            ProviderError::PermissionDenied {
+                status: 403,
+                code: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            from_response(
+                400,
+                r#"{"error":{"code":"invalid_request_error","message":"wrong route"}}"#
+            ),
+            ProviderError::InvalidRequest { status: 400, .. }
+        ));
+        assert!(matches!(
+            from_response(413, r#"{"error":{"message":"request too large"}}"#),
+            ProviderError::RequestTooLarge { .. }
+        ));
+        assert!(matches!(
+            from_response(429, r#"{"error":{"message":"slow down"}}"#),
+            ProviderError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            from_response(
+                503,
+                r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#
+            ),
+            ProviderError::Http { status: 503, .. }
+        ));
     }
 
     #[test]
-    fn keeps_zdr_refusal_as_http_error_with_code() {
+    fn keeps_zdr_refusal_as_its_own_error_with_its_code() {
         let error = from_response(
             422,
             r#"{"error":{"message":"This model has no zero-data-retention upstream.","type":"invalid_request_error","code":"cmd_zdr_no_providers"}}"#,
         );
         match error {
-            ProviderError::Http { status, code, .. } => {
-                assert_eq!(status, 422);
-                assert_eq!(code.as_deref(), Some("cmd_zdr_no_providers"));
+            ProviderError::ZdrUnavailable { message, .. } => {
+                assert!(message.contains("zero-data-retention"));
             }
-            other => panic!("expected an HTTP error, got {other:?}"),
+            other => panic!("expected a ZDR error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_transient_statuses_are_retried() {
+        for status in [429, 500, 502, 503, 504] {
+            assert!(retryable_status(status), "{status} should retry");
+        }
+        for status in [400, 401, 403, 413, 422] {
+            assert!(!retryable_status(status), "{status} must not retry");
         }
     }
 }

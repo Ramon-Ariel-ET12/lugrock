@@ -36,6 +36,7 @@ pub fn model(id: &str) -> ModelInfo {
         pricing: None,
         cost_class: CostClass::VerifiedFree,
         base_url: None,
+        ..ModelInfo::default()
     }
 }
 
@@ -43,12 +44,7 @@ pub fn model(id: &str) -> ModelInfo {
 #[must_use]
 pub fn priced_model(id: &str) -> ModelInfo {
     let mut model = model(id);
-    model.pricing = Some(harness_api::ModelPricing {
-        input_per_mtok: 1.0,
-        output_per_mtok: 2.0,
-        cache_read_per_mtok: 0.0,
-        cache_write_per_mtok: 0.0,
-    });
+    model.pricing = Some(harness_api::ModelPricing::per_mtok_usd(1.0, 2.0, 0.0, 0.0));
     model.cost_class = CostClass::Priced;
     model
 }

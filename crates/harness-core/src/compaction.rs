@@ -385,6 +385,7 @@ mod tests {
             pricing: None,
             cost_class: harness_api::CostClass::Unknown,
             base_url: None,
+            ..ModelInfo::default()
         }
     }
 

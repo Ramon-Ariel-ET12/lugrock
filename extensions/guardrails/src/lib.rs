@@ -9,6 +9,9 @@
 //!   applies the kernel boundary the policy computed;
 //! * a **`/guardrails` command** to inspect the policy, switch modes and explain
 //!   what a command would do;
+//! * the **modes** themselves (`CapabilityKind::Modes`): the interface shows the
+//!   active one in its footer, cycles them with shift+tab and offers a picker,
+//!   without knowing the security policy exists;
 //! * an optional **redaction hook** for tool output, which the composition layer
 //!   installs through the ordinary `afterToolCall` hook.
 //!
@@ -114,6 +117,66 @@ impl GuardrailsExtension {
     }
 }
 
+/// The security modes, as the generic mode contract sees them.
+///
+/// The extension keeps owning what a mode *means*; this adapter only says which
+/// modes exist, which one is active and how to switch, which is all a frontend
+/// needs to render `Mode: plan` and a picker.
+pub struct SecurityModes {
+    guardrails: Arc<Guardrails>,
+}
+
+impl SecurityModes {
+    /// Exposes one policy's modes.
+    #[must_use]
+    pub fn new(guardrails: Arc<Guardrails>) -> Self {
+        Self { guardrails }
+    }
+}
+
+impl std::fmt::Debug for SecurityModes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityModes")
+            .field("active", &self.guardrails.mode_name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl harness_api::ModeSwitcher for SecurityModes {
+    fn id(&self) -> &'static str {
+        "guardrails"
+    }
+
+    fn modes(&self) -> Vec<harness_api::ModeInfo> {
+        self.guardrails
+            .report()
+            .modes
+            .iter()
+            .map(mode_info)
+            .collect()
+    }
+
+    fn active(&self) -> Option<harness_api::ModeInfo> {
+        self.guardrails.report().mode.as_ref().map(mode_info)
+    }
+
+    fn switch(&self, id: &str) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+        self.guardrails
+            .switch_mode(id)
+            .map_err(|error| harness_api::HarnessError::Message(format!("guardrails: {error}")))?;
+        self.active().ok_or_else(|| {
+            harness_api::HarnessError::Message(format!(
+                "guardrails: `{id}` was applied but no mode is active"
+            ))
+        })
+    }
+}
+
+fn mode_info(mode: &crate::modes::Mode) -> harness_api::ModeInfo {
+    harness_api::ModeInfo::new(mode.name.clone(), mode.title.clone())
+        .described(mode.description.clone())
+}
+
 #[async_trait]
 impl HarnessExtension for GuardrailsExtension {
     fn manifest(&self) -> ExtensionManifest {
@@ -128,6 +191,7 @@ impl HarnessExtension for GuardrailsExtension {
         .with_capability(CapabilityKind::Policy)
         .with_capability(CapabilityKind::Tools)
         .with_capability(CapabilityKind::Commands)
+        .with_capability(CapabilityKind::Modes)
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -144,6 +208,7 @@ impl HarnessExtension for GuardrailsExtension {
         context.register_policy(self.guardrails.clone())?;
         context.register_tool(Arc::new(BashTool::new(BashConfig::from_env())))?;
         context.register_command(Arc::new(GuardrailsCommand::new(self.guardrails.clone())))?;
+        context.register_modes(Arc::new(SecurityModes::new(self.guardrails.clone())))?;
         Ok(())
     }
 }
@@ -160,6 +225,7 @@ mod tests {
         policies: Mutex<Vec<Arc<dyn ToolPolicy>>>,
         tools: Mutex<Vec<Arc<dyn Tool>>>,
         commands: Mutex<Vec<Arc<dyn harness_api::Command>>>,
+        modes: Mutex<Vec<Arc<dyn harness_api::ModeSwitcher>>>,
     }
 
     impl ExtensionRegistrar for Recorder {
@@ -195,11 +261,20 @@ mod tests {
             Ok(())
         }
 
+        fn register_modes(
+            &self,
+            modes: Arc<dyn harness_api::ModeSwitcher>,
+        ) -> Result<(), ExtensionError> {
+            self.modes.lock().expect("lock").push(modes);
+            Ok(())
+        }
+
         fn register_capability(&self, capability: Capability) -> Result<(), ExtensionError> {
             match capability {
                 Capability::Policy(policy) => self.register_policy(policy),
                 Capability::Tool(tool) => self.register_tool(tool),
                 Capability::Command(command) => self.register_command(command),
+                Capability::Modes(modes) => self.register_modes(modes),
                 other => panic!("unexpected capability: {other:?}"),
             }
         }
@@ -225,6 +300,7 @@ mod tests {
         assert!(manifest.capabilities.contains(&CapabilityKind::Policy));
         assert!(manifest.capabilities.contains(&CapabilityKind::Tools));
         assert!(manifest.capabilities.contains(&CapabilityKind::Commands));
+        assert!(manifest.capabilities.contains(&CapabilityKind::Modes));
     }
 
     #[tokio::test]
@@ -248,6 +324,27 @@ mod tests {
             let tools = registrar.tools.lock().expect("lock");
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].descriptor().name, "bash");
+        }
+        {
+            let modes = registrar.modes.lock().expect("lock");
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].id(), "guardrails");
+            assert!(
+                modes[0].modes().iter().any(|mode| mode.id == "plan"),
+                "the built-in modes are on offer"
+            );
+            assert_eq!(
+                modes[0].active().map(|mode| mode.id),
+                Some("auto".to_string()),
+                "the built-in default is active"
+            );
+            assert_eq!(
+                modes[0].switch("plan").expect("switch").id,
+                "plan",
+                "switching through the contract works"
+            );
+            assert!(modes[0].switch("nope").is_err(), "an unknown mode refuses");
+            modes[0].switch("auto").expect("back to auto");
         }
         {
             let commands = registrar.commands.lock().expect("lock");

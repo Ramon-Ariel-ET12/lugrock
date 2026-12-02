@@ -258,6 +258,12 @@ pub struct AppState {
     pub providers: BTreeMap<String, String>,
     /// Interaction requests waiting for an answer, and the one presented.
     pub interactions: interaction::Queue,
+    /// The mode in effect, when an extension offers modes (Guardrails does).
+    ///
+    /// Kept beside the snapshot because it is read through the mode contract, not
+    /// derived from agent state: the surface that renders it and the key that
+    /// cycles it both stay extension-agnostic.
+    pub mode: Option<harness_api::ModeInfo>,
     /// Channel a spawned command reports on. `None` runs commands inline, which
     /// is what a unit test that drives keys directly wants.
     pub command_sink: Option<tokio::sync::mpsc::UnboundedSender<CommandReport>>,
@@ -303,6 +309,7 @@ impl AppState {
             completion: None,
             providers: BTreeMap::new(),
             interactions: interaction::Queue::new(),
+            mode: None,
             command_sink: None,
             api: None,
             run_started: run_id.as_ref().map(|_| Instant::now()),

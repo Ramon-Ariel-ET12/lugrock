@@ -248,7 +248,11 @@ a tool decision:
 
 ```bash
 /model                     # single choice over the provider catalogs; type to search
+/mode                      # single choice over the modes (plan, auto, …)
 ```
+
+The mode is shown in the footer and **`Shift+Tab`** cycles it, so the security
+profile is one keystroke away without opening anything.
 
 Models are grouped under a provider heading and the list has a search line, so a
 large catalog stays navigable: type to filter (label, id, description or the

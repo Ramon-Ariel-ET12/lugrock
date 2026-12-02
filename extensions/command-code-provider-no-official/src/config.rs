@@ -21,6 +21,10 @@ pub const PROVIDER_ID: &str = "command-code";
 pub const PROVIDER_NAME: &str = "Command Code";
 /// Header that enforces zero data retention.
 pub const ZDR_HEADER: &str = "x-cmd-zdr";
+/// Documented request body limit (32 MiB, the same as Anthropic's API).
+pub const MAX_REQUEST_BODY_BYTES: usize = 33_554_432;
+/// Anthropic API version header value sent on the Messages route.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Resolved configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,11 @@ pub struct Config {
     pub model: Option<String>,
     /// Explicit opt-in for a model that is not verifiably free.
     pub allow_paid: bool,
+    /// Largest request body the extension will send.
+    ///
+    /// The documented limit is 32 MiB. It is a field (not only a constant) so a
+    /// test can exercise the refusal without allocating 32 MiB.
+    pub body_limit_bytes: usize,
 }
 
 impl Config {
@@ -72,6 +81,7 @@ impl Config {
             anthropic_base: format!("{api_base}/provider"),
             model: read("CMD_MODEL"),
             allow_paid: read("CMD_ALLOW_PAID").as_deref() == Some("1"),
+            body_limit_bytes: MAX_REQUEST_BODY_BYTES,
         })
     }
 
@@ -88,6 +98,7 @@ impl Config {
             anthropic_base: format!("{api_base}/provider"),
             model: None,
             allow_paid: false,
+            body_limit_bytes: MAX_REQUEST_BODY_BYTES,
         }
     }
 

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::{CatalogRefreshReport, ModelCatalog};
 use crate::error::HarnessError;
 use crate::events::{AgentSnapshot, ExtensionEventKind, Subscription};
 use crate::ids::RunId;
@@ -43,6 +44,8 @@ pub enum CapabilityKind {
     /// Tool-call policies: the mandatory security gateway every tool call
     /// passes before it executes.
     Policy,
+    /// Named operating profiles an interface can show and switch.
+    Modes,
     /// Persistence backends (reserved).
     Storage,
     /// Context providers (reserved).
@@ -62,6 +65,7 @@ impl fmt::Display for CapabilityKind {
             Self::Skills => "skills",
             Self::Commands => "commands",
             Self::Policy => "policy",
+            Self::Modes => "modes",
             Self::Storage => "storage",
             Self::Context => "context",
             Self::Middleware => "middleware",
@@ -255,6 +259,8 @@ pub enum Capability {
     Command(Arc<dyn crate::commands::Command>),
     /// A tool-call policy, consulted for every tool invocation.
     Policy(Arc<dyn crate::policy::ToolPolicy>),
+    /// Named operating profiles an interface can show and switch.
+    Modes(Arc<dyn crate::modes::ModeSwitcher>),
 }
 
 impl fmt::Debug for Capability {
@@ -278,6 +284,7 @@ impl fmt::Debug for Capability {
                 .field(&command.descriptor().name)
                 .finish(),
             Self::Policy(policy) => f.debug_tuple("Policy").field(&policy.id()).finish(),
+            Self::Modes(modes) => f.debug_tuple("Modes").field(&modes.id()).finish(),
         }
     }
 }
@@ -293,6 +300,7 @@ impl Capability {
             Self::Skill(_) => CapabilityKind::Skills,
             Self::Command(_) => CapabilityKind::Commands,
             Self::Policy(_) => CapabilityKind::Policy,
+            Self::Modes(_) => CapabilityKind::Modes,
         }
     }
 }
@@ -356,6 +364,19 @@ pub trait ExtensionRegistrar: Send + Sync {
         Err(ExtensionError::Registration(format!(
             "this registrar does not accept policies (`{}`)",
             policy.id()
+        )))
+    }
+    /// Registers a source of modes.
+    ///
+    /// Defaults to rejecting, so a registrar that hosts only providers never
+    /// has to mention modes.
+    fn register_modes(
+        &self,
+        modes: Arc<dyn crate::modes::ModeSwitcher>,
+    ) -> Result<(), ExtensionError> {
+        Err(ExtensionError::Registration(format!(
+            "this registrar does not accept modes (`{}`)",
+            modes.id()
         )))
     }
     /// Registers any capability.
@@ -440,6 +461,14 @@ impl ExtensionContext {
         policy: Arc<dyn crate::policy::ToolPolicy>,
     ) -> Result<(), ExtensionError> {
         self.registrar.register_policy(policy)
+    }
+
+    /// Registers a source of modes an interface can show and switch.
+    pub fn register_modes(
+        &self,
+        modes: Arc<dyn crate::modes::ModeSwitcher>,
+    ) -> Result<(), ExtensionError> {
+        self.registrar.register_modes(modes)
     }
 
     /// Registers any other capability.
@@ -596,6 +625,56 @@ pub trait FrontendApi: crate::interaction::InteractionHost {
 
     /// Every model every registered provider offers.
     async fn models(&self) -> Vec<ModelInfo>;
+
+    /// Every mode the attached extensions offer, in registration order.
+    ///
+    /// Defaults to none, so a runtime with no mode provider simply has no mode:
+    /// the interface shows nothing and the key that would switch one does
+    /// nothing, instead of inventing a mode of its own.
+    fn modes(&self) -> Vec<crate::modes::ModeInfo> {
+        Vec::new()
+    }
+
+    /// The mode currently in effect, when a provider reports one.
+    fn active_mode(&self) -> Option<crate::modes::ModeInfo> {
+        None
+    }
+
+    /// Switches the active mode by id.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing offers modes or the id is unknown; the caller must
+    /// treat a failure as "unchanged", never as "applied".
+    async fn set_mode(&self, _id: &str) -> Result<crate::modes::ModeInfo, HarnessError> {
+        Err(HarnessError::Message(
+            "no extension offers modes in this runtime".to_string(),
+        ))
+    }
+
+    /// The provider-agnostic model catalog snapshot.
+    ///
+    /// Synchronous on purpose: a frontend renders from the catalog the core
+    /// already holds, and asks for [`FrontendApi::refresh_model_catalog`] when it
+    /// wants the providers to publish a newer one. The snapshot carries each
+    /// provider's freshness and last error, so stale data is never presented as
+    /// current.
+    fn model_catalog(&self) -> ModelCatalog {
+        ModelCatalog::default()
+    }
+
+    /// Fetches the live catalog again, for one provider or all of them.
+    ///
+    /// A failed refresh keeps the previously published models and reports the
+    /// failure; it never empties a catalog that was usable before.
+    async fn refresh_model_catalog(
+        &self,
+        _provider: Option<String>,
+    ) -> Result<CatalogRefreshReport, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot refresh the model catalog".to_string(),
+        ))
+    }
 
     /// Metadata of every registered provider, for interfaces that show a
     /// display name rather than the provider id.

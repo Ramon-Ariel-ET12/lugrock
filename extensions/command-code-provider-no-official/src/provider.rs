@@ -1,13 +1,14 @@
-//! The provider implementation: catalog validation, request dispatch, and
+//! The provider implementation: catalog state, request dispatch, and
 //! normalisation of the three wire formats into provider events.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::RwLock;
 
 use async_trait::async_trait;
 use harness_api::{
     AccountCredits, AssistantMessage, CompletionRequest, CostClass, CreditsCapability,
     ExtensionError, ModelId, ModelInfo, Provider, ProviderError, ProviderMetadata, ProviderStream,
+    Timestamp, now_millis,
 };
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
@@ -15,9 +16,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    CatalogModel, RawCatalog, Route, index, parse_catalog, provider_metadata, verified_free,
+    CatalogModel, ParsedCatalog, RawCatalog, Route, index, parse_catalog, provider_metadata,
+    verified_free,
 };
-use crate::config::Config;
+use crate::config::{ANTHROPIC_VERSION, Config};
 use crate::protocol::{chat, messages, open_sse, responses};
 
 /// Extension version reported by provider metadata.
@@ -26,19 +28,35 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Seconds allowed for the catalog request.
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A Command Code provider with a catalog loaded at startup.
+/// Longest delay a `Retry-After` header may impose inside one request.
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cached catalog state, replaced atomically after a successful refresh.
+#[derive(Debug, Default)]
+struct CatalogState {
+    models: Vec<ModelInfo>,
+    index: BTreeMap<String, CatalogModel>,
+    fetched_at: Option<Timestamp>,
+    loaded: bool,
+}
+
+/// A Command Code provider with a catalog loaded at startup and refreshable.
 pub struct CommandCodeProvider {
     config: Config,
     client: Client,
-    models: Vec<ModelInfo>,
-    index: BTreeMap<String, CatalogModel>,
+    catalog_client: Client,
+    state: RwLock<CatalogState>,
+    refresh_lock: tokio::sync::Mutex<()>,
     default_model: Option<ModelId>,
 }
 
 impl std::fmt::Debug for CommandCodeProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandCodeProvider")
-            .field("models", &self.models.len())
+            .field(
+                "models",
+                &self.cached_models().map_or(0, |models| models.len()),
+            )
             .field("default_model", &self.default_model)
             .finish_non_exhaustive()
     }
@@ -48,10 +66,7 @@ impl CommandCodeProvider {
     /// Wraps a prepared catalog.
     #[must_use]
     pub fn new(config: Config, catalog: &[CatalogModel], default_model: Option<ModelId>) -> Self {
-        let models = catalog
-            .iter()
-            .map(|model| model.info.clone())
-            .collect::<Vec<_>>();
+        let state = state_from(catalog);
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
@@ -59,8 +74,26 @@ impl CommandCodeProvider {
         Self {
             config,
             client,
-            models,
-            index: index(catalog),
+            catalog_client: Client::new(),
+            state: RwLock::new(state),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            default_model,
+        }
+    }
+
+    fn with_state(
+        config: Config,
+        client: Client,
+        catalog_client: Client,
+        state: CatalogState,
+        default_model: Option<ModelId>,
+    ) -> Self {
+        Self {
+            config,
+            client,
+            catalog_client,
+            state: RwLock::new(state),
+            refresh_lock: tokio::sync::Mutex::new(()),
             default_model,
         }
     }
@@ -72,36 +105,105 @@ impl CommandCodeProvider {
     /// caller did not opt in with `CMD_ALLOW_PAID=1`.
     pub async fn load(config: Config) -> Result<Self, ExtensionError> {
         let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|error| ExtensionError::initialize(format!("http client: {error}")))?;
+        let catalog_client = Client::builder()
             .timeout(CATALOG_TIMEOUT)
             .build()
             .map_err(|error| ExtensionError::initialize(format!("http client: {error}")))?;
-        let raw = fetch_catalog(&client, &config).await?;
-        let (catalog, skipped) = parse_catalog(&raw, &config.openai_base, &config.anthropic_base);
-        if !skipped.is_empty() {
-            tracing::debug!(
-                skipped = %skipped.join(", "),
-                "models without a supported endpoint were ignored"
-            );
-        }
-        if catalog.is_empty() {
+        let cancel = CancellationToken::new();
+        let raw = fetch_catalog(&catalog_client, &config, &cancel)
+            .await
+            .map_err(|error| ExtensionError::initialize(error.to_string()))?;
+        let parsed = parse_catalog(&raw, &config.openai_base, &config.anthropic_base);
+        log_parse(&parsed);
+        if parsed.models.is_empty() {
             return Err(ExtensionError::initialize(
                 "the Command Code catalog returned no model with a supported endpoint",
             ));
         }
-        let default_model = select_model(&catalog, config.model.as_deref(), config.allow_paid)?;
-        Ok(Self::new(config, &catalog, default_model))
+        let default_model =
+            select_model(&parsed.models, config.model.as_deref(), config.allow_paid)?;
+        Ok(Self::with_state(
+            config,
+            client,
+            catalog_client,
+            state_from(&parsed.models),
+            default_model,
+        ))
     }
 
-    /// Catalog loaded at startup.
+    /// Models of the current cached catalog.
     #[must_use]
-    pub fn catalog(&self) -> &[ModelInfo] {
-        &self.models
+    pub fn catalog(&self) -> Vec<ModelInfo> {
+        self.cached_models().unwrap_or_default()
+    }
+
+    /// Catalog entries with their routes, for diagnostics.
+    #[must_use]
+    pub fn routes(&self) -> BTreeMap<String, Route> {
+        self.read()
+            .index
+            .iter()
+            .map(|(id, model)| (id.clone(), model.route))
+            .collect()
+    }
+
+    /// When the catalog was last refreshed successfully.
+    #[must_use]
+    pub fn fetched_at(&self) -> Option<Timestamp> {
+        self.read().fetched_at
     }
 
     /// The model selected for this provider.
     #[must_use]
     pub fn selected_model(&self) -> Option<&ModelId> {
         self.default_model.as_ref()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, CatalogState> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, CatalogState> {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_models(&self) -> Option<Vec<ModelInfo>> {
+        let state = self.read();
+        state.loaded.then(|| state.models.clone())
+    }
+
+    /// Fetches the live catalog and replaces the cached one only on success.
+    async fn refresh_catalog(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        let _guard = self.refresh_lock.lock().await;
+        let raw = fetch_catalog(&self.catalog_client, &self.config, &cancel).await?;
+        let parsed = parse_catalog(&raw, &self.config.openai_base, &self.config.anthropic_base);
+        log_parse(&parsed);
+        if parsed.models.is_empty() {
+            return Err(ProviderError::Protocol(
+                "the Command Code catalog returned no model with a supported endpoint".to_string(),
+            ));
+        }
+        let models = parsed
+            .models
+            .iter()
+            .map(|model| model.info.clone())
+            .collect::<Vec<_>>();
+        let mut state = self.write();
+        state.index = index(&parsed.models);
+        state.models.clone_from(&models);
+        state.fetched_at = Some(now_millis());
+        state.loaded = true;
+        Ok(models)
     }
 
     fn endpoint(&self, route: Route) -> String {
@@ -117,9 +219,11 @@ impl CommandCodeProvider {
         let mut builder = self
             .client
             .post(self.endpoint(route))
-            .header("x-cmd-source", "own-harness")
             .bearer_auth(&self.config.api_key)
             .json(body);
+        if route == Route::Messages {
+            builder = builder.header("anthropic-version", ANTHROPIC_VERSION);
+        }
         if let Some((header, value)) = self.config.zdr_header() {
             builder = builder.header(header, value);
         }
@@ -143,6 +247,30 @@ impl CommandCodeProvider {
     }
 }
 
+fn state_from(catalog: &[CatalogModel]) -> CatalogState {
+    CatalogState {
+        models: catalog.iter().map(|model| model.info.clone()).collect(),
+        index: index(catalog),
+        fetched_at: Some(now_millis()),
+        loaded: true,
+    }
+}
+
+fn log_parse(parsed: &ParsedCatalog) {
+    if !parsed.skipped.is_empty() {
+        tracing::debug!(
+            skipped = %parsed.skipped.join(", "),
+            "models without a supported endpoint were ignored"
+        );
+    }
+    if !parsed.duplicates.is_empty() {
+        tracing::warn!(
+            duplicates = %parsed.duplicates.join(", "),
+            "the catalog repeated a model id; the first entry was kept"
+        );
+    }
+}
+
 #[async_trait]
 impl Provider for CommandCodeProvider {
     fn metadata(&self) -> ProviderMetadata {
@@ -151,9 +279,19 @@ impl Provider for CommandCodeProvider {
 
     async fn discover_models(
         &self,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(self.models.clone())
+        match self.cached_models() {
+            Some(models) => Ok(models),
+            None => self.refresh_catalog(cancel).await,
+        }
+    }
+
+    async fn refresh_models(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.refresh_catalog(cancel).await
     }
 
     fn default_model(&self) -> Option<ModelId> {
@@ -171,13 +309,17 @@ impl Provider for CommandCodeProvider {
                 request.model.api_format
             ))
         })?;
-        let Some(entry) = self.index.get(&request.model.id.model) else {
+        let entry = {
+            let state = self.read();
+            state.index.get(&request.model.id.model).cloned()
+        };
+        let Some(entry) = entry else {
             return Err(ProviderError::UnsupportedModel {
                 model: request.model.id.model.clone(),
                 message: "model is not in the current Command Code catalog".to_string(),
             });
         };
-        if !route.served_by(&entry.endpoints) {
+        if !entry.serves(route) {
             let served = entry
                 .endpoints
                 .iter()
@@ -200,14 +342,20 @@ impl Provider for CommandCodeProvider {
             Route::Responses => responses::body(&request, true),
             Route::Messages => messages::body(&request, true),
         };
-        let builder = self.request(route, &body);
-        let events = open_sse(builder, &cancel)
-            .await
-            .map_err(|error| match error {
-                ProviderError::Protocol(message) => ProviderError::Protocol(message),
-                other => other,
-            })?;
+        let bytes = serde_json::to_vec(&body).map_err(|error| {
+            ProviderError::Other(format!("could not serialize request: {error}"))
+        })?;
+        if bytes.len() > self.config.body_limit_bytes {
+            return Err(ProviderError::RequestTooLarge {
+                message: format!(
+                    "the serialized request is {} bytes, over the {} byte limit; drop earlier images or compact the transcript",
+                    bytes.len(),
+                    self.config.body_limit_bytes
+                ),
+            });
+        }
 
+        let events = open_sse(|| self.request(route, &body), &cancel).await?;
         let template = message_template(&request);
         Ok(match route {
             Route::ChatCompletions => chat::stream(events, template),
@@ -245,33 +393,48 @@ enum CatalogBody {
 }
 
 /// Fetches and parses the catalog endpoint.
-pub async fn fetch_catalog(client: &Client, config: &Config) -> Result<RawCatalog, ExtensionError> {
-    let response = client
-        .get(&config.models_url)
-        .bearer_auth(&config.api_key)
-        .send()
-        .await
-        .map_err(|error| {
-            ExtensionError::initialize(format!(
-                "could not reach the Command Code catalog at {}: {error}",
-                config.models_url
-            ))
-        })?;
+pub async fn fetch_catalog(
+    client: &Client,
+    config: &Config,
+    cancel: &CancellationToken,
+) -> Result<RawCatalog, ProviderError> {
+    let request = client.get(&config.models_url).bearer_auth(&config.api_key);
+    let response = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        response = request.send() => {
+            response.map_err(|error| ProviderError::Transport(error.to_string()))?
+        }
+    };
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        body = response.text() => body.unwrap_or_default(),
+    };
     if !status.is_success() {
-        return Err(ExtensionError::initialize(format!(
-            "the Command Code catalog answered HTTP {status}: {}",
-            crate::error::parse_error_body(&body).message
-        )));
+        return Err(crate::error::from_response(status.as_u16(), &body));
     }
     match serde_json::from_str::<CatalogBody>(&body) {
         Ok(CatalogBody::Envelope(catalog)) => Ok(catalog),
         Ok(CatalogBody::Bare(models)) => Ok(RawCatalog { data: models }),
-        Err(error) => Err(ExtensionError::initialize(format!(
+        Err(error) => Err(ProviderError::Protocol(format!(
             "the Command Code catalog is not valid JSON: {error}"
         ))),
     }
+}
+
+/// Longest a retry may wait, including a `Retry-After` hint.
+#[must_use]
+pub fn retry_delay(
+    attempt: usize,
+    retry_after: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let backoff = match attempt {
+        0 => std::time::Duration::from_millis(250),
+        _ => std::time::Duration::from_millis(750),
+    };
+    retry_after.map_or(backoff, |after| after.min(MAX_RETRY_AFTER))
 }
 
 /// Chooses the model for this provider.
@@ -335,7 +498,7 @@ pub fn validate_model(catalog: &[CatalogModel], model: &ModelInfo) -> Result<Rou
 }
 
 /// Shared handle type used by the extension.
-pub type SharedProvider = Arc<dyn Provider>;
+pub type SharedProvider = std::sync::Arc<dyn Provider>;
 
 #[cfg(test)]
 mod tests {
@@ -449,5 +612,18 @@ mod tests {
             CatalogBody::Bare(models) => assert_eq!(models.len(), 1),
             CatalogBody::Envelope(_) => panic!("expected a bare array"),
         }
+    }
+
+    #[test]
+    fn retry_delay_uses_the_hint_but_stays_bounded() {
+        assert_eq!(retry_delay(0, None), std::time::Duration::from_millis(250));
+        assert_eq!(
+            retry_delay(2, Some(std::time::Duration::from_secs(60))),
+            MAX_RETRY_AFTER
+        );
+        assert_eq!(
+            retry_delay(1, Some(std::time::Duration::from_millis(10))),
+            std::time::Duration::from_millis(10)
+        );
     }
 }

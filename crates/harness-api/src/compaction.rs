@@ -341,7 +341,12 @@ pub fn is_context_overflow(error: &ProviderError) -> bool {
                 || code.as_deref().is_some_and(is_context_overflow_text)
                 || is_context_overflow_text(message)
         }
-        ProviderError::UnsupportedModel { message, .. } => is_context_overflow_text(message),
+        ProviderError::RequestTooLarge { .. } => true,
+        ProviderError::UnsupportedModel { message, .. }
+        | ProviderError::PermissionDenied { message, .. }
+        | ProviderError::InvalidRequest { message, .. }
+        | ProviderError::RateLimited { message, .. }
+        | ProviderError::ZdrUnavailable { message, .. } => is_context_overflow_text(message),
         ProviderError::Other(message) | ProviderError::Protocol(message) => {
             is_context_overflow_text(message)
         }
@@ -442,6 +447,7 @@ mod tests {
             pricing: None,
             cost_class: crate::usage::CostClass::Unknown,
             base_url: None,
+            ..ModelInfo::default()
         }
     }
 

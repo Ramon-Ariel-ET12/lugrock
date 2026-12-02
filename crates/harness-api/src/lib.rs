@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod catalog;
 mod commands;
 mod compaction;
 mod content;
@@ -25,6 +26,7 @@ mod interaction;
 mod marketplace;
 mod message;
 mod model;
+mod modes;
 mod policy;
 mod provider;
 mod session;
@@ -33,6 +35,10 @@ mod thinking;
 mod tools;
 mod usage;
 
+pub use catalog::{
+    CatalogRefreshReport, CatalogStatus, ModelCatalog, ModelCatalogQuery, ProviderCatalog,
+    ProviderRefresh,
+};
 pub use commands::{
     Command, CommandArgs, CommandContext, CommandDescriptor, CommandOutcome,
     index as index_commands,
@@ -74,7 +80,10 @@ pub use marketplace::{
 pub use message::{
     AssistantMessage, Message, StopReason, SystemMessage, ToolResultMessage, UserMessage,
 };
-pub use model::{ApiFormat, Modality, ModelId, ModelInfo};
+pub use model::{
+    ApiFormat, Modality, ModelCapabilities, ModelCapability, ModelId, ModelInfo, Support,
+};
+pub use modes::{ModeInfo, ModeSwitcher};
 pub use policy::{
     ALLOW_ONCE, ALLOW_SESSION, ExecutionContext, PolicyAsk, PolicyDecision, PolicyDeny, REJECT,
     SandboxSpec, ToolPolicy, ToolRequest,
@@ -97,7 +106,9 @@ pub use tools::{
     QueueMode, Tool, ToolCallContext, ToolDeclaration, ToolDescriptor, ToolExecutionMode,
     ToolResult, ToolUpdateSink,
 };
-pub use usage::{AccountCredits, ContextUsage, Cost, CostClass, ModelPricing, Usage, UsageTotals};
+pub use usage::{
+    AccountCredits, ContextUsage, Cost, CostClass, ModelPricing, PricingUnit, Usage, UsageTotals,
+};
 
 /// Wall-clock timestamp in milliseconds since the Unix epoch.
 pub type Timestamp = i64;

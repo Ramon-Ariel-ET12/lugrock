@@ -27,7 +27,7 @@ there rather than softened.
 ```text
 crates/harness-api/                             2.8k LOC   public contract, no I/O
 crates/harness-core/                            7.4k LOC   runtime, extension host, tests
-extensions/command-code-provider-no-official/   4.5k LOC   provider extension, tests
+extensions/command-code-provider-no-official/   6.0k LOC   provider extension, tests
 extensions/guardrails/                          8.0k LOC   security extension: policy, bash tool, analyzer, launcher, tests
 extensions/agent-tui/                           6.0k LOC   frontend, designs, layout, tests
 app/own-harness/                                0.3k LOC   composition binary
@@ -120,16 +120,46 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 
 **Command Code provider extension**
 
-* Live catalog discovery (no hardcoded model list), tolerant of missing fields.
-* Route selection from `supported_endpoints` for `/chat/completions`,
-  `/responses` and `/messages`, with request encoders and SSE decoders per route.
-* Reasoning (`delta.reasoning`), text, tool calls, usage on the terminal event,
-  both error envelopes, and cancellation during connect or streaming.
-* `x-cmd-zdr: 1` when `CMD_ZDR=1`, including the provider's `422`.
+* Live catalog discovery (no hardcoded model list), tolerant of missing fields;
+  advertised metadata reaches the normalized descriptor and unknown fields are
+  preserved, while absent capabilities stay `Unknown`.
+* Per-model routing from `supported_endpoints` for `/chat/completions`,
+  `/responses` and `/messages`, with request encoders and SSE decoders per route;
+  chat wins for open models advertising both chat and messages, Claude-only
+  models use `/messages`, and `gpt-*` prefers `/responses`.
+* Reasoning (`delta.reasoning`), text, tool calls (multiple and with argument
+  deltas), usage on the terminal event, both error envelopes, and cancellation
+  during connect or streaming. A stream that ends before its protocol's terminal
+  event is an error, not a fabricated success.
+* `x-cmd-zdr: 1` when `CMD_ZDR=1`, including the provider's `422`
+  (`ZdrUnavailable`); the header is never silently dropped.
+* The documented error table is classified (`Auth`, `PermissionDenied`,
+  `InvalidRequest`, `RequestTooLarge`, `ZdrUnavailable`, `RateLimited`, `Http`),
+  transient failures retry with bounded backoff (429/5xx, connect/timeout), and
+  the 32 MiB serialized-body limit is enforced before sending.
+* A live catalog refresh replaces the cached models; a failed refresh keeps them.
 * Free-model cost safety: a model is free only when the provider says so; the
   automatic choice is always verified-free; an unknown or paid model is refused
   unless `CMD_ALLOW_PAID=1`; cost and credits are reported as unavailable, never
   as zero.
+
+**Provider-agnostic model catalog**
+
+* `ModelInfo` is the single normalized descriptor: identity (provider, id,
+  display name, description, family, version), limits (context, max input and
+  output), input and output modalities, tri-state capabilities (streaming, tools,
+  parallel tools, structured output, reasoning and advertised levels, prompt
+  caching, vision), every supported protocol, optional pricing with explicit
+  currency/unit and per-tier `Option`s, and provider-specific metadata.
+* `Provider::refresh_models()` is additive (the default rediscovers); the
+  registry caches per provider with `fetched_at`, `ready`/`stale`/`unavailable`
+  status and the last error, loads all providers concurrently at build, dedupes
+  model ids, keeps the previous catalog when a refresh fails, and reflects
+  providers added or removed at runtime.
+* `FrontendApi::model_catalog()` is a synchronous, serializable snapshot;
+  `refresh_model_catalog(provider)` is the explicit refresh. Filtering by
+  provider, protocol, modality and capability is core code, so the TUI, a web UI
+  or a GUI needs no provider-specific parsing.
 
 **Terminal frontend extension**
 
@@ -202,13 +232,13 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   699 passed, 0 failed
+cargo test --workspace                                   746 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 52, `harness-core` 229, `command-code-provider-no-official`
-62 (43 unit + 19 HTTP integration), `guardrails` 117 (107 unit + 2 launcher unit +
+binary): `harness-api` 62, `harness-core` 238, `command-code-provider-no-official`
+90 (59 unit + 30 HTTP integration + 1 live), `guardrails` 117 (107 unit + 2 launcher unit +
 8 real-Landlock integration), `agent-tui` 200, `own-harness` 39 (29 + 10 end-to-end
 through the real runtime and the `bash` tool registered by guardrails).
 
@@ -365,13 +395,13 @@ file, and `/guardrails` answers through the public command surface.
 `cargo run -p command-code-provider-no-official --example live_smoke -- --responses`
 
 ```text
-catalog: 105 models, 2 verified free
-model: recursive/flint-v1.0:free (Flint) context=262144 route=openai-chat-completions cost_class=VerifiedFree
-usage input=10 output=20 cache_read=0 cache_write=None total=30 stop=Stop
-  23 provider events in 2951ms
+catalog: 107 models, 2 verified free
+model: stealth/glyph-cluster:free (Glyph Cluster) context=256000 route=openai-chat-completions cost_class=VerifiedFree
+usage input=149 output=15 cache_read=0 cache_write=None total=164 stop=Stop
+  6 provider events in 4819ms
 chat stream: "HARNESS_OK"
-usage input=10 output=23 cache_read=0 cache_write=None total=33 stop=Stop
-  26 provider events in 3966ms
+usage input=149 output=15 cache_read=0 cache_write=None total=164 stop=Stop
+  6 provider events in 5712ms
 responses stream: "HARNESS_OK"
 ```
 

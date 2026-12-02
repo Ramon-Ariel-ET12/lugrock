@@ -1,9 +1,10 @@
-//! The command that consumes the interaction API.
+//! The commands that consume the interaction and mode contracts.
 //!
-//! `/model` used to be a command-line flag only. It now asks the frontend for a
-//! choice through the shared contract and turns the answer into `set_model`; it
-//! renders nothing. A frontend that cannot present a single choice refuses the
-//! request explicitly and the command reports that instead of guessing.
+//! `/model` and `/mode` used to be command-line flags only. Each asks the
+//! frontend for a choice through the shared contract and turns the answer into
+//! `set_model` / `set_mode`; neither renders anything. A frontend that cannot
+//! present a single choice refuses the request explicitly and the command reports
+//! that instead of guessing.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use harness_api::{
 /// Every command this module contributes, in `/help` order.
 #[must_use]
 pub fn commands() -> Vec<Arc<dyn Command>> {
-    vec![Arc::new(ModelCommand)]
+    vec![Arc::new(ModelCommand), Arc::new(ModeCommand)]
 }
 
 /// `/model` — pick from the live catalog through the interaction API.
@@ -113,6 +114,75 @@ impl Command for ModelCommand {
     }
 }
 
+/// `/mode` — pick one of the modes an extension offers.
+///
+/// The command does not know what a mode *means*: Guardrails' `plan`/`auto` are
+/// the same to it as any mode an extension adds later. It asks, then switches.
+pub struct ModeCommand;
+
+#[async_trait]
+impl Command for ModeCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("mode", "switch the session mode")
+            .with_argument_hint("")
+            .with_details(&[
+                "Opens one single-choice interaction over the modes the extensions offer.",
+                "Shift+Tab cycles the same list without opening the picker.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let api = &context.api;
+        let modes = api.modes();
+        if modes.is_empty() {
+            return CommandOutcome::error("no extension offers modes in this runtime");
+        }
+        let current = api.active_mode().map(|mode| mode.id);
+        let options = modes
+            .iter()
+            .map(|mode| {
+                let mut option = InteractionOption::new(mode.id.clone(), mode.name.clone())
+                    .described(if mode.description.is_empty() {
+                        "no description".to_string()
+                    } else {
+                        mode.description.clone()
+                    });
+                if current.as_deref() == Some(mode.id.as_str()) {
+                    option = option.default_selected();
+                }
+                option
+            })
+            .collect::<Vec<_>>();
+        let request = InteractionRequest::select_one(
+            InteractionOrigin::new("/mode"),
+            "Select a mode",
+            SelectSpec::one(options),
+        )
+        .with_description("Which rules and boundaries apply to this session.");
+        let outcome = match api
+            .request_interaction(request, context.cancel.clone())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => return CommandOutcome::error(format!("/mode: {error}")),
+        };
+        let Some(selected) = outcome.selected() else {
+            return cancelled(&outcome);
+        };
+        match api.set_mode(selected.as_str()).await {
+            Ok(mode) => {
+                let suffix = if mode.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", mode.description)
+                };
+                CommandOutcome::notice(format!("mode set to {}{suffix}", mode.name))
+            }
+            Err(error) => CommandOutcome::error(format!("/mode: {error}")),
+        }
+    }
+}
+
 fn cancelled(outcome: &InteractionOutcome) -> CommandOutcome {
     match outcome.cancellation() {
         Some(reason) => CommandOutcome::notice(format!("interaction cancelled ({reason})")),
@@ -156,19 +226,25 @@ mod tests {
     use harness_api::InteractionKind;
 
     #[test]
-    fn the_model_command_is_registered_and_documented() {
+    fn the_commands_are_registered_and_documented() {
         let descriptors = commands()
             .iter()
             .map(|command| command.descriptor())
             .collect::<Vec<_>>();
-        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors.len(), 2);
         assert_eq!(descriptors[0].name, "model");
-        assert!(
-            descriptors[0]
-                .details
-                .iter()
-                .any(|line| line.contains("single-choice"))
-        );
+        assert_eq!(descriptors[1].name, "mode");
+        for descriptor in &descriptors {
+            assert!(
+                descriptor
+                    .details
+                    .iter()
+                    .any(|line| line.contains("single-choice") || line.contains("Shift+Tab")),
+                "`/{}` explains itself: {:?}",
+                descriptor.name,
+                descriptor.details
+            );
+        }
     }
 
     #[test]

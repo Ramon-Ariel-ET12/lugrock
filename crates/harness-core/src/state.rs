@@ -482,6 +482,7 @@ mod tests {
             pricing: None,
             cost_class: harness_api::CostClass::Unknown,
             base_url: None,
+            ..harness_api::ModelInfo::default()
         });
         state.record_usage(&Usage::new(100, 0, 100));
         let snapshot = state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new());

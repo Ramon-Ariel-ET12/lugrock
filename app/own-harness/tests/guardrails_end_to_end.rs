@@ -295,14 +295,10 @@ async fn rig(
         max_output_tokens: None,
         supports_reasoning: false,
         supported_modalities: Vec::new(),
-        pricing: Some(ModelPricing {
-            input_per_mtok: 0.0,
-            output_per_mtok: 0.0,
-            cache_read_per_mtok: 0.0,
-            cache_write_per_mtok: 0.0,
-        }),
+        pricing: Some(ModelPricing::per_mtok_usd(0.0, 0.0, 0.0, 0.0)),
         cost_class: harness_api::CostClass::VerifiedFree,
         base_url: None,
+        ..ModelInfo::default()
     };
     let provider = Arc::new(MockProvider {
         scripts: Mutex::new(scripts.into()),

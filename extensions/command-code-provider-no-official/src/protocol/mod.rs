@@ -10,7 +10,7 @@ use eventsource_stream::Eventsource;
 use futures::{Stream, StreamExt};
 use std::collections::BTreeMap;
 
-use harness_api::{Message, ProviderError};
+use harness_api::{CompletionRequest, Message, ProviderError};
 use reqwest::RequestBuilder;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,25 @@ pub fn merged_sections(messages: &[Message]) -> Vec<String> {
         }
     }
     sections.into_values().map(str::to_string).collect()
+}
+
+/// The requested reasoning effort, when the catalog advertises that level for
+/// the model.
+///
+/// The live catalog publishes no per-model reasoning levels, so this returns
+/// `None` for every current model: no undocumented parameter is invented.
+pub fn advertised_reasoning_effort(request: &CompletionRequest) -> Option<&'static str> {
+    if !request.thinking_level.is_enabled() {
+        return None;
+    }
+    let level = request.thinking_level.as_str();
+    request
+        .model
+        .capabilities
+        .reasoning_levels
+        .iter()
+        .any(|advertised| advertised.eq_ignore_ascii_case(level))
+        .then_some(level)
 }
 
 /// One decoded server-sent event.
@@ -64,46 +83,93 @@ impl SseEvent {
 /// Boxed SSE stream handed to the decoders.
 pub type SseStream = Pin<Box<dyn Stream<Item = Result<SseEvent, ProviderError>> + Send>>;
 
+/// Attempts one request may make, including the first.
+const MAX_ATTEMPTS: usize = 3;
+
 /// Sends a request and turns the response body into a stream of SSE events.
 ///
 /// Setup is raced against `cancel`, so aborting during connect or while waiting
-/// for headers does not wait for the provider. A non-2xx response is parsed
-/// with both known error envelopes and returned as a setup error.
-pub async fn open_sse(
-    builder: RequestBuilder,
-    cancel: &CancellationToken,
-) -> Result<SseStream, ProviderError> {
-    let response = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        response = builder.send() => {
-            response.map_err(|error| ProviderError::Transport(error.to_string()))?
-        }
-    };
+/// for headers does not wait for the provider. Transient failures documented as
+/// retryable (a transport connect error, 429 and 5xx) are retried with backoff
+/// before any body is consumed; a request the provider rejected is never resent.
+/// A non-2xx response is parsed with both known error envelopes and returned as
+/// a classified setup error.
+pub async fn open_sse<F>(make: F, cancel: &CancellationToken) -> Result<SseStream, ProviderError>
+where
+    F: Fn() -> RequestBuilder,
+{
+    let mut attempt = 0;
+    loop {
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            response = make().send() => response,
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let transient = error.is_connect() || error.is_timeout();
+                if transient && attempt + 1 < MAX_ATTEMPTS {
+                    wait(crate::provider::retry_delay(attempt, None), cancel).await?;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(ProviderError::Transport(error.to_string()));
+            }
+        };
 
-    let status = response.status();
-    if !status.is_success() {
+        let status = response.status();
+        if status.is_success() {
+            let stream = response
+                .bytes_stream()
+                .eventsource()
+                .filter_map(|item| async move {
+                    match item {
+                        Ok(event) => Some(Ok(SseEvent {
+                            event: event.event,
+                            data: event.data,
+                        })),
+                        Err(error) => Some(Err(ProviderError::Protocol(error.to_string()))),
+                    }
+                });
+            return Ok(Box::pin(stream));
+        }
+
+        let retry_after = retry_after(response.headers());
         let body = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
             body = response.text() => body.unwrap_or_default(),
         };
-        return Err(crate::error::from_response(status.as_u16(), &body));
+        if crate::error::retryable_status(status.as_u16()) && attempt + 1 < MAX_ATTEMPTS {
+            wait(crate::provider::retry_delay(attempt, retry_after), cancel).await?;
+            attempt += 1;
+            continue;
+        }
+        let mut error = crate::error::from_response(status.as_u16(), &body);
+        if let ProviderError::RateLimited { retry_after_ms, .. } = &mut error {
+            *retry_after_ms = retry_after.and_then(|delay| u64::try_from(delay.as_millis()).ok());
+        }
+        return Err(error);
     }
+}
 
-    let stream = response
-        .bytes_stream()
-        .eventsource()
-        .filter_map(|item| async move {
-            match item {
-                Ok(event) => Some(Ok(SseEvent {
-                    event: event.event,
-                    data: event.data,
-                })),
-                Err(error) => Some(Err(ProviderError::Protocol(error.to_string()))),
-            }
-        });
-    Ok(Box::pin(stream))
+/// Parses a `Retry-After` header in seconds form.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+}
+
+/// Sleeps, unless the request is cancelled first.
+async fn wait(delay: std::time::Duration, cancel: &CancellationToken) -> Result<(), ProviderError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        () = tokio::time::sleep(delay) => Ok(()),
+    }
 }
 
 /// Reads a string field, treating JSON null as absent.

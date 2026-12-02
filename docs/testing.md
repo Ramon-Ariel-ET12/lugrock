@@ -1,6 +1,6 @@
 # Testing
 
-699 tests, no API key required. Live validation is separate and explicit.
+746 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -64,7 +64,7 @@ reported as a rejection, plan mode refuses the workspace but allows inspection, 
 token in the output is redacted before the model sees it, two live sessions with
 the same id never share a temp file, and `/guardrails` is registered and answers.
 
-### `harness-api` (52)
+### `harness-api` (62)
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers, the command contract (arguments, aliases, help rows, outcomes, the name index)
@@ -88,7 +88,7 @@ required and length, a form checks every field and refuses unknown keys and
 unreachable options, a confirmation reports both outcomes, a mandatory request
 refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core` (229)
+### `harness-core` (239)
 
 | File | What it proves |
 |---|---|
@@ -111,6 +111,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/tools.rs` (14) | sequential/parallel ordering, sequential override, unknown tool, bad arguments, blocked calls, after-hook rewrite, terminate rules, truncation, panic handling, ids and args |
 | `tests/subscribers.rs` (4) | identical order for two subscribers, cleanup, replay of lifecycle events, slow subscriber backpressure |
 | `tests/reload.rs` (7) | re-initialization without duplicate capabilities, catalog refresh, model survival and fallback, transcript preserved and usable after reload, refusal while running, failure isolation during reload, full lifecycle event sequence again |
+| `tests/model_catalog.rs` (9) | two providers publish one unified catalog; lookup by `ModelId` and `provider/model`; filtering by provider, protocol, modality and capability; duplicate ids dropped and counted; refresh replaces the catalog and a failure keeps the previous models with `stale` freshness and the old timestamp; one unavailable provider does not hide a healthy one; a provider added or removed is reflected; a provider without a live source refreshes through the default `discover_models`; provider-specific metadata and pricing survive serialization; the frontend API exposes and refreshes the catalog and reports an unknown provider |
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/commands.rs` (7) | the harness registers its built-ins for every frontend (aliases included), `/tools` `/reload` `/quit` answer through the public API, `/context` writes the markdown with sections/tools/transcript, an extension command is indistinguishable from a built-in, a duplicate name fails the second extension, an alias cannot shadow a built-in, and a panicking command becomes an error outcome |
 | `tests/skills.rs` (15) | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
@@ -130,14 +131,15 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/skills.rs` (2) | the ancestors of the working directory are searched project-first while the user and system roots come last, explicit `--skills-dir` entries win and duplicates are searched once |
 | `src/instructions.rs` (8) | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
 
-### `command-code-provider-no-official` (62)
+### `command-code-provider-no-official` (90)
 
 | File | What it proves |
 |---|---|
-| `src/*` unit tests (43) | catalog parsing and routing, free classification, model selection matrix, request encoding per protocol, section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, usage mapping, both error envelopes, partial-message assembly, argument salvage |
-| `tests/provider_integration.rs` (19) | catalog fetch over HTTP, route resolution from the live shape, chat/responses/messages streams end to end against `wiremock`, auth header, ZDR header, ZDR 422, 401, 400 envelopes, wrong-route and unknown-model refusal, paid-model refusal, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
+| `src/*` unit tests (59) | catalog parsing and routing (Claude-only, chat+messages, gpt responses, responses-only, unknown/no route), free classification requiring input and output zero, model selection matrix, capability metadata stays `Unknown` when absent, published metadata and unknown fields preserved, request encoding per protocol, reasoning effort only when advertised, thinking shapes (adaptive vs budget, room for the answer), section merging by name (last wins, empty removes) and empty system messages dropped, SSE decoding per protocol, terminal-event requirement, usage mapping, both error envelopes and the classified status table, partial-message assembly, argument salvage, retry delays |
+| `tests/live.rs` (1) | opt-in live test: a no-op unless `CMD_LIVE_TEST=1` and a key are set; loads the real catalog, asserts every model is routable, streams a verified-free model, and reports an exhausted free quota as a skip |
+| `tests/provider_integration.rs` (30) | catalog fetch over HTTP, the live shape, rich metadata mapping, refresh replacing the catalog and keeping it on failure, cached discovery not re-fetching, chat/responses/messages streams end to end against `wiremock`, auth and Anthropic headers, ZDR header, ZDR 422, 401/403/400 classification, wrong-route and unknown-model refusal, paid-model refusal, a 413-sized body refused before sending, 429 retried then succeeding, 400 not retried, Responses reasoning item not duplicating a function call, `response.incomplete` → Length, a stream without a terminal event becoming an error, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (200)
+### `agent-tui` (201)
 
 | Module | What it proves |
 |---|---|
@@ -160,25 +162,38 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 
 ```bash
 cargo run -p command-code-provider-no-official --example live_smoke             # chat completions
+CMD_LIVE_TEST=1 cargo test -p command-code-provider-no-official --test live   # live catalog + free stream
 cargo run -p command-code-provider-no-official --example live_smoke -- --responses
+CMD_ALLOW_PAID=1 CMD_MODEL=deepseek/deepseek-v4.1-flash \
+  cargo run -p command-code-provider-no-official --example live_smoke -- --messages
 ```
 
 Reads `CMD_API_KEY`/`COMMAND_CODE_API_KEY` from the environment or `.env`,
-picks only a model the catalog marks free, refuses anything else, and prints the
-selected model, the event count, the usage and the streamed text.
+prefers a model the catalog marks free, and refuses a paid one unless
+`CMD_ALLOW_PAID=1` is also set. Prints the selected model, the event count, the
+usage and the streamed text.
 
-Observed run:
+Observed run (2026-12-02, free tier):
 
 ```text
-catalog: 105 models, 2 verified free
-model: recursive/flint-v1.0:free (Flint) context=262144 route=openai-chat-completions cost_class=VerifiedFree
-usage input=10 output=20 cache_read=0 cache_write=None total=30 stop=Stop
-  23 provider events in 2951ms
+catalog: 107 models, 2 verified free
+model: stealth/glyph-cluster:free (Glyph Cluster) context=256000 route=openai-chat-completions cost_class=VerifiedFree
+usage input=149 output=15 cache_read=0 cache_write=None total=164 stop=Stop
+  6 provider events in 4819ms
 chat stream: "HARNESS_OK"
-usage input=10 output=23 cache_read=0 cache_write=None total=33 stop=Stop
-  26 provider events in 3966ms
+usage input=149 output=15 cache_read=0 cache_write=None total=164 stop=Stop
+  6 provider events in 5712ms
 responses stream: "HARNESS_OK"
 ```
+
+The Messages route was verified the same day with
+`CMD_MODEL=deepseek/deepseek-v4.1-flash CMD_ALLOW_PAID=1 … -- --messages`
+(`input=38 output=18`, `HARNESS_OK`). Flint's free quota was exhausted, so the
+default run reported `RateLimited` with the provider's reset message rather than
+a stream. Two further live checks confirmed the error mapping: `CMD_ZDR=1` on
+Glyph Cluster returned `ZdrUnavailable` (the provider's 422
+`cmd_zdr_no_providers`), an invalid key returned `Auth` (401), and a Claude
+Haiku request returned `PermissionDenied` (403 `MODEL_NOT_IN_PLAN`).
 
 ## End-to-end in a real terminal (zellij)
 

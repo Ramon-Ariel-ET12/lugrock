@@ -59,21 +59,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.cost_class
     );
     if model.cost_class != CostClass::VerifiedFree {
-        return Err(
-            "refusing to send a live request to a model that is not verifiably free".into(),
-        );
+        let allow_paid = std::env::var("CMD_ALLOW_PAID").ok().as_deref() == Some("1");
+        if !allow_paid {
+            return Err(
+                "refusing to send a live request to a model that is not verifiably free \
+                 (set CMD_ALLOW_PAID=1 to override)"
+                    .into(),
+            );
+        }
+        eprintln!("paid request allowed by CMD_ALLOW_PAID=1: this call bills at the model rate");
     }
 
     let text = stream_once(&provider, &model, model.api_format.clone()).await?;
     println!("chat stream: {text:?}");
 
-    // A model may advertise several routes; validate the second one too.
+    // A model may advertise several routes; validate another one on request.
     if std::env::args().any(|argument| argument == "--responses")
         && model.api_format != harness_api::ApiFormat::OpenAiResponses
     {
         let responses = harness_api::ApiFormat::OpenAiResponses;
         let text = stream_once(&provider, &model, responses).await?;
         println!("responses stream: {text:?}");
+    }
+    if std::env::args().any(|argument| argument == "--messages")
+        && model.api_format != harness_api::ApiFormat::AnthropicMessages
+    {
+        let messages = harness_api::ApiFormat::AnthropicMessages;
+        let text = stream_once(&provider, &model, messages).await?;
+        println!("messages stream: {text:?}");
     }
 
     Ok(())

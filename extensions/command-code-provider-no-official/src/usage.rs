@@ -63,6 +63,9 @@ pub struct ResponsesUsage {
     /// Output token details.
     #[serde(default)]
     pub output_tokens_details: Option<ResponsesOutputDetails>,
+    /// Cache-write tokens, reported by this gateway at the top level.
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 /// Responses input-token details.
@@ -110,7 +113,7 @@ impl ChatUsage {
                 .as_ref()
                 .and_then(|details| details.cached_tokens)
                 .unwrap_or(0),
-            cache_write: self.cache_creation_input_tokens.filter(|value| *value > 0),
+            cache_write: self.cache_creation_input_tokens,
             reasoning: self
                 .completion_tokens_details
                 .as_ref()
@@ -136,7 +139,7 @@ impl ResponsesUsage {
                 .as_ref()
                 .and_then(|details| details.cached_tokens)
                 .unwrap_or(0),
-            cache_write: None,
+            cache_write: self.cache_creation_input_tokens,
             reasoning: self
                 .output_tokens_details
                 .as_ref()
@@ -187,13 +190,14 @@ mod tests {
         assert_eq!(normalized.reasoning, Some(27));
         assert_eq!(normalized.total_tokens, 42);
         assert_eq!(
-            normalized.cache_write, None,
-            "a reported zero cache write is not an unknown value"
+            normalized.cache_write,
+            Some(0),
+            "a provider-reported zero is a known value"
         );
     }
 
     #[test]
-    fn responses_usage_leaves_cache_write_unknown() {
+    fn responses_usage_leaves_cache_write_unknown_without_a_value() {
         let usage: ResponsesUsage = serde_json::from_str(
             r#"{"input_tokens":10,"output_tokens":47,"total_tokens":57,
                 "input_tokens_details":{"cached_tokens":0},
@@ -205,6 +209,12 @@ mod tests {
         assert_eq!(normalized.output, 47);
         assert_eq!(normalized.cache_write, None);
         assert_eq!(normalized.reasoning, Some(0));
+
+        let with_cache: ResponsesUsage = serde_json::from_str(
+            r#"{"input_tokens":10,"output_tokens":47,"cache_creation_input_tokens":9}"#,
+        )
+        .expect("parses");
+        assert_eq!(with_cache.normalize().cache_write, Some(9));
     }
 
     #[test]

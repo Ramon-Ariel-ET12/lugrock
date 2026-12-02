@@ -654,6 +654,26 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
         },
     ];
 
+    // The mode is not derived from agent state: it belongs to whichever extension
+    // offers modes, and the interface only reports it. `shift+tab` is the key that
+    // cycles it, so the row teaches the binding where the user looks for it.
+    if let Some(mode) = &app.mode {
+        let description = if mode.description.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", mode.description)
+        };
+        rows.push(FooterRow::Full {
+            text: format!(
+                "{} Mode: {}{}  ⇧⇥ cycle",
+                icons.of(Icon::Keys),
+                mode.name,
+                description
+            ),
+            role: palette::role::ACCENT,
+        });
+    }
+
     if let Some((name, error)) = app.extension_failure() {
         rows.push(FooterRow::Full {
             text: format!(

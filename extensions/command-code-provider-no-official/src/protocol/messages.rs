@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 
 use futures::StreamExt;
 use harness_api::{
-    AssistantMessage, CompletionRequest, Content, Message, ProviderEvent, ProviderStream,
-    StopReason, Usage,
+    AssistantMessage, CompletionRequest, Content, Message, ModelCapability, ProviderEvent,
+    ProviderStream, StopReason, Support, Usage,
 };
 use serde_json::{Value, json};
 
@@ -113,6 +113,7 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
             .unwrap_or(8_192),
         "messages": messages,
     });
+    apply_thinking(&mut payload, request);
     if !system.is_empty() {
         payload["system"] = json!(system);
     }
@@ -134,6 +135,83 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     payload
 }
 
+/// Adds the thinking request when the user asked for a level.
+///
+/// Adaptive thinking is required by newer Claude models (Opus 4.6+, Sonnet 4.6/5,
+/// Fable 5+); older models take the budget form. The rule mirrors the official
+/// provider reference. A model that explicitly reports no reasoning support never
+/// receives a thinking block; an unreported model does, because the user asked
+/// for it by selecting the level.
+fn apply_thinking(payload: &mut Value, request: &CompletionRequest) {
+    if !request.thinking_level.is_enabled()
+        || request.model.capability(ModelCapability::Reasoning) == Support::Unsupported
+    {
+        return;
+    }
+    let max_tokens = payload
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(8_192);
+    if adaptive_thinking(&request.model.id.model) {
+        payload["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        payload["output_config"] = json!({"effort": thinking_effort(request)});
+        return;
+    }
+    // The budget must leave room for an answer and stay above the API minimum.
+    if max_tokens <= 2_048 {
+        return;
+    }
+    let budget = thinking_budget(request).min(max_tokens - 1_024).max(1_024);
+    payload["thinking"] = json!({
+        "type": "enabled",
+        "budget_tokens": budget,
+        "display": "summarized",
+    });
+}
+
+/// Newer Claude models reject the budget form and require adaptive thinking.
+fn adaptive_thinking(model: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "opus-4-6",
+        "opus-4.6",
+        "opus-4-7",
+        "opus-4.7",
+        "opus-4-8",
+        "opus-4.8",
+        "opus-5",
+        "sonnet-4-6",
+        "sonnet-4.6",
+        "sonnet-5",
+        "fable-5",
+        "mythos-5",
+    ];
+    MARKERS.iter().any(|marker| model.contains(marker))
+}
+
+fn thinking_budget(request: &CompletionRequest) -> u64 {
+    match request.thinking_level {
+        harness_api::ThinkingLevel::Minimal => 1_024,
+        harness_api::ThinkingLevel::Low => 2_048,
+        harness_api::ThinkingLevel::Medium => 8_192,
+        harness_api::ThinkingLevel::High
+        | harness_api::ThinkingLevel::XHigh
+        | harness_api::ThinkingLevel::Max => 16_384,
+        harness_api::ThinkingLevel::Off => 0,
+    }
+}
+
+fn thinking_effort(request: &CompletionRequest) -> &'static str {
+    match request.thinking_level {
+        harness_api::ThinkingLevel::Minimal
+        | harness_api::ThinkingLevel::Low
+        | harness_api::ThinkingLevel::Off => "low",
+        harness_api::ThinkingLevel::Medium => "medium",
+        harness_api::ThinkingLevel::High
+        | harness_api::ThinkingLevel::XHigh
+        | harness_api::ThinkingLevel::Max => "high",
+    }
+}
+
 struct MessagesDecoder {
     events: SseStream,
     partial: PartialResponse,
@@ -142,6 +220,7 @@ struct MessagesDecoder {
     raw_stop: Option<String>,
     /// Identity of the tool call opened by `content_block_start`.
     open_tool: Option<(String, String)>,
+    terminal: bool,
     finished: bool,
 }
 
@@ -158,6 +237,7 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
         usage: Usage::default(),
         raw_stop: None,
         open_tool: None,
+        terminal: false,
         finished: false,
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
@@ -171,7 +251,13 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
             match state.events.next().await {
                 Some(Ok(event)) => state.handle(&event),
                 Some(Err(error)) => state.fail(&error.to_string()),
-                None => state.complete(),
+                None => {
+                    if state.terminal {
+                        state.complete();
+                    } else {
+                        state.fail("the stream ended before a terminal event");
+                    }
+                }
             }
         }
     }))
@@ -180,7 +266,11 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 impl MessagesDecoder {
     fn handle(&mut self, event: &SseEvent) {
         if event.is_done() {
+            self.terminal = true;
             self.complete();
+            return;
+        }
+        if event.data.trim().is_empty() {
             return;
         }
         let value = match event.json() {
@@ -237,7 +327,10 @@ impl MessagesDecoder {
                     self.usage = parsed.merge_into(self.usage);
                 }
             }
-            "message_stop" => self.complete(),
+            "message_stop" => {
+                self.terminal = true;
+                self.complete();
+            }
             "error" => {
                 let message = value
                     .get("error")
@@ -296,8 +389,9 @@ impl MessagesDecoder {
                 }
             }
             "input_json_delta" => {
-                if let Some(partial) = field_str(delta, "partial_json") {
-                    let (id, name) = self.open_tool.clone().unwrap_or_default();
+                if let Some(partial) = field_str(delta, "partial_json")
+                    && let Some((id, name)) = self.open_tool.clone()
+                {
                     let events = self.partial.tool_arguments(&id, &name, partial);
                     self.pending.extend(events);
                 }
@@ -307,6 +401,9 @@ impl MessagesDecoder {
     }
 
     fn complete(&mut self) {
+        if self.finished {
+            return;
+        }
         if let Some((id, name)) = self.open_tool.take() {
             let events = self.partial.tool_call_end(&id, &name);
             self.pending.extend(events);
@@ -357,6 +454,7 @@ mod tests {
                 usage: Usage::default(),
                 raw_stop: None,
                 open_tool: None,
+                terminal: false,
                 finished: false,
             },
         }
@@ -475,6 +573,7 @@ mod tests {
                 pricing: None,
                 cost_class: harness_api::CostClass::Unknown,
                 base_url: None,
+                ..ModelInfo::default()
             },
             messages: vec![
                 Message::System(harness_api::SystemMessage::text("be terse", 0)),
@@ -531,6 +630,7 @@ mod tests {
                 pricing: None,
                 cost_class: harness_api::CostClass::Unknown,
                 base_url: None,
+                ..ModelInfo::default()
             },
             messages: vec![
                 Message::System(harness_api::SystemMessage::text("be terse", 0)),
@@ -570,5 +670,72 @@ mod tests {
             payload["messages"][1]["content"][0]["tool_use_id"],
             "toolu_1"
         );
+    }
+
+    fn thinking_request(
+        model: &str,
+        level: ThinkingLevel,
+        max_tokens: Option<u32>,
+    ) -> CompletionRequest {
+        CompletionRequest {
+            model: ModelInfo {
+                id: ModelId::new("command-code", model),
+                display_name: model.to_string(),
+                api_format: ApiFormat::AnthropicMessages,
+                context_window: 200_000,
+                max_output_tokens: Some(4_096),
+                supports_reasoning: true,
+                supported_modalities: vec![harness_api::Modality::Text],
+                pricing: None,
+                cost_class: harness_api::CostClass::Unknown,
+                base_url: None,
+                capabilities: harness_api::ModelCapabilities {
+                    reasoning: Support::Supported,
+                    ..harness_api::ModelCapabilities::default()
+                },
+                ..ModelInfo::default()
+            },
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            thinking_level: level,
+            max_output_tokens: max_tokens,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn adaptive_thinking_is_sent_to_newer_claude_models() {
+        let request = thinking_request("claude-opus-5-5", ThinkingLevel::High, Some(8_192));
+        let payload = body(&request, true);
+        assert_eq!(payload["thinking"]["type"], "adaptive");
+        assert_eq!(payload["thinking"]["display"], "summarized");
+        assert_eq!(payload["output_config"]["effort"], "high");
+        assert!(payload.get("budget_tokens").is_none());
+    }
+
+    #[test]
+    fn older_models_get_a_budget_that_leaves_room_for_the_answer() {
+        let request = thinking_request("claude-sonnet-4-5", ThinkingLevel::High, Some(4_096));
+        let payload = body(&request, true);
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["thinking"]["budget_tokens"], 3_072);
+        assert_eq!(payload["thinking"]["display"], "summarized");
+        assert!(payload.get("output_config").is_none());
+    }
+
+    #[test]
+    fn thinking_is_not_sent_when_off_too_tight_or_explicitly_unsupported() {
+        let off = thinking_request("claude-opus-5-5", ThinkingLevel::Off, Some(8_192));
+        assert!(body(&off, true).get("thinking").is_none());
+
+        let tight = thinking_request("claude-sonnet-4-5", ThinkingLevel::High, Some(2_000));
+        assert!(
+            body(&tight, true).get("thinking").is_none(),
+            "there is no room for a 1024-token budget plus an answer"
+        );
+
+        let mut unsupported = thinking_request("claude-opus-5-5", ThinkingLevel::High, Some(8_192));
+        unsupported.model.capabilities.reasoning = Support::Unsupported;
+        assert!(body(&unsupported, true).get("thinking").is_none());
     }
 }

@@ -254,6 +254,7 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
         .map(|provider| (provider.id.to_string(), provider.display_name))
         .collect();
     app.interactions.sync(api.pending_interactions());
+    app.mode = api.active_mode();
     app
 }
 
@@ -331,6 +332,12 @@ pub async fn handle_key(
         }
     }
 
+    // Shift+Tab cycles the modes an extension offers (Guardrails' plan/auto/…)
+    // without the interface knowing what a mode means.
+    if key.code == KeyCode::BackTab && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return cycle_mode(app, api).await;
+    }
+
     let action = keys::action_for(key, app.is_running());
     if action == Action::OpenSessions {
         if !sessions::open(app, api) {
@@ -369,6 +376,38 @@ pub async fn handle_key(
             }
             return submit(app, api, &text).await;
         }
+    }
+}
+
+/// Switches to the next mode, in the order the extension lists them.
+async fn cycle_mode(app: &mut AppState, api: &dyn FrontendApi) -> Result<bool, FrontendError> {
+    let modes = api.modes();
+    if modes.is_empty() {
+        app.record_error("no modes are available in this runtime");
+        return Ok(false);
+    }
+    let current = api.active_mode().map(|mode| mode.id);
+    let next = current
+        .as_ref()
+        .and_then(|id| modes.iter().position(|mode| &mode.id == id))
+        .map_or(0, |index| (index + 1) % modes.len());
+    apply_mode(app, api, &modes[next].id).await;
+    Ok(false)
+}
+
+/// Switches the mode and reports what happened, in one place.
+async fn apply_mode(app: &mut AppState, api: &dyn FrontendApi, id: &str) {
+    match api.set_mode(id).await {
+        Ok(mode) => {
+            let suffix = if mode.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", mode.description)
+            };
+            app.mode = Some(mode.clone());
+            app.record_notice(format!("mode set to {}{suffix}", mode.name));
+        }
+        Err(error) => app.record_error(format!("mode: {error}")),
     }
 }
 
@@ -452,6 +491,9 @@ async fn apply_command_report(
     report: CommandReport,
 ) -> Result<bool, FrontendError> {
     app.refresh(api.snapshot());
+    // A command may have switched the mode (/mode, /guardrails mode …): read it
+    // back rather than guessing which command changes what.
+    app.mode = api.active_mode();
     for notice in report.notices {
         app.record_notice(notice);
     }
@@ -687,6 +729,9 @@ mod tests {
         session_id: Mutex<Option<String>>,
         resume_calls: Mutex<Vec<String>>,
         resume_error: Mutex<Option<harness_api::HarnessError>>,
+        modes: Mutex<Vec<harness_api::ModeInfo>>,
+        active_mode: Mutex<Option<harness_api::ModeInfo>>,
+        mode_calls: Mutex<Vec<String>>,
     }
 
     impl MockRuntime {
@@ -715,7 +760,25 @@ mod tests {
                 session_id: Mutex::new(Some("current".into())),
                 resume_calls: Mutex::new(Vec::new()),
                 resume_error: Mutex::new(None),
+                modes: Mutex::new(Vec::new()),
+                active_mode: Mutex::new(None),
+                mode_calls: Mutex::new(Vec::new()),
             })
+        }
+
+        /// Offers modes, the first one active, the way Guardrails does.
+        fn with_modes(self: &Arc<Self>, modes: &[(&str, &str)]) -> Arc<Self> {
+            let info = modes
+                .iter()
+                .map(|(id, name)| harness_api::ModeInfo::new(*id, *name))
+                .collect::<Vec<_>>();
+            *self.active_mode.lock().unwrap() = info.first().cloned();
+            *self.modes.lock().unwrap() = info;
+            self.clone()
+        }
+
+        fn mode_calls(&self) -> Vec<String> {
+            self.mode_calls.lock().unwrap().clone()
         }
 
         fn set_snapshot(&self, snapshot: AgentSnapshot) {
@@ -830,6 +893,35 @@ mod tests {
     impl FrontendApi for MockRuntime {
         fn snapshot(&self) -> AgentSnapshot {
             self.snapshot.lock().unwrap().clone()
+        }
+
+        fn modes(&self) -> Vec<harness_api::ModeInfo> {
+            self.modes.lock().unwrap().clone()
+        }
+
+        fn active_mode(&self) -> Option<harness_api::ModeInfo> {
+            self.active_mode.lock().unwrap().clone()
+        }
+
+        async fn set_mode(
+            &self,
+            id: &str,
+        ) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+            self.mode_calls.lock().unwrap().push(id.to_string());
+            let found = self
+                .modes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|mode| mode.id == id)
+                .cloned();
+            let Some(mode) = found else {
+                return Err(harness_api::HarnessError::Message(format!(
+                    "unknown mode `{id}`"
+                )));
+            };
+            *self.active_mode.lock().unwrap() = Some(mode.clone());
+            Ok(mode)
         }
 
         fn subscribe(&self) -> Subscription {
@@ -1194,6 +1286,13 @@ mod tests {
 
     fn key(code: crossterm::event::KeyCode) -> KeyEvent {
         KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn backtab() -> KeyEvent {
+        KeyEvent::new(
+            crossterm::event::KeyCode::BackTab,
+            crossterm::event::KeyModifiers::SHIFT,
+        )
     }
 
     fn session(
@@ -3169,6 +3268,59 @@ mod tests {
             pending,
             outcome,
         })
+    }
+
+    #[tokio::test]
+    async fn shift_tab_cycles_the_modes_and_the_footer_names_the_active_one() {
+        let runtime =
+            MockRuntime::new(snapshot_with(true)).with_modes(&[("plan", "Plan"), ("auto", "Auto")]);
+        let mut app = bootstrap(runtime.as_ref());
+        let screen = render_ascii(&mut app, 120, 30);
+        assert!(
+            screen.contains("Mode: Plan"),
+            "the footer reports the active mode: {screen}"
+        );
+        assert!(
+            screen.contains("cycle"),
+            "and names the key that changes it: {screen}"
+        );
+
+        handle_key(&mut app, runtime.as_ref(), backtab())
+            .await
+            .expect("key");
+        assert_eq!(runtime.mode_calls(), vec!["auto".to_string()]);
+        assert_eq!(
+            app.mode.as_ref().map(|mode| mode.id.as_str()),
+            Some("auto"),
+            "the interface follows the switch"
+        );
+        let screen = render_ascii(&mut app, 120, 30);
+        assert!(screen.contains("Mode: Auto"), "{screen}");
+        assert!(screen.contains("mode set to Auto"), "{screen}");
+
+        // Wraps around, and a runtime with no modes says so instead of guessing.
+        handle_key(&mut app, runtime.as_ref(), backtab())
+            .await
+            .expect("key");
+        assert_eq!(
+            runtime.mode_calls(),
+            vec!["auto".to_string(), "plan".to_string()]
+        );
+
+        let bare = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(bare.as_ref());
+        handle_key(&mut app, bare.as_ref(), backtab())
+            .await
+            .expect("key");
+        assert!(bare.mode_calls().is_empty(), "nothing to switch");
+        assert!(
+            app.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no modes"),
+            "the runtime's absence is reported: {:?}",
+            app.error
+        );
     }
 
     #[tokio::test]

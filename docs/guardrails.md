@@ -72,6 +72,21 @@ built in:
 the session scratch directory. `auto` allows the workspace and asks before
 anything leaves it.
 
+### Switching a mode in the interface
+
+The extension contributes its modes to the generic mode contract
+(`CapabilityKind::Modes`), so the interface can show and change them without
+knowing the policy exists:
+
+* the footer carries `Mode: auto · <one line about it>  ⇧⇥ cycle`;
+* **`Shift+Tab`** cycles the modes in the order `/guardrails modes` lists them;
+* **`/mode`** opens the shared picker (the same component as `/model`),
+  preselecting the active mode, and switches on the answer.
+
+`/guardrails mode <name>` still works and stays the way to switch from a script:
+both paths call the same `switch_mode`, so session grants are cleared either way.
+A runtime with no mode provider shows no mode line and nothing to cycle.
+
 ### Custom modes
 
 A mode is a Markdown file with YAML-subset frontmatter (the same reader `SKILL.md`

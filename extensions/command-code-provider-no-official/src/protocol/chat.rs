@@ -89,9 +89,11 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut payload = json!({
         "model": request.model.id.model,
         "stream": stream,
-        "stream_options": {"include_usage": true},
         "messages": messages,
     });
+    if let Some(effort) = super::advertised_reasoning_effort(request) {
+        payload["reasoning_effort"] = json!(effort);
+    }
     if !request.tools.is_empty() {
         payload["tools"] = Value::Array(
             request
@@ -143,6 +145,7 @@ struct ChatDecoder {
     usage: harness_api::Usage,
     stop: Option<StopReason>,
     raw_stop: Option<String>,
+    terminal: bool,
     finished: bool,
 }
 
@@ -160,6 +163,7 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
         usage: harness_api::Usage::default(),
         stop: None,
         raw_stop: None,
+        terminal: false,
         finished: false,
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
@@ -175,7 +179,16 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
                 Some(Err(error)) => {
                     state.fail(&error.to_string());
                 }
-                None => state.complete(),
+                None => {
+                    // A stream that just stops is not a finished response. The
+                    // documented shape carries `[DONE]` or a `finish_reason`;
+                    // anything else is reported instead of fabricated as `Done`.
+                    if state.terminal {
+                        state.complete();
+                    } else {
+                        state.fail("the stream ended before a terminal event");
+                    }
+                }
             }
         }
     }))
@@ -184,7 +197,11 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 impl ChatDecoder {
     fn handle(&mut self, event: &SseEvent) {
         if event.is_done() {
+            self.terminal = true;
             self.complete();
+            return;
+        }
+        if event.data.trim().is_empty() {
             return;
         }
         let value = match event.json() {
@@ -233,6 +250,7 @@ impl ChatDecoder {
             }
         }
         if let Some(reason) = field_str(choice, "finish_reason") {
+            self.terminal = true;
             self.raw_stop = Some(reason.to_string());
             self.stop = Some(match reason {
                 "length" | "max_tokens" => StopReason::Length,
@@ -262,6 +280,10 @@ impl ChatDecoder {
     }
 
     fn complete(&mut self) {
+        if self.finished {
+            return;
+        }
+        let had_tools = !self.tools.is_empty();
         self.pending.extend(self.partial.close());
         for buffer in std::mem::take(&mut self.tools).into_values() {
             let events = self
@@ -271,7 +293,7 @@ impl ChatDecoder {
         }
         let stop = match self.stop {
             Some(stop) => stop,
-            None if !self.pending.is_empty() => StopReason::Stop,
+            None if had_tools => StopReason::ToolUse,
             None => StopReason::Stop,
         };
         let event = self.partial.finish(self.usage, stop, self.raw_stop.clone());
@@ -303,6 +325,7 @@ mod tests {
             pricing: None,
             cost_class: harness_api::CostClass::VerifiedFree,
             base_url: None,
+            ..ModelInfo::default()
         }
     }
 
@@ -322,6 +345,20 @@ mod tests {
             max_output_tokens: Some(32),
             session_id: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_the_catalog_advertises_it() {
+        let mut request = request();
+        request.thinking_level = ThinkingLevel::High;
+        assert!(
+            body(&request, true).get("reasoning_effort").is_none(),
+            "the live catalog publishes no levels, so nothing is invented"
+        );
+        request.model.capabilities.reasoning_levels = vec!["low".into(), "high".into()];
+        assert_eq!(body(&request, true)["reasoning_effort"], "high");
+        request.thinking_level = ThinkingLevel::XHigh;
+        assert!(body(&request, true).get("reasoning_effort").is_none());
     }
 
     #[test]
