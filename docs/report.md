@@ -167,16 +167,19 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   streaming indicator, scrollback.
 * Prompt line: Enter submits (steer while running), Esc/Ctrl+C aborts, Ctrl+Q
   quits, full cursor editing, input accepted while streaming.
-* Status and metrics panel: provider, model, status, input/output/cache/total
-  tokens, context used/window/percent, estimated cost, account credits, queue
-  occupancy, extension failures, transient command errors.
+* Status and metrics: the run's status and age on the prompt's own edge beside
+  the session name; a footer line with model, provider and reasoning effort, then
+  the counters (`↑`, `↓`, cache, total) beside the reported metrics (context
+  used/window/percent, cost, credits), each compact and each omitted when the
+  provider never reported it; queue occupancy, extension failures and transient
+  command errors append rows only when they happen.
 * Slash commands: `/reload` (re-run the extension lifecycle and report what
   changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
   to the model.
 * Interface: Claude-Code-style transcript with role markers (icon pack: Nerd Font
   by default, ASCII fallback via `--icons ascii`), a single prompt line between
-  rules, and a metrics footer that lays its pairs out in two columns on a wide
-  terminal and stacks them below 96 columns.
+  rules, and a footer that lays its pairs out in two columns on a wide terminal
+  and stacks them below 96 columns.
 * A landing panel fills the empty screen with the key bindings, the `@path` and
   slash-command hints, and the session facts instead of leaving a void.
 * Colors come from a semantic palette (`text`, `primary`, `secondary`, `success`,
@@ -574,17 +577,19 @@ same rows against the configured provider when the quota is back.
   by render tests and by a manual live probe (framed transcript, "Yes, I have a
   bash tool available", `/tools` → `1 tool: bash (Bash)`, `--design bogus`
   refused, tool knowledge intact after a reload).
-* **Provider initialization**: `Provider: Command Code` in the panel, plus the
-  registry log line.
+* **Provider initialization**: the identity line (`<model> · Command Code`) and
+  `Command Code` in the landing panel, plus the registry log line.
 * **Free model verification**: from the catalog's cost class, not from the model
   name — `cost_class=VerifiedFree` in the runtime log and the script refusing to
   continue without one.
-* **Streaming**: the `Status: Streaming` state was observed on screen before the
-  answer completed; the answer text then appeared incrementally.
-* **Token accounting / context metrics**: read from the panel (`input=919`,
-  `Context: 965 / 262,144 (0.37%)`), i.e. produced by the runtime, not the UI.
-* **Unavailable metrics**: `Estimated cost: free (verified by provider)` and
-  `Account credits: unavailable` — no zero is invented.
+* **Streaming**: the `Streaming · <age>` caption on the prompt's edge was
+  observed before the answer completed; the answer text then appeared
+  incrementally.
+* **Token accounting / context metrics**: read from the footer (`↑ 919`,
+  `ctx 965/262k (0%)`), i.e. produced by the runtime, not the UI.
+* **Unknown metrics**: the footer shows `· free` for a verified-free model and
+  leaves out the cost and credits it was never given — no zero is invented and no
+  row is spent on `unavailable`.
 * **Landing panel**: before the first prompt the screen shows the guidance panel
   (getting started, keys, session) centred under the banner, with the footer's
   metrics below — no dead space.

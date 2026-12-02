@@ -228,9 +228,11 @@ their own limits are in [sessions.md](sessions.md),
   catalog has exactly two such models: `recursive/flint-v1.0:free` and
   `stealth/glyph-cluster:free` ("free while the tier lasts", up to 1000 requests
   a day). Everything else is `Unknown` and is refused unless `CMD_ALLOW_PAID=1`.
-* **Cost is therefore `unavailable` for every model**, not `$0`. Account credits
-  are also `unavailable`: the provider API exposes no balance endpoint, and the
-  extension does not invent one. A paid model with published pricing would show a
+* **Cost is therefore unknown for every model**, not `$0`. Account credits are
+  unknown too: the provider API exposes no balance endpoint, and the extension
+  does not invent one. The footer leaves both out rather than print
+  `unavailable`, so a free model shows `free` and a paid one shows nothing until
+  it has a price to report. A paid model with published pricing would show a
   computed estimate instead.
 * **The Anthropic `/messages` route is implemented and fixture-tested but not
   validated live.** No free model advertises `/messages` (it is Claude-only), and

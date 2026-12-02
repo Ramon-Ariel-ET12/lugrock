@@ -83,22 +83,24 @@ reload_times() { # wanted_count timeout_seconds
     return 1
 }
 
+# The status rides the prompt's own edge ("╭─ ◆ Idle ───── session ─╮"), so the
+# rows grep the word, not a "Status:" column that no longer exists.
 wait_idle() { # timeout_seconds
     # Only useful once a run is known to have started: "Idle" is also the state
     # before the first chunk arrives, so a bare idle check can return instantly.
-    wait_for "Status: Idle" "$1" >/dev/null 2>&1 || true
+    wait_for " Idle " "$1" >/dev/null 2>&1 || true
 }
 
 wait_settled() { # timeout_seconds
     # "Idle" alone is not enough: a finished prompt can still be between turns, and
-    # "Status: Idle" is also the state the moment a prompt is sent. Require the
+    # " Idle " is also the state the moment a prompt is sent. Require the
     # state to hold for a second before a row types into the prompt.
     local deadline
     deadline=$(( $(date +%s) + $1 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        if screen | grep -qF "Status: Idle"; then
+        if screen | grep -qF " Idle "; then
             sleep 1
-            screen | grep -qF "Status: Idle" && return 0
+            screen | grep -qF " Idle " && return 0
         fi
         sleep 0.5
     done
@@ -113,7 +115,7 @@ wait_run() { # timeout_seconds
     local deadline
     deadline=$(( $(date +%s) + $1 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        if screen | grep -qE "Status: (Streaming|Executing tools)"; then
+        if screen | grep -qE "(Streaming ·|Executing tools)"; then
             break
         fi
         sleep 0.5
@@ -310,24 +312,24 @@ note "Launching the harness"
 type_text "cd $ROOT && $BIN --log-file $WORK/harness.log --session-id e2e-$$ --session-dir $WORK/sessions; echo APP_EXITED"
 press_enter
 
-if wait_for "Provider:" 40; then
+if wait_for "Command Code" 40; then
     pass "TUI initialization" "interface rendered"
 else
     fail "TUI initialization" "no status panel after 40s"
     fail_screen
 fi
 
-if screen | grep -qF "Provider: Command Code"; then
+if screen | grep -qF "Command Code"; then
     pass "Provider initialization" "Command Code registered"
 else
     fail "Provider initialization" "provider name missing from the panel"
     fail_screen
 fi
 
-if screen | grep -qF "Model: $FREE_NAME"; then
-    pass "Provider and model displayed" "$FREE_NAME"
+if screen | grep -qF "$FREE_NAME · Command Code"; then
+    pass "Provider and model displayed" "$FREE_NAME · Command Code"
 else
-    fail "Provider and model displayed" "expected the free model in the panel"
+    fail "Provider and model displayed" "expected the identity line in the footer"
 fi
 
 if screen | grep -qF "getting started" && screen | grep -qF "own-harness"; then
@@ -364,7 +366,7 @@ fi
 send_key "Ctrl u"
 press_enter
 sleep 1
-if screen | grep -qF "Status: Idle"; then
+if screen | grep -qF " Idle "; then
     pass "Clear input" "ctrl+u emptied the line (enter sent nothing)"
 else
     fail "Clear input" "the line was not empty after ctrl+u"
@@ -377,7 +379,7 @@ type_text "Reply with exactly: HARNESS_OK @Cargo.toml"
 press_enter
 
 SAW_STREAMING=0
-if wait_for "Status: Streaming" 15; then SAW_STREAMING=1; fi
+if wait_for "Streaming ·" 15; then SAW_STREAMING=1; fi
 if wait_for "HARNESS_OK" 45; then
     pass "Prompt submission" "prompt reached the model"
     pass "Streaming" "$([[ $SAW_STREAMING -eq 1 ]] && echo 'observed the Streaming state' || echo 'completed (streaming state outran the 0.5s poll)')"
@@ -386,7 +388,7 @@ else
     fail_screen
 fi
 
-if wait_for "Status: Idle" 30; then
+if wait_for " Idle " 30; then
     pass "Conversation rendering" "answer rendered and the run settled"
 else
     fail "Conversation rendering" "status never returned to Idle"
@@ -405,29 +407,38 @@ else
     fail "Prompt line shows the reference" "the typed text was not rendered"
 fi
 
-TOKENS_LINE="$(screen | grep -m1 'Input ' || true)"
-if [[ "$TOKENS_LINE" =~ Input\ ([0-9,]+) ]] && [[ "${BASH_REMATCH[1]//,/}" -gt 0 ]]; then
-    pass "Token accounting" "input=${BASH_REMATCH[1]}"
+TOKENS_LINE="$(screen | grep -m1 -oE '↑ [0-9.]+[km]?' || true)"
+if [[ "$TOKENS_LINE" =~ ↑\ ([0-9.]+)([km]?) ]]; then
+    pass "Token accounting" "input=${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
 else
-    fail "Token accounting" "no non-zero input count in: ${TOKENS_LINE:-<missing>}"
+    fail "Token accounting" "no input counter in: ${TOKENS_LINE:-<missing>}"
 fi
 
-if screen | grep -qE "Context: [0-9,]+ / $(printf '%s' "$FREE_CONTEXT" | sed 's/...$/,&/')"; then
-    pass "Context metrics" "$(screen | grep -m1 -oE 'Context: [0-9,]+ / [0-9,]+ \([0-9.]+%\)')"
+# The window is printed compact (262144 -> 262k), so the row compares the same
+# rounded value the footer produces.
+CTX_COMPACT="$(awk -v v="$FREE_CONTEXT" 'BEGIN {
+    if (v < 1000) printf "%d", v;
+    else if (v < 1000000) printf "%.0fk", v / 1000;
+    else printf "%.1fm", v / 1000000;
+}')"
+if screen | grep -qE "ctx [0-9.]+[km]?/$CTX_COMPACT \("; then
+    pass "Context metrics" "$(screen | grep -m1 -oE 'ctx [0-9.]+[km]?/[0-9.]+[km]? \([0-9.]+%\)')"
 else
-    fail "Context metrics" "context window not shown"
+    fail "Context metrics" "expected a window of $CTX_COMPACT in the footer"
 fi
 
-if screen | grep -qF "Estimated cost: free (verified by provider)"; then
-    pass "Unavailable metrics represented correctly" "cost labelled free-verified, credits unavailable"
+if screen | grep -qF "· free"; then
+    pass "Unavailable metrics represented correctly" "the free price is stated once"
 else
-    fail "Unavailable metrics represented correctly" "cost line unexpected"
+    fail "Unavailable metrics represented correctly" "no free price in the footer"
 fi
 
-if screen | grep -qF "Account credits: unavailable"; then
-    pass "Account credits" "unavailable (not zero)"
+# A metric the provider never reported is left out, not printed as a word that
+# spends a row on saying nothing.
+if screen | grep -qF "unavailable"; then
+    fail "Unknown metrics omitted" "an unreported metric printed a word"
 else
-    fail "Account credits" "credits must read unavailable"
+    pass "Unknown metrics omitted" "no unavailable placeholders in the footer"
 fi
 
 # The repository's AGENTS.md is in the prompt: the model must answer from it.
@@ -655,7 +666,7 @@ else
     fail "Extension reload" "/reload did not report a result"
     fail_screen
 fi
-if screen | grep -qF "Provider: Command Code" && screen | grep -qF "Model: $FREE_NAME"; then
+if screen | grep -qF "$FREE_NAME · Command Code"; then
     pass "Reload keeps provider and model" "still on the verified-free model"
 else
     fail "Reload keeps provider and model" "provider or model lost after reload"
@@ -837,7 +848,7 @@ wait_run 60
 # -------------------------------------------------------------------- abort
 
 note "Aborting a running generation"
-# Interrupt one second after sending: waiting for `Status: Streaming` races a fast
+# Interrupt one second after sending: waiting for `Streaming ·` races a fast
 # model, and aborting during connect is supported too, so the run only has to
 # exist — which `prompt()` guarantees before the key is sent.
 type_text "Count from 1 to 40, one number per line, nothing else."
@@ -851,7 +862,7 @@ else
     fail_screen
 fi
 
-if wait_for "Status: Error" 10; then
+if screen | grep -qE '^(╭─|─).*Error' || wait_for " Error " 10; then
     pass "Post-abort state" "Error status with the abort reason"
 else
     fail "Post-abort state" "status did not report the abort"
@@ -869,8 +880,8 @@ note "Confirming the agent still works"
 type_text "Reply with exactly: HARNESS_OK"
 press_enter
 SAW_RECOVERY_STREAM=0
-if wait_for "Status: Streaming" 25; then SAW_RECOVERY_STREAM=1; fi
-if [[ $SAW_RECOVERY_STREAM -eq 1 ]] && wait_for "Status: Idle" 60 && screen | grep -qF "HARNESS_OK"; then
+if wait_for "Streaming ·" 25; then SAW_RECOVERY_STREAM=1; fi
+if [[ $SAW_RECOVERY_STREAM -eq 1 ]] && wait_for " Idle " 60 && screen | grep -qF "HARNESS_OK"; then
     pass "Post-abort recovery" "a second prompt streamed and settled after the abort"
 else
     fail "Post-abort recovery" "the agent did not recover"

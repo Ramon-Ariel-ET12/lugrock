@@ -50,7 +50,7 @@ wait_for_file() { # path timeout
     return 1
 }
 
-wait_idle() { wait_for "Status: Idle" "${1:-30}" >/dev/null 2>&1 || true; }
+wait_idle() { wait_for " Idle " "${1:-30}" >/dev/null 2>&1 || true; }
 type_text() { zellij --session "$SESSION" action write-chars "$1" >/dev/null 2>&1; }
 press_enter() { zellij --session "$SESSION" action write 13 >/dev/null 2>&1; }
 send_key() { zellij --session "$SESSION" action send-keys "$1" >/dev/null 2>&1; }
@@ -120,7 +120,7 @@ setsid script -qfc "stty rows $ROWS cols $COLS; exec zellij attach -c $SESSION" 
 sleep 2
 type_text "cd $WORK/ws-alpha && $BIN --log-file $WORK/harness.log --session-id probe-$$ --session-dir $SESSIONS; echo APP_EXITED"
 press_enter
-if wait_for "Provider:" 30; then
+if wait_for "Command Code" 30; then
     pass "TUI started" "in $WORK/ws-alpha"
 else
     fail "TUI started" "no interface"

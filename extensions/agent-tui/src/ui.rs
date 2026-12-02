@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::app::AppState;
@@ -138,7 +139,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
     let conversation = chunks[0];
     draw_conversation(frame, conversation, app, &look);
     if !boxed_input {
-        draw_rule(frame, chunks[1], &look);
+        draw_prompt_rule(frame, chunks[1], app, &look);
         draw_rule(frame, chunks[3], &look);
     }
     draw_input(frame, input_area, app, &look);
@@ -158,6 +159,114 @@ fn draw_interaction(frame: &mut Frame<'_>, popup: &interaction::RenderedPopup) {
     if let Some((x, y)) = popup.cursor {
         frame.set_cursor_position((x, y));
     }
+}
+
+/// The status as it rides the prompt's own edge: icon, word, and the run's age.
+fn status_caption(app: &AppState) -> (String, Role) {
+    let status = app.snapshot.status;
+    let role = match status {
+        AgentStatus::Idle => palette::role::STATUS_IDLE,
+        AgentStatus::Streaming => palette::role::STATUS_STREAMING,
+        AgentStatus::ExecutingTools => palette::role::STATUS_TOOLS,
+        AgentStatus::Error => palette::role::STATUS_ERROR,
+    };
+    let icon = match status {
+        AgentStatus::Idle => Icon::StatusIdle,
+        AgentStatus::Streaming => Icon::StatusStreaming,
+        AgentStatus::ExecutingTools => Icon::StatusTools,
+        AgentStatus::Error => Icon::StatusError,
+    };
+    (
+        format!("{} {}", app.icons.of(icon), app.status_text()),
+        role,
+    )
+}
+
+/// The session's name, shown at the right end of the prompt's edge. It is the
+/// runtime's answer, so a `/resume` renames it without the interface tracking it.
+fn session_caption(app: &AppState) -> Option<String> {
+    app.api.as_ref().and_then(|api| api.0.session_id())
+}
+
+/// The line above the prompt, carrying the captions of the whole input block:
+/// `╭─ ● Idle ─────────── session-a ─╮` when the prompt is boxed, `─ ● Idle ───
+/// ──────── session-a ─` when it is a bare line between two rules. The right
+/// caption goes first when the terminal is too narrow for both.
+fn prompt_edge(width: u16, boxed: bool, app: &AppState, look: &Look<'_>) -> Line<'static> {
+    let wall = look.style(palette::role::BORDER);
+    let (left, left_role) = status_caption(app);
+    let right = session_caption(app);
+    // Open glyph, the bar after it and the closing glyph take one column each;
+    // what is left is shared by the captions and the fill between them.
+    let usable = usize::from(width).saturating_sub(3);
+    let mut left_width = left.chars().count() + 2;
+    let mut right = right.map(|text| format!(" {text} "));
+    let mut right_width = right.as_ref().map_or(0, |text| text.chars().count());
+    if left_width + right_width > usable {
+        // The session name gives way to the status, not the other way around.
+        right = None;
+        right_width = 0;
+    }
+    if left_width > usable {
+        let keep = usable.saturating_sub(2);
+        let kept = left.chars().take(keep).collect::<String>();
+        left_width = kept.chars().count() + 2;
+        return edge_spans(
+            wall,
+            &format!(" {kept} "),
+            look.style(left_role),
+            "",
+            None,
+            usable.saturating_sub(left_width),
+            boxed,
+        );
+    }
+    let fill = usable.saturating_sub(left_width + right_width);
+    edge_spans(
+        wall,
+        &format!(" {left} "),
+        look.style(left_role),
+        right.as_deref().unwrap_or(""),
+        right.as_ref().map(|_| look.style(palette::role::MUTED)),
+        fill,
+        boxed,
+    )
+}
+
+/// Assembles the edge: wall, caption, fill, caption, wall.
+fn edge_spans(
+    wall: Style,
+    left: &str,
+    left_style: Style,
+    right: &str,
+    right_style: Option<Style>,
+    fill: usize,
+    boxed: bool,
+) -> Line<'static> {
+    let (open, close) = if boxed {
+        ("╭", "╮")
+    } else {
+        ("─", "─")
+    };
+    let mut spans = vec![
+        Span::styled(open.to_string(), wall),
+        Span::styled("─".to_string(), wall),
+        Span::styled(left.to_string(), left_style),
+        Span::styled("─".repeat(fill), wall),
+    ];
+    if let Some(style) = right_style {
+        spans.push(Span::styled(right.to_string(), style));
+    }
+    spans.push(Span::styled(close.to_string(), wall));
+    Line::from(spans)
+}
+
+/// The rule above an unboxed prompt: a plain line, captioned when it can be.
+fn draw_prompt_rule(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
+    frame.render_widget(
+        Paragraph::new(prompt_edge(area.width, false, app, look)),
+        area,
+    );
 }
 
 fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {
@@ -262,10 +371,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>
         let body = pad_to(&visible, text_width);
         let muted = look.style(palette::role::TEXT);
         let lines = vec![
-            Line::from(vec![Span::styled(
-                format!("╭{}╮", "─".repeat(width.saturating_sub(2))),
-                wall,
-            )]),
+            prompt_edge(area.width, true, app, look),
             Line::from(vec![
                 Span::styled("│ ", wall),
                 Span::styled(format!("{marker} "), style.add_modifier(Modifier::BOLD)),
@@ -541,122 +647,48 @@ fn styled(text: &str, role: Role, look: &Look<'_>) -> Line<'static> {
 }
 
 /// The footer rows, with the palette role of each cell.
+///
+/// Two rows, not six: the session's identity (`model · provider · effort`) and the
+/// key hints, then the counters and the metrics the provider actually reported.
+/// Labels are gone because the values speak for themselves, and a metric that was
+/// never reported is left out instead of printing `unavailable` beside it. The
+/// status is not here at all: it rides the prompt's own edge, where the eye
+/// already is.
 #[must_use]
 pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
     let snapshot = &app.snapshot;
-    let icons = app.icons;
-    let palette = &app.palette;
-    let provider = snapshot.model.as_ref().map_or_else(
-        || "none".to_string(),
-        |model| app.provider_name(model.id.provider.as_str()),
-    );
-    let model = snapshot
-        .model
-        .as_ref()
-        .map_or_else(|| "none".to_string(), |model| model.display_name.clone());
+    let identity = identity_line(app);
+    let usage = usage_summary(snapshot);
+    let metrics = metrics_summary(app);
 
-    let status_icon = match snapshot.status {
-        AgentStatus::Idle => Icon::StatusIdle,
-        AgentStatus::Streaming => Icon::StatusStreaming,
-        AgentStatus::ExecutingTools => Icon::StatusTools,
-        AgentStatus::Error => Icon::StatusError,
-    };
-    let status_role: Role = match snapshot.status {
-        AgentStatus::Idle => palette::role::STATUS_IDLE,
-        AgentStatus::Streaming => palette::role::STATUS_STREAMING,
-        AgentStatus::ExecutingTools => palette::role::STATUS_TOOLS,
-        AgentStatus::Error => palette::role::STATUS_ERROR,
-    };
+    let mut rows = vec![FooterRow::Split {
+        left: identity,
+        left_role: palette::role::SECONDARY,
+        right: hints(app).to_string(),
+        right_role: palette::role::MUTED,
+        right_aligned: true,
+    }];
 
-    // Unavailable metrics are a warning, a verified-free price is a success, a
-    // published price is plain text: the palette carries that meaning.
-    let cost_role: Role = match (
-        snapshot
-            .model
-            .as_ref()
-            .map_or(CostClass::Unknown, |m| m.cost_class),
-        snapshot.usage.cost.is_some(),
-    ) {
-        (CostClass::VerifiedFree, _) => palette::role::SUCCESS,
-        (_, true) => palette::role::TEXT,
-        _ => palette::role::WARN,
-    };
-    let credits_role: Role = if snapshot.credits.is_some() {
-        palette::role::TEXT
-    } else {
-        palette::role::WARN
-    };
-    let context_role: Role = if snapshot.context.tokens.is_some() {
-        palette::role::TEXT
-    } else {
-        palette::role::WARN
-    };
-
-    let mut rows = vec![
-        FooterRow::Split {
-            left: format!("{} Status: {}", icons.of(status_icon), app.status_text()),
-            left_role: status_role,
-            right: hints(app).to_string(),
-            right_role: palette::role::MUTED,
-            right_aligned: true,
-        },
-        FooterRow::Split {
-            left: format!("{} Provider: {provider}", icons.of(Icon::Provider)),
-            left_role: palette::role::SECONDARY,
-            right: format!(
-                "{} Model: {model}{}",
-                icons.of(Icon::Model),
-                thinking_suffix(snapshot.thinking_level)
-            ),
-            right_role: palette::role::SECONDARY,
-            right_aligned: false,
-        },
-        FooterRow::Full {
-            text: usage_line(icons, snapshot),
+    match (usage.is_empty(), metrics.is_empty()) {
+        // Nothing spent yet: the price and the window are the whole line, on the
+        // left where the eye starts, not pushed to a far edge on their own.
+        (true, false) => rows.push(FooterRow::Full {
+            text: metrics,
+            role: metrics_role(snapshot),
+        }),
+        (false, true) => rows.push(FooterRow::Full {
+            text: usage,
             role: palette::role::TEXT,
-        },
-        FooterRow::Split {
-            left: format!(
-                "{} Context: {}",
-                icons.of(Icon::Context),
-                format::context(&snapshot.context)
-            ),
-            left_role: context_role,
-            right: format!(
-                "{} Estimated cost: {}",
-                icons.of(Icon::Cost),
-                format::cost(
-                    snapshot.usage.cost.as_ref(),
-                    snapshot
-                        .model
-                        .as_ref()
-                        .map_or(CostClass::Unknown, |model| model.cost_class)
-                )
-            ),
-            right_role: cost_role,
-            right_aligned: false,
-        },
-        FooterRow::Split {
-            left: format!(
-                "{} Account credits: {}",
-                icons.of(Icon::Credits),
-                format::credits(snapshot.credits.as_ref())
-            ),
-            left_role: credits_role,
-            right: if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
-                format!(
-                    "{} Queued {} steering / {} follow-up",
-                    icons.of(Icon::Queued),
-                    snapshot.queues.steering,
-                    snapshot.queues.follow_up
-                )
-            } else {
-                String::new()
-            },
-            right_role: palette::role::INFO,
-            right_aligned: false,
-        },
-    ];
+        }),
+        (false, false) => rows.push(FooterRow::Split {
+            left: usage,
+            left_role: palette::role::TEXT,
+            right: metrics,
+            right_role: metrics_role(snapshot),
+            right_aligned: true,
+        }),
+        (true, true) => {}
+    }
 
     // The mode is not derived from agent state: it belongs to whichever extension
     // offers modes, and the interface only reports it. `shift+tab` is the key that
@@ -668,13 +700,20 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
             format!(" · {}", mode.description)
         };
         rows.push(FooterRow::Full {
-            text: format!(
-                "{} Mode: {}{}  ⇧⇥ cycle",
-                icons.of(Icon::Keys),
-                mode.name,
-                description
-            ),
+            text: format!("{}{}  ⇧⇥ cycle", mode.name, description),
             role: palette::role::ACCENT,
+        });
+    }
+
+    if snapshot.queues.steering > 0 || snapshot.queues.follow_up > 0 {
+        rows.push(FooterRow::Full {
+            text: format!(
+                "{} queued {} steering / {} follow-up",
+                app.icons.of(Icon::Queued),
+                snapshot.queues.steering,
+                snapshot.queues.follow_up
+            ),
+            role: palette::role::INFO,
         });
     }
 
@@ -682,19 +721,90 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
         rows.push(FooterRow::Full {
             text: format!(
                 "{} extension failed: {name} — {error}",
-                icons.of(Icon::Error)
+                app.icons.of(Icon::Error)
             ),
             role: palette::role::CRITICAL,
         });
     }
     if let Some(error) = &app.error {
         rows.push(FooterRow::Full {
-            text: format!("{} error: {error}", icons.of(Icon::Error)),
+            text: format!("{} error: {error}", app.icons.of(Icon::Error)),
             role: palette::role::ERROR,
         });
     }
-    let _ = palette;
     rows
+}
+
+/// `Glyph Cluster · Command Code · thinking medium`: one line for what is
+/// answering, in the order the question is asked (model, provider, effort).
+fn identity_line(app: &AppState) -> String {
+    let snapshot = &app.snapshot;
+    let Some(model) = &snapshot.model else {
+        return "no model".to_string();
+    };
+    let provider = app.provider_name(model.id.provider.as_str());
+    let mut line = format!("{} · {provider}", model.display_name);
+    let effort = thinking_suffix(snapshot.thinking_level);
+    if !effort.is_empty() {
+        let _ = write!(line, " · thinking {}", snapshot.thinking_level.as_str());
+    }
+    line
+}
+
+/// The counters, compact and only when something ran: `↑ 12.3k · ↓ 4.5k · total 17k`.
+fn usage_summary(snapshot: &harness_api::AgentSnapshot) -> String {
+    let usage = &snapshot.usage;
+    let cache = usage.cache_read.saturating_add(usage.cache_write);
+    if usage.input == 0 && usage.output == 0 && cache == 0 && usage.total_tokens == 0 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if usage.input > 0 {
+        parts.push(format!("↑ {}", format::compact(usage.input)));
+    }
+    if usage.output > 0 {
+        parts.push(format!("↓ {}", format::compact(usage.output)));
+    }
+    if cache > 0 {
+        parts.push(format!("cache {}", format::compact(cache)));
+    }
+    if usage.total_tokens > 0 {
+        parts.push(format!("total {}", format::compact(usage.total_tokens)));
+    }
+    parts.join(" · ")
+}
+
+/// The metrics the provider reported: `ctx 12.3k/200k (6%) · free`.
+fn metrics_summary(app: &AppState) -> String {
+    let snapshot = &app.snapshot;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(context) = format::context_compact(&snapshot.context) {
+        parts.push(format!("ctx {context}"));
+    }
+    let class = snapshot
+        .model
+        .as_ref()
+        .map_or(CostClass::Unknown, |model| model.cost_class);
+    if let Some(cost) = format::cost_compact(snapshot.usage.cost.as_ref(), class) {
+        parts.push(cost);
+    }
+    if let Some(credits) = format::credits_compact(snapshot.credits.as_ref()) {
+        parts.push(format!("{credits} left"));
+    }
+    parts.join(" · ")
+}
+
+/// A verified-free price is a success, a priced one is plain text; an unknown
+/// price is not a warning here, because nothing claims a number it does not have.
+fn metrics_role(snapshot: &harness_api::AgentSnapshot) -> Role {
+    match snapshot
+        .model
+        .as_ref()
+        .map_or(CostClass::Unknown, |model| model.cost_class)
+    {
+        CostClass::VerifiedFree => palette::role::SUCCESS,
+        _ => palette::role::TEXT,
+    }
 }
 
 /// The footer flattened, one line per rendered row on a narrow terminal.
@@ -723,23 +833,6 @@ fn thinking_suffix(level: harness_api::ThinkingLevel) -> String {
     } else {
         format!(" · thinking {}", level.as_str())
     }
-}
-
-fn usage_line(icons: IconPack, snapshot: &harness_api::AgentSnapshot) -> String {
-    let usage = &snapshot.usage;
-    format!(
-        "{} Input {}   {} Output {}   {} Cache read {}   {} Cache write {}   {} Total {}",
-        icons.of(Icon::Input),
-        format::tokens(usage.input),
-        icons.of(Icon::Output),
-        format::tokens(usage.output),
-        icons.of(Icon::CacheRead),
-        format::tokens(usage.cache_read),
-        icons.of(Icon::CacheWrite),
-        format::tokens(usage.cache_write),
-        icons.of(Icon::Total),
-        format::tokens(usage.total_tokens),
-    )
 }
 
 fn hints(app: &AppState) -> &'static str {
@@ -1339,5 +1432,104 @@ mod tests {
         ];
         assert_eq!(footer_height(&rows, 120), 2);
         assert_eq!(footer_height(&rows, 60), 3);
+    }
+
+    fn footer_app(snapshot: harness_api::AgentSnapshot) -> AppState {
+        let mut app = AppState::with_root(snapshot, std::path::PathBuf::from("/tmp"));
+        app.icons = IconPack::Ascii;
+        app
+    }
+
+    fn model(display_name: &str) -> ModelInfo {
+        ModelInfo {
+            id: harness_api::ModelId::new("command-code", "stealth/glyph-cluster:free"),
+            display_name: display_name.into(),
+            cost_class: CostClass::VerifiedFree,
+            ..ModelInfo::default()
+        }
+    }
+
+    #[test]
+    fn the_identity_line_reads_model_then_provider_then_effort() {
+        let mut snapshot = harness_api::AgentSnapshot::empty();
+        snapshot.model = Some(model("Glyph Cluster"));
+        snapshot.thinking_level = harness_api::ThinkingLevel::Medium;
+        let app = footer_app(snapshot);
+        let first = footer_text(&app).remove(0);
+        assert!(
+            first.starts_with("Glyph Cluster · command-code · thinking medium"),
+            "labels are gone and the three facts share one line: {first:?}"
+        );
+
+        let mut off = harness_api::AgentSnapshot::empty();
+        off.model = Some(model("Glyph Cluster"));
+        let app = footer_app(off);
+        let first = footer_text(&app).remove(0);
+        assert!(
+            first.starts_with("Glyph Cluster · command-code") && !first.contains("thinking"),
+            "no effort is claimed when reasoning is off: {first:?}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_rule_is_captioned_when_the_input_is_not_boxed() {
+        let mut snapshot = harness_api::AgentSnapshot::empty();
+        snapshot.model = Some(model("Glyph Cluster"));
+        let app = footer_app(snapshot);
+        let look = Look::new(&app);
+        let line = prompt_edge(40, false, &app, &look);
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(text.chars().count(), 40, "the rule fills its width: {text}");
+        assert!(text.contains(" Idle "), "the status is captioned: {text}");
+        assert!(
+            !text.contains('╭') && !text.contains('╮'),
+            "a bare rule has no corners: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_metric_takes_no_row_and_no_words() {
+        let snapshot = harness_api::AgentSnapshot::empty();
+        let app = footer_app(snapshot);
+        let text = footer_text(&app).join("\n");
+        assert!(
+            !text.contains("unavailable"),
+            "nothing reports a value it does not have: {text}"
+        );
+        assert!(
+            text.contains("no model"),
+            "the absence is stated once: {text}"
+        );
+    }
+
+    #[test]
+    fn counters_are_compact_and_land_beside_the_metrics() {
+        let mut snapshot = harness_api::AgentSnapshot::empty();
+        snapshot.model = Some(model("Glyph Cluster"));
+        snapshot.usage = harness_api::UsageTotals {
+            input: 12_345,
+            output: 4_500,
+            cache_read: 3_000,
+            cache_write: 0,
+            total_tokens: 19_845,
+            cost: None,
+            ..harness_api::UsageTotals::default()
+        };
+        snapshot.context = ContextUsage {
+            tokens: Some(12_345),
+            context_window: 200_000,
+            percent: Some(6.17),
+        };
+        let app = footer_app(snapshot);
+        let rows = footer_text(&app);
+        assert!(
+            rows.iter().any(|row| row
+                == "↑ 12.3k · ↓ 4.5k · cache 3k · total 19.8k   ctx 12.3k/200k (6%) · free"),
+            "counters and metrics share one row: {rows:?}"
+        );
     }
 }

@@ -139,14 +139,14 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/live.rs` (1) | opt-in live test: a no-op unless `CMD_LIVE_TEST=1` and a key are set; loads the real catalog, asserts every model is routable, streams a verified-free model, and reports an exhausted free quota as a skip |
 | `tests/provider_integration.rs` (30) | catalog fetch over HTTP, the live shape, rich metadata mapping, refresh replacing the catalog and keeping it on failure, cached discovery not re-fetching, chat/responses/messages streams end to end against `wiremock`, auth and Anthropic headers, ZDR header, ZDR 422, 401/403/400 classification, wrong-route and unknown-model refusal, paid-model refusal, a 413-sized body refused before sending, 429 retried then succeeding, 400 not retried, Responses reasoning item not duplicating a function call, `response.incomplete` → Length, a stream without a terminal event becoming an error, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 
-### `agent-tui` (207)
+### `agent-tui` (214)
 
 | Module | What it proves |
 |---|---|
-| `format.rs` (5) | thousands separators, "unavailable" is never zero, free vs priced vs unknown cost, context rendering, usage line |
+| `format.rs` (7) | thousands separators, "unavailable" is never zero, free vs priced vs unknown cost, context rendering, and the compact forms the footer uses (`12.3k`, `262k`, `free`) with an unreported metric returning nothing, usage line |
 | `keys.rs` (6) | editing keys, Enter, Esc/Ctrl+C semantics by run state, Ctrl+Q, Tab, Ctrl+U, Ctrl+E, and arrows that leave the transcript alone (the wheel arrives as arrows in the alternate screen) |
 | `app.rs` (8) | input editing and cursor, submit/blank, abort vs quit, scroll clamping, provider names, elapsed tracking, extension failure reporting, notice capping |
-| `ui.rs` (1) | footer height stacking, and the completion popup spanning the terminal instead of a narrow column |
+| `ui.rs` (5) | footer height stacking and the completion popup spanning the terminal instead of a narrow column; the identity line reads `model · provider · thinking` and drops the effort when it is off; an unknown metric takes no row and no word; counters are compact and share the row with the metrics; a bare prompt rule is captioned across its whole width |
 | `layout.rs` (8) | word wrapping (width, hard breaks, unicode, empty paragraphs), padding and wrapping in terminal columns (CJK and emoji stay inside the budget) |
 | `design.rs` (17) | `cards` frames what the model is sent and fills the rest (the default), `claude` is marker lines with neutral bodies, dimmed reasoning, nested results, a borderless completion list and no fills; a title overrides a static caption; a card is divided into header, body and footer by two rules, with the input in the header and the details as the last row inside the frame, and a marker line shows both as extra rows; a band pads to the block width and paints every cell while an unfilled marker keeps its natural width; unknown blocks fall back; a block can be restyled like a theme would; names, aliases and the default; every design styles every block the interface asks for; a custom `Design` owns its layout; card rows are exactly the card width at wide and narrow widths, including wide glyphs |
 | `palette.rs` (9) | color parsing (hex/name/index) and round-trip, dotted fallback chain, open roles, overrides that accept new roles and reject bad colors without dropping good ones, the default palette defines every role the interface asks for, per-tool roles, override-spec parsing |
@@ -156,7 +156,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `sessions.rs` (5) | the selector's rows: both tabs exist and Workspace holds only the exact directory, the current and a held session are disabled with their reason, empty states are per tab, it is searchable and cancellable, and a long title is clamped while the directory and message count are shown |
 | `command.rs` (4) | `/name arguments` becomes a named invocation (unknown names are reported by the runtime, not here), and `/skill:<name>` keeps the name and arguments apart, with an unusable name reported as a skill error |
 | `interaction.rs` (38) | the reusable component without a terminal: a single choice starts on its default and submits it; a sectioned list renders a heading per section with a gap between them and hides a heading whose options are all filtered out, the search matches a heading and narrows to that section, and the scroll offset counts rendered rows; navigation skips disabled rows and stops at the ends; a multi-select toggles with space, submits the set and refuses one below its minimum; required notes block a submit and then travel with the answer, while typing with the list focused edits nothing; a text request edits one value (home/backspace/delete at both ends), refuses an empty required value and enforces the character limit in place; both confirmation outcomes work and a `dangerous` confirmation puts the safe row first; a form moves between fields, submits their values, enforces a required one, and changes a select field with the arrows; escape cancels only when allowed; Ctrl chords stay with the interface; a long list scrolls a ten-row window that follows the highlight; a late request waits behind the open one and a duplicate announcement is presented once; and the renderer marks the highlight, the checks, the descriptions, the disabled reasons and the focused field with its cursor, shows a refused submit in the body, keeps every row exactly the block width, and drops the body before the header and hints on a short screen |
-| `lib.rs` (76) | rendered screens via `TestBackend`: idle, streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing what the model is sent (a tool call and its result are one card: title, the `$ command` header region, a dividing rule, the output, a second rule and the `done in 4 ms` footer; a failed result keeps its card with `failed in 7 ms`) and painting a full-width band for reasoning, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), the popup spans the available width; `↑` recalls what was just sent and `↓` returns to the draft, a resumed transcript is already recallable, and an open completion list still owns the arrows |
+| `lib.rs` (79) | rendered screens via `TestBackend`: idle (identity line, no labels, no zero counters, no `unavailable`), the status and the session name on the prompt's edge (and the name giving way on a narrow terminal), streaming, error, metrics from the snapshot, prompt vs steer, Esc/Ctrl+C, event refresh, failed extension, rejected command, `/reload` reporting, `/reload` failure, `/help` + `/quit`, unknown command; `@path` attachments in the prompt, directory listings, missing-path recovery, chip rendering, Tab completion (file and directory), Esc closing the list, Ctrl+U, palette roles painted per message/tool/metric (asserted on cell colors), `/reload` keeping the palette, the landing panel listing the registered tools and the active design (and saying so when there are none), the `cards` design framing what the model is sent (a tool call and its result are one card: title, the `$ command` header region, a dividing rule, the output, a second rule and the `done in 4 ms` footer; a failed result keeps its card with `failed in 7 ms`) and painting a full-width band for reasoning, the default design drawing no frames, `/tools` listing and reporting an empty set, a custom design supplied by a test changing the output — proof the interface renders through whatever design it is given, a prompt typed in the window between an abort and `agent_end` reaching the model instead of being queued into a dead run (a refused prompt hands the line back with a notice, so nothing is lost), the claude design keeping the icon-pack glyphs while nesting tool output, the framed prompt box, and the completion list following the design (borderless with a header, or framed); a slash opens the command menu, tab fills it, and enter runs the highlighted command (without tab), while plain text containing a slash opens nothing; installed skills are offered by name (`/skill:pdf-tools`) rather than as a `/skill:<name>` placeholder, a non-invocable skill is not offered, the wheel scrolls the transcript but is dropped while a list is open (so it cannot move the highlight), the popup spans the available width; `↑` recalls what was just sent and `↓` returns to the draft, a resumed transcript is already recallable, and an open completion list still owns the arrows |
 
 ## Live smoke (needs credentials)
 
@@ -211,8 +211,8 @@ What it does:
 4. creates one temporary session (`harness-e2e-<pid>`) on a sized pty
    (`stty rows 44 cols 132`) and records every pre-existing session;
 5. launches the real binary in that pane and drives it with
-   `zellij action write-chars` / `write` / `send-keys`, waiting for `Status: Idle`
-   before every scripted prompt (a prompt typed while a run is live becomes a
+   `zellij action write-chars` / `write` / `send-keys`, waiting for ` Idle ` on the
+   prompt's edge before every scripted prompt (a prompt typed while a run is live becomes a
    steering message, which would make a later row race the queue);
 6. asserts on `zellij action dump-screen` output, not on application logs;
 7. kills and deletes only its own session, then verifies every pre-existing
@@ -301,8 +301,8 @@ reload (the lifecycle is idempotent), and a second command after the reload that
 proves the recomposed tool set still runs. The rows
 it reports also include the ones in the brief (provider and TUI initialization,
 free-model verification, provider/model display, prompt submission, streaming,
-conversation rendering, token accounting, context metrics, unavailable
-cost/credits, abort, post-abort recovery, terminal rendering, clean shutdown and
+conversation rendering, token accounting, context metrics, the free price and
+unknown metrics being left out, abort, post-abort recovery, terminal rendering, clean shutdown and
 session isolation) plus the ones it needs for this build: **extension reload**,
 **reload keeps provider and model**, **second reload**, **tool registered**,
 **tool call rendered**, **tool executed**, **tool result in transcript**,
@@ -327,17 +327,19 @@ cd <repo> && ./target/debug/own-harness --log-file /tmp/harness.log
 
 Then, watching the real screen:
 
-1. confirm `Provider: Command Code`, `Model: Flint`, `Status: Idle`;
+1. confirm the identity line (`<model> · Command Code`), the mode row, and
+   ` Idle ` captioned on the prompt's top edge beside the session name;
 2. type `Reply with exactly: HARNESS_OK`, press Enter;
-3. watch the text arrive incrementally and `Status: Streaming` → `Status: Idle`;
-4. read the counters: `Input …`, `Output …`, `Context: … / 262,144`, and
-   `Estimated cost: free (verified by provider)`, `Account credits: unavailable`;
+3. watch the text arrive incrementally and the edge read `Streaming · <age>s`,
+   then `Idle` again;
+4. read the counters: `↑ …`, `↓ …`, `total …`, `ctx … / … (` — compact, with no
+   `unavailable` placeholders;
 5. type `@Cargo.t` and press `Tab`; confirm the line completes to `@Cargo.toml`,
    then press `Ctrl+U` to clear it;
 6. type `/reload`, press Enter; confirm a `· reloaded …` line appears and the
    footer is unchanged;
 7. type `Count from 1 to 40, one number per line.`, press Enter, press `Esc`
-   while streaming, confirm `error  Operation aborted` and `Status: Error`;
+   while streaming, confirm `error  Operation aborted` and `Error` on the edge;
 8. type `Reply with exactly: HARNESS_OK` again, confirm the agent still answers;
 9. press `Ctrl+Q`; confirm the shell prompt returns and accepts `echo ok`;
 10. `zellij kill-session harness-manual` and `zellij delete-session harness-manual`.

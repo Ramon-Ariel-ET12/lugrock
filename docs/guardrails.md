@@ -78,7 +78,7 @@ The extension contributes its modes to the generic mode contract
 (`CapabilityKind::Modes`), so the interface can show and change them without
 knowing the policy exists:
 
-* the footer carries `Mode: auto · <one line about it>  ⇧⇥ cycle`;
+* the footer carries `auto · <one line about it>  ⇧⇥ cycle`;
 * **`Shift+Tab`** cycles the modes in the order `/guardrails modes` lists them;
 * **`/mode`** opens the shared picker (the same component as `/model`),
   preselecting the active mode, and switches on the answer.

@@ -2,6 +2,11 @@
 //!
 //! Rule: a value the runtime could not determine is rendered as `unavailable`,
 //! never as zero. A published zero price is the only zero that is displayed.
+//!
+//! The footer uses the `*_compact` forms: they return `None` for a value the
+//! provider never reported, so an unknown metric is left out of the line instead
+//! of spending width on the word `unavailable`. The labelled forms stay for the
+//! places that must say it out loud.
 
 use harness_api::{AccountCredits, ContextUsage, Cost, CostClass, Usage, UsageTotals};
 
@@ -72,6 +77,63 @@ pub fn credits(credits: Option<&AccountCredits>) -> String {
     }
 }
 
+/// Compact token count: `842`, `12.3k`, `1.2m`.
+///
+/// Width is the point: the footer shows five counters beside three metrics on one
+/// line, so the numbers must not carry thousand separators.
+#[must_use]
+pub fn compact(value: u64) -> String {
+    if value < 1_000 {
+        return value.to_string();
+    }
+    let (unit, suffix) = if value < 1_000_000 {
+        (1_000, "k")
+    } else {
+        (1_000_000, "m")
+    };
+    // Integer arithmetic, so a huge counter cannot lose a digit to a float.
+    let whole = value / unit;
+    let tenth = (value % unit) * 10 / unit;
+    // Three significant digits keep every counter short without inventing
+    // precision: `262k` for a context window, `12.3k` for a spend.
+    if whole >= 100 || tenth == 0 {
+        format!("{whole}{suffix}")
+    } else {
+        format!("{whole}.{tenth}{suffix}")
+    }
+}
+
+/// `12.3k/200k (6%)`, or nothing when the provider never reported the size.
+#[must_use]
+pub fn context_compact(usage: &ContextUsage) -> Option<String> {
+    let used = usage.tokens?;
+    if usage.context_window == 0 {
+        return None;
+    }
+    let window = compact(usage.context_window);
+    Some(match usage.percent {
+        Some(percent) => format!("{}/{window} ({percent:.0}%)", compact(used)),
+        None => format!("{}/{window}", compact(used)),
+    })
+}
+
+/// `free`, a dollar amount, or nothing when no price is known.
+#[must_use]
+pub fn cost_compact(cost: Option<&Cost>, class: CostClass) -> Option<String> {
+    match class {
+        CostClass::VerifiedFree => Some("free".to_string()),
+        CostClass::Priced => cost.map(|cost| format_dollars(cost.total)),
+        CostClass::Unknown => None,
+    }
+}
+
+/// A remaining credit balance, or nothing when there is none to report.
+#[must_use]
+pub fn credits_compact(credits: Option<&AccountCredits>) -> Option<String> {
+    let remaining = credits?.remaining?;
+    Some(format_dollars(remaining))
+}
+
 /// Formats one usage counter for a one-line summary.
 #[must_use]
 pub fn usage_summary(usage: &Usage) -> String {
@@ -114,6 +176,38 @@ mod tests {
         assert_eq!(tokens(1_000), "1,000");
         assert_eq!(tokens(262_144), "262,144");
         assert_eq!(tokens(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn compact_counts_stay_readable_and_short() {
+        assert_eq!(compact(0), "0");
+        assert_eq!(compact(999), "999");
+        assert_eq!(compact(1_000), "1k");
+        assert_eq!(compact(12_345), "12.3k");
+        assert_eq!(compact(200_000), "200k");
+        assert_eq!(compact(1_200_000), "1.2m");
+    }
+
+    #[test]
+    fn the_compact_metrics_leave_out_what_was_never_reported() {
+        let unknown = ContextUsage {
+            tokens: None,
+            context_window: 0,
+            percent: None,
+        };
+        assert_eq!(context_compact(&unknown), None, "no size, no claim");
+        let known = ContextUsage {
+            tokens: Some(12_345),
+            context_window: 200_000,
+            percent: Some(6.17),
+        };
+        assert_eq!(context_compact(&known).as_deref(), Some("12.3k/200k (6%)"));
+        assert_eq!(cost_compact(None, CostClass::Unknown), None);
+        assert_eq!(
+            cost_compact(Some(&Cost::default()), CostClass::VerifiedFree).as_deref(),
+            Some("free")
+        );
+        assert_eq!(credits_compact(None), None);
     }
 
     #[test]

@@ -662,7 +662,7 @@ impl AppState {
             return base;
         }
         match self.elapsed_secs() {
-            Some(elapsed) => format!("{base}  {elapsed:.1}s"),
+            Some(elapsed) => format!("{base} · {elapsed:.1}s"),
             None => base,
         }
     }

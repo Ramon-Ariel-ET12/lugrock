@@ -1199,7 +1199,7 @@ mod tests {
     fn model_info(model: String) -> ModelInfo {
         ModelInfo {
             id: ModelId::new("command-code", model),
-            display_name: "Flint".into(),
+            display_name: "Glyph Cluster".into(),
             api_format: harness_api::ApiFormat::OpenAiChatCompletions,
             context_window: 262_144,
             max_output_tokens: None,
@@ -1662,20 +1662,25 @@ mod tests {
         let mut app = bootstrap(runtime.as_ref());
         let screen = render_ascii(&mut app, 100, 30);
 
-        assert!(screen.contains("Provider: Command Code"), "{screen}");
-        assert!(screen.contains("Model: Flint"), "{screen}");
-        assert!(screen.contains("Status: Idle"));
-        assert!(screen.contains("Input 0"));
-        assert!(screen.contains("Cache write 0"));
-        assert!(screen.contains("Context: unavailable"));
+        // Identity is one line: model, provider, effort. No labels.
+        assert!(screen.contains("Glyph Cluster · Command Code"), "{screen}");
         assert!(
-            screen.contains("Estimated cost: free (verified by provider)"),
-            "a verified-free model is labelled, not priced"
+            !screen.contains("Provider:"),
+            "no labelled column: {screen}"
         );
-        assert!(screen.contains("Account credits: unavailable"));
+        // The status rides the prompt's edge, not a footer row.
+        assert!(screen.contains(" Idle "), "{screen}");
+        assert!(!screen.contains("Status: Idle"), "{screen}");
+        // A counter nothing has spent yet is not printed at all.
+        assert!(!screen.contains("Input 0"), "{screen}");
+        assert!(!screen.contains("unavailable"), "{screen}");
+        assert!(
+            screen.contains("free"),
+            "a verified-free model says so, unpriced"
+        );
         // Claude-Code-style chrome: banner, landing panel, prompt marker, hints.
         assert!(
-            screen.contains("own-harness 0.1.0 · Command Code · Flint"),
+            screen.contains("own-harness 0.1.0 · Command Code · Glyph Cluster"),
             "{screen}"
         );
         assert!(
@@ -1721,7 +1726,10 @@ mod tests {
             "the answer is a card:\n{screen}"
         );
         assert!(screen.contains("streaming…"));
-        assert!(screen.contains("Status: Streaming"));
+        assert!(
+            screen.contains(" Streaming · "),
+            "status and run age: {screen}"
+        );
     }
 
     #[tokio::test]
@@ -1746,7 +1754,10 @@ mod tests {
         app.refresh(snapshot);
 
         let screen = render_ascii(&mut app, 100, 30);
-        assert!(screen.contains("Status: Error"));
+        assert!(
+            screen.contains(" Error"),
+            "the prompt edge names it: {screen}"
+        );
         assert!(screen.contains("x Operation aborted"), "{screen}");
     }
 
@@ -1775,14 +1786,18 @@ mod tests {
             app
         };
         let screen = render(&app_app, 100, 30);
-        assert!(screen.contains("Input 10"));
-        assert!(screen.contains("Output 32"));
-        assert!(screen.contains("Cache read 4"));
+        // Compact counters, no labels, only what the provider reported.
+        assert!(screen.contains("↑ 10"), "{screen}");
+        assert!(screen.contains("↓ 32"), "{screen}");
+        assert!(screen.contains("cache 4"), "{screen}");
         assert!(
-            screen.contains("Total 42"),
+            screen.contains("total 42"),
             "the panel shows the reported total"
         );
-        assert!(screen.contains("42 / 262,144 (0.02%)"));
+        assert!(
+            screen.contains("ctx 42/262k (0%)"),
+            "the context is compact: {screen}"
+        );
     }
 
     #[tokio::test]
@@ -1957,7 +1972,7 @@ mod tests {
         let screen = render(&app, 120, 30);
         assert!(screen.contains("extension failed: Command Code Provider"));
         assert!(screen.contains("CMD_API_KEY is not set"));
-        assert!(screen.contains("Model: none"));
+        assert!(screen.contains("no model"), "{screen}");
     }
 
     #[tokio::test]
@@ -3191,7 +3206,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_metrics_are_a_warning_and_free_is_a_success() {
+    async fn a_free_model_paints_its_price_as_a_success() {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut app = bootstrap(runtime.as_ref());
         app.icons = icons::IconPack::Ascii;
@@ -3200,16 +3215,22 @@ mod tests {
             (palette::role::SUCCESS, "#00aa00"),
         ]);
 
+        let mut snapshot = runtime.snapshot();
+        snapshot.context = ContextUsage {
+            tokens: Some(42),
+            context_window: 262_144,
+            percent: Some(0.016),
+        };
+        app.refresh(snapshot);
         let buffer = render_buffer(&app, 120, 40);
         assert_eq!(
-            fg_of(&buffer, "Account credits: unavailable"),
-            Some(ratatui::style::Color::Rgb(0xaa, 0x00, 0x00)),
-            "an unavailable balance is a warning, not plain text"
-        );
-        assert_eq!(
-            fg_of(&buffer, "Estimated cost:"),
+            fg_of(&buffer, "· free"),
             Some(ratatui::style::Color::Rgb(0x00, 0xaa, 0x00)),
             "a verified-free model is a success"
+        );
+        assert!(
+            fg_of(&buffer, "unavailable").is_none(),
+            "an unreported metric takes no row at all"
         );
     }
 
@@ -3227,9 +3248,9 @@ mod tests {
         assert_eq!(app.palette, before, "reloading extensions keeps the theme");
         let buffer = render_buffer(&app, 100, 40);
         assert_eq!(
-            fg_of(&buffer, "Provider:"),
+            fg_of(&buffer, "Glyph Cluster · Command Code"),
             Some(ratatui::style::Color::Rgb(0xcb, 0xa6, 0xf7)),
-            "the secondary role still paints the provider line"
+            "the secondary role still paints the identity line"
         );
     }
 
@@ -3344,7 +3365,7 @@ mod tests {
         let mut app = bootstrap(runtime.as_ref());
         let screen = render_ascii(&mut app, 120, 30);
         assert!(
-            screen.contains("Mode: Plan"),
+            screen.contains("Plan") && screen.contains("⇧⇥ cycle"),
             "the footer reports the active mode: {screen}"
         );
         assert!(
@@ -3362,7 +3383,7 @@ mod tests {
             "the interface follows the switch"
         );
         let screen = render_ascii(&mut app, 120, 30);
-        assert!(screen.contains("Mode: Auto"), "{screen}");
+        assert!(screen.contains("Auto  ⇧⇥ cycle"), "{screen}");
         assert!(screen.contains("mode set to Auto"), "{screen}");
 
         // Wraps around, and a runtime with no modes says so instead of guessing.
@@ -3388,6 +3409,54 @@ mod tests {
             "the runtime's absence is reported: {:?}",
             app.error
         );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_edge_carries_the_status_the_run_age_and_the_session() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        let api: Arc<dyn FrontendApi> = runtime.clone();
+        app.api = Some(crate::app::ApiHandle(api));
+
+        let idle = render_ascii(&mut app, 100, 30);
+        let edge = idle
+            .lines()
+            .find(|row| row.contains(" Idle "))
+            .expect("the status rides the prompt edge");
+        assert!(edge.starts_with("╭─"), "the edge is the box top: {edge:?}");
+        assert!(
+            edge.contains("current"),
+            "the session name ends it: {edge:?}"
+        );
+        assert_eq!(
+            edge.trim_end_matches(' ').chars().last(),
+            Some('╮'),
+            "and the name sits inside the box: {edge:?}"
+        );
+        assert!(
+            !idle.contains("Status:"),
+            "no footer row repeats it:\n{idle}"
+        );
+
+        // A running turn shows its age on the same edge.
+        let mut running = runtime.snapshot();
+        running.run_id = Some(RunId::new("run-1"));
+        running.status = AgentStatus::Streaming;
+        app.refresh(running);
+        let streaming = render_ascii(&mut app, 100, 30);
+        assert!(
+            streaming.contains("Streaming · "),
+            "the age is part of the status: {streaming}"
+        );
+
+        // The session name is the first thing to go when the line is tight; the
+        // status stays, because it is the one that changes.
+        let narrow = render_ascii(&mut app, 24, 20);
+        let edge = narrow
+            .lines()
+            .find(|row| row.contains("Streaming"))
+            .expect("the status survives a narrow terminal");
+        assert!(!edge.contains("current"), "the name gives way: {edge:?}");
     }
 
     #[tokio::test]
@@ -3431,11 +3500,11 @@ mod tests {
             .expect("something is drawn");
         assert_eq!(last, hint, "the block owns the bottom of the screen");
         assert!(
-            !after.contains("Status: Idle") && !after.contains("Provider: Command Code"),
+            !after.contains("Glyph Cluster · Command Code"),
             "the footer is replaced, not pushed aside:\n{after}"
         );
         assert!(
-            !after.contains("Status:") && !after.contains("Account credits:"),
+            !after.contains(" Idle ") && !after.contains("⇧⇥ cycle"),
             "the footer rows are gone with the prompt:\n{after}"
         );
         // Nothing of the floating dialog is left: no wall beside the rows.

@@ -499,8 +499,10 @@ refuses a model whose price the catalog does not publish unless
   `tools` array still knows what it can call; `/tools` shows the same list.
 * **Terminal frontend** — Claude-Code-style transcript (role markers instead of
   frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
-  single prompt line, and a metrics footer (provider, model, status, tokens,
-  cache, context, cost, credits) built purely from public snapshots and events.
+  single prompt line, and a two-row footer: model, provider and reasoning effort
+  on one line, then the counters the provider reported — built purely from public
+  snapshots and events. The run's status and age ride the prompt's own edge,
+  beside the session name, so the footer keeps its rows for what changes.
   `@path` references attach files and directories, and typing `/` opens a
   command menu — both with completion (`⇥` fills, enter runs the highlighted
   command); slash commands cover `/reload`, `/tools`, `/help` and `/quit`. The transcript is rendered through a design (`cards` by
@@ -532,13 +534,20 @@ refuses a model whose price the catalog does not publish unless
   @Cargo.toml · 70 lines
  HARNESS_OK
 
-────────────────────────────────────────────────────────────────────────────
- Status: Idle                          ⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit
- Provider: Command Code                                  Model: Flint
- Input 594   Output 34   Cache read 0   Cache write 0   Total 628
- Context: 628 / 262,144 (0.24%)      Estimated cost: free (verified by provider)
- Account credits: unavailable
+╭─  Idle ─────────────────────────────────────────────────────────── demo ─╮
+│ ❯                                                                        │
+╰──────────────────────────────────────────────────────────────────────────╯
+Flint · Command Code                               ⏎ send · ⇥ complete · ctrl+q quit
+↑ 594 · ↓ 34 · total 628                                      ctx 628/262k (0%) · free
+Auto · Normal development inside the workspace, with the floor still on.  ⇧⇥ cycle
 ```
+
+The prompt's top edge carries the status and the run's age on the left and the
+session name on the right (the name is dropped first on a narrow terminal).
+Below it, one line names what is answering — `model · provider · thinking` — and
+the next holds the counters beside the metrics, each compact (`12.3k`, `262k`).
+A metric the provider never reported takes no room and no word: the footer says
+nothing rather than `unavailable`, and no counter appears until something ran.
 
 Glyphs come from a Nerd Font by default; `--icons ascii` (or `HARNESS_ICONS=ascii`)
 switches to a single-width fallback on a terminal without one, and the footer
