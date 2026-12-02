@@ -214,7 +214,9 @@ LIVE=1 ./scripts/e2e-sessions-zellij.sh   # same rows against the configured pro
 
 It seeds two sessions with the real binary in two directories (`--no-tui
 --session-dir … --prompt …`), starts the real interface in a throwaway
-`harness-probe-<pid>` session, and drives the selector with real keys: `Ctrl+S`
+`harness-probe-<pid>` session, checks the same two sessions from the shell (`--list-sessions` names
+both workspaces, `--resume <prefix>` moves a headless run to the session's own
+directory), and drives the selector with real keys: `Ctrl+S`
 opens it, `All` lists both workspaces, `→` leaves only the exact directory,
 typing narrows the rows, `Enter` resumes the other session in place, a `bash`
 call then runs in *that* workspace (asserted by the file it writes and by the
@@ -222,7 +224,7 @@ absence of the file in the previous directory), no duplicate session is created,
 the id stays the same, `Esc` closes, `Ctrl+Q` restores the terminal. The provider
 is `scripts/mock-provider.py`, which answers text, can emit one `bash` tool call
 on request (`RUN-BASH: …`) and scripts compaction summaries — the selector, the
-store and the runtime are the real ones. All 14 rows pass.
+store and the runtime are the real ones. All 16 rows pass.
 
 Command rows: `/help` must list the runtime's commands (`/context` included), and
 `/context` must leave a markdown file whose `## Tools` section exists. The abort

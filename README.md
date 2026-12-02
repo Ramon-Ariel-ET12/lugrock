@@ -188,7 +188,8 @@ view, `/context` and the session file still hold every message.
 
 Sizes, thresholds, timeouts and the store are configured with
 `CompactionConfig`, `--compaction-threshold`, `--compaction-keep`,
-`--no-compaction`, `--session-dir` and `--no-session-store`. The design, the
+`--no-compaction`, `--session-dir`, `--no-session-store`, `--list-sessions` and
+`--resume <id|prefix>`. The design, the
 summary template and its honest limits are in
 [docs/compaction.md](docs/compaction.md).
 
@@ -274,8 +275,18 @@ that no longer exists.
 
 ```bash
 ./target/debug/own-harness --session-dir ~/.config/own-harness/sessions   # default
-./target/debug/own-harness --no-session-store                            # memory only
+./target/debug/own-harness --no-session-store                             # memory only
+./target/debug/own-harness --list-sessions       # every stored session, newest first
+./target/debug/own-harness --resume e2e-al       # start in that session's own workspace
 ```
+
+`--list-sessions` and `--resume` are the terminal-facing half of the same two
+operations (`/resume` and `Ctrl+S` are the other half): the list shows id,
+message count, age, workspace and title, and `--resume` accepts an id or a
+unique prefix, moves the process to the session's recorded directory before
+anything reads it (instructions, Guardrails paths, the session workspace all
+follow), and refuses a session another live process holds or whose directory is
+gone.
 
 Keys in the selector: `↑`/`↓` move, `←`/`→` (or `Tab`) switch tab, printable
 characters search, `Enter` resumes, `Esc` clears the search then closes.
@@ -291,16 +302,42 @@ Two designs ship, selected with `--design` or `HARNESS_DESIGN`:
 
 | Design | Look |
 |---|---|
-| `claude` (default) | an icon per block, neutral message text, reasoning dimmed, tool output nested under its call, rounded prompt box, borderless completion list with a header |
-| `cards` | every conversation block is a rounded frame with its name in the top border, and the completion popup is framed too |
+| `cards` (default) | a rounded frame for every row the model is sent again, a filled band for every row it never sees, framed completion popup |
+| `claude` | an icon per block, neutral message text, reasoning dimmed, tool output nested under its call, rounded prompt box, borderless completion list with a header |
 
-Both stay icon-rich: the pack (Nerd Font by default, ASCII fallback) draws the
-glyph in front of every block, so the default reads like Claude Code without
-losing the icons.
+The default follows one rule: **a message the model gets is a card, anything
+else is a background.** User messages, answers, tool calls and tool results are
+replayed to the model, so they are cards; reasoning (the providers drop it from
+the replayed assistant message), `@path` chips, notices and local failures are
+only ever shown here, so they are `panel`-filled bands padded to the transcript
+width.
+
+A card has three regions: a **header** in the top border naming what is
+speaking, a **body** with the content, and a **footer** with the details — the
+duration and status of a tool call, blank-separated inside the frame:
+
+```text
+╭ bash ───────────────────────────────────────────╮
+│ bash({"command":"cargo test 2>&1 | tail -3"})    │
+╰──────────────────────────────────────────────────╯
+╭ bash ───────────────────────────────────────────╮
+│ test result: FAILED. 1 passed; 1 failed          │
+│                                                   │
+│ ✔ done in 1204 ms                                 │
+╰──────────────────────────────────────────────────╯
+```
+
+The tool's name replaces the static `tool` caption, and a failed call keeps its
+card — the failure is the color and the `✗ failed in 7 ms` footer, not a
+different shape.
+
+Both designs stay icon-rich: the pack (Nerd Font by default, ASCII fallback)
+draws the glyph in front of every block.
 
 ```bash
-./target/debug/own-harness --design cards
-./target/debug/own-harness --design compact   # bare prompt, one-row menu (see docs/designs.md)
+./target/debug/own-harness                     # cards, the default
+./target/debug/own-harness --design claude     # marker lines
+./target/debug/own-harness --design compact    # bare prompt, one-row menu (see docs/designs.md)
 HARNESS_DESIGN=cards ./target/debug/own-harness
 ```
 
@@ -308,16 +345,17 @@ HARNESS_DESIGN=cards ./target/debug/own-harness
 ╭ user ───────────────────────────────────────────╮
 │ do the thing                                     │
 ╰──────────────────────────────────────────────────╯
-╭ thinking ───────────────────────────────────────╮
-│ weighing the options                             │
+~ weighing the options                             ── a band: the model never sees it
+╭ bash ───────────────────────────────────────────╮
+│ bash({"command":"ls"})                           │
 ╰──────────────────────────────────────────────────╯
 ╭ agent ──────────────────────────────────────────╮
 │ here is the answer                               │
 ╰──────────────────────────────────────────────────╯
 ```
 
-The default `claude` design instead reads like Claude Code (icons shown as their
-ASCII fallbacks here):
+`--design claude` instead reads like Claude Code (icons shown as their ASCII
+fallbacks here):
 
 ```text
 > run the tests
@@ -343,8 +381,8 @@ dimmed and a tool result nests two columns under its call. The built-in
 `SpecDesign` is data-driven (open block name → style) and is the seam a theme
 file will use; another design can implement `render` itself and lay a block out
 however it wants. Block names are open strings, so a
-new kind (a diff, say) needs no code change in the interface. Cards are outline
-and text only — no fill — and fall back to marker lines on a narrow terminal.
+new kind (a diff, say) needs no code change in the interface. A card is outline
+and text only; a band is a fill; a narrow terminal falls back to marker lines.
 
 ## Colors
 
@@ -442,8 +480,9 @@ refuses a model whose price the catalog does not publish unless
   cache, context, cost, credits) built purely from public snapshots and events.
   `@path` references attach files and directories, and typing `/` opens a
   command menu — both with completion (`⇥` fills, enter runs the highlighted
-  command); slash commands cover `/reload`, `/tools`, `/help` and `/quit`. The transcript is rendered through a design (`claude` markers by
-  default, `cards` for framed blocks), selected with `--design`/`HARNESS_DESIGN`.
+  command); slash commands cover `/reload`, `/tools`, `/help` and `/quit`. The transcript is rendered through a design (`cards` by
+  default: a frame for what the model is sent, a band for what it is not;
+  `claude` for marker lines), selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.
 * **Colors by semantic role.** Every cell is painted from a palette keyed by role

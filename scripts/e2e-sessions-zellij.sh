@@ -4,7 +4,8 @@
 # The real binary runs in a throwaway zellij session against real persisted
 # sessions, and every selector path is driven with real keys: open, both tabs,
 # search, resume in place, the resumed workspace owning the tools, no duplicate
-# session, escape, clean exit.
+# session, escape, clean exit. Two rows check the same store from the shell
+# (`--list-sessions`, `--resume <prefix>`) before the interface starts.
 #
 # The provider is scripts/mock-provider.py, not the live API: the selector is
 # frontend/core behaviour, and a scripted provider makes the test deterministic
@@ -91,6 +92,24 @@ else
     fail "Session seeding" "see $WORK/seed-*.log"
     tail -5 "$WORK/seed-alpha.log" "$WORK/seed-beta.log"
     exit 1
+fi
+
+echo "== the same two sessions from the command line"
+LIST="$("$BIN" --list-sessions --session-dir "$SESSIONS" 2>&1)"
+if grep -qF "2 session(s)" <<<"$LIST" && grep -qF "e2e-alpha" <<<"$LIST" \
+    && grep -qF "e2e-beta" <<<"$LIST" && grep -qF "$WORK/ws-alpha" <<<"$LIST"; then
+    pass "Session list from the shell" "--list-sessions names both workspaces"
+else
+    fail "Session list from the shell" "see below"
+    printf '%s\n' "$LIST"
+fi
+(cd "$WORK/ws-beta" && "$BIN" --resume e2e-al --session-dir "$SESSIONS" --no-tui \
+    --prompt "second question alpha" --log-file "$WORK/resume-cli.log" >/dev/null 2>&1)
+if grep -qF "session workspace session=e2e-alpha workspace=$WORK/ws-alpha" "$WORK/resume-cli.log" 2>/dev/null; then
+    pass "Resume from the shell" "--resume moved the process to the session's workspace"
+else
+    fail "Resume from the shell" "see $WORK/resume-cli.log"
+    tail -5 "$WORK/resume-cli.log" 2>/dev/null
 fi
 
 echo "== launching the real binary in a throwaway zellij session"

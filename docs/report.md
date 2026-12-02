@@ -217,7 +217,7 @@ through the real runtime and the `bash` tool registered by guardrails).
 ```text
 cargo test -p harness-core --test sessions             15 passed (listing, filtering, liveness, resume)
 cargo test -p agent-tui                                200 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
-./scripts/e2e-sessions-zellij.sh                       14 passed, 0 failed (real TUI, scripted provider)
+./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 
 The store tests go through the public API: newest-first listing with the
@@ -234,7 +234,27 @@ by the real binary in two directories, then `Ctrl+S` → both tabs and both rows
 `→` → only the exact directory, typing → one row, `Enter` → resumed in place with
 its transcript, a `bash` call writing into the resumed workspace (and nothing in
 the previous one), no duplicate session, `Esc` → closed, `Ctrl+Q` → terminal
-restored. `LIVE=1` runs the same rows against the configured provider.
+restored. It also drives the shell half: `--list-sessions` names both
+workspaces, and `--resume e2e-al` runs the next turn in that session's
+directory (asserted on the runtime's own `session workspace` line).
+`LIVE=1` runs the same rows against the configured provider.
+
+### The default design
+
+`cargo test -p agent-tui design::` → 17 passed. The default design follows one
+rule — a message the model is sent again is a card, everything else is a band —
+and a card has a header (what is speaking), a body (the content) and a footer
+(details). The tests pin all three: the reasoning row is a full-width
+`panel`-filled band with no frame, a tool call is titled with the tool's name
+instead of the static `tool` caption, a result card's footer is the last row
+inside the frame with a blank row before it, a failed tool result stays a card
+with a `failed in 7 ms` footer (a failure is a message the model reads), and
+`claude` still paints no fills.
+
+Verified live in a throwaway zellij session with the scripted provider: the
+default screen renders `╭ user ─╮`, a fill-only reasoning band, then
+`╭ bash ─╮` for the call and `╭ bash ─╮` again for the result with its
+`✔ done in 2 ms` footer — the shape above, in a real terminal.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -312,7 +332,7 @@ run against the deterministic provider, so it does not depend on live quota.
 ### Guardrails
 
 ```text
-cargo test -p guardrails                              116 passed (106 unit, 2 launcher, 8 real Landlock)
+cargo test -p guardrails                              117 passed (107 unit, 2 launcher, 8 real Landlock)
 cargo test -p harness-core --test policy_gateway      12 passed (the gateway through the public API)
 cargo test -p harness-core --lib policy               10 passed (merge + session workspace)
 cargo test -p own-harness --test guardrails_end_to_end 10 passed (real runtime + policy + bash + redaction)
