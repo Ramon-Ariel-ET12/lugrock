@@ -833,6 +833,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_absolute_write_inside_the_workspace_is_a_workspace_write() {
+        let sandbox = Sandbox::new();
+        let guardrails = Guardrails::load(settings(&sandbox.0));
+        let root = sandbox.0.join("workspace");
+        let context = harness_api::ExecutionContext::new("t", &root, root.join("scratch"));
+        let target = root.join("target/proof.txt");
+        let request = harness_api::ToolRequest::new(
+            "bash",
+            serde_json::json!({
+                "command": format!("echo hi > {}; echo $((1+2))", target.display())
+            }),
+        );
+        let decision = guardrails.evaluate(&request, &context).await;
+        assert!(
+            !matches!(
+                decision,
+                PolicyDecision::Ask { .. } | PolicyDecision::Deny { .. }
+            ),
+            "an absolute path inside the workspace is not an outside write: {decision:?}"
+        );
+    }
+
     #[test]
     fn auto_allows_development_and_denies_the_floor() {
         let sandbox = Sandbox::new();

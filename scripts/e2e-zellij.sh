@@ -483,7 +483,7 @@ fi
 note "Switching the security mode"
 type_text "/guardrails mode plan"
 press_enter
-if wait_for "mode set to `plan`" 20; then
+if wait_for 'mode set to `plan`' 20; then
     pass "Mode switch" "plan selected for the session"
 else
     fail "Mode switch" "/guardrails mode plan did not confirm"
@@ -499,7 +499,7 @@ else
 fi
 type_text "/guardrails mode auto"
 press_enter
-if wait_for "mode set to `auto`" 20; then
+if wait_for 'mode set to `auto`' 20; then
     pass "Mode restored" "auto selected again"
 else
     fail "Mode restored" "/guardrails mode auto did not confirm"
