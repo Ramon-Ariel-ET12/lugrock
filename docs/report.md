@@ -243,18 +243,27 @@ directory (asserted on the runtime's own `session workspace` line).
 
 `cargo test -p agent-tui design::` → 17 passed. The default design follows one
 rule — a message the model is sent again is a card, everything else is a band —
-and a card has a header (what is speaking), a body (the content) and a footer
-(details). The tests pin all three: the reasoning row is a full-width
-`panel`-filled band with no frame, a tool call is titled with the tool's name
-instead of the static `tool` caption, a result card's footer is the last row
-inside the frame with a blank row before it, a failed tool result stays a card
-with a `failed in 7 ms` footer (a failure is a message the model reads), and
-`claude` still paints no fills.
+and a card is divided into three regions by two rules: the header (what was
+asked for), the body (what came back) and the footer (how it went). A tool call
+and its result are **one** card, not two.
 
-Verified live in a throwaway zellij session with the scripted provider: the
-default screen renders `╭ user ─╮`, a fill-only reasoning band, then
-`╭ bash ─╮` for the call and `╭ bash ─╮` again for the result with its
-`✔ done in 2 ms` footer — the shape above, in a real terminal.
+```text
+╭ + bash ─────────────────────────────────────────────────────────────────────╮
+│ $ echo bash-tool-wrote-this > …/target/e2e-tool-proof.txt; echo $((123456+1))│
+├─────────────────────────────────────────────────────────────────────────────┤
+│ 123457                                                                      │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ ✔ done in 2 ms                                                              │
+╰─────────────────────────────────────────────────────────────────────────────╯
+```
+
+That block is copied from a live run against the real provider (the tool-proof
+row), not sketched: the header carries the command the agent wrote, the body the
+output, the footer the duration and status. The tests pin the regions (a band has
+no frame and paints every cell, a title overrides the static `tool` caption, the
+header and footer are separated by `├─┤` rules, a failed result keeps its card
+with `failed in 7 ms`) and `claude` still paints no fills, showing the same three
+regions as indented rows.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -491,20 +500,31 @@ All checks passed.
 
 ### Session rows and today's quota
 
-The suite now also seeds two persisted sessions in two workspaces and drives the
+The suite pins `stealth/glyph-cluster:free`: the catalog marks two models free,
+but `recursive/flint-v1.0:free` is no longer usable for the account, so the first
+free entry is the wrong pick. The launch line now reads
+`Selected model: command-code/stealth/glyph-cluster:free`, which is also what
+`--model` takes — `--list-models` prints the provider-scoped id for that reason.
+
+The suite also seeds two persisted sessions in two workspaces and drives the
 `Ctrl+S` selector (`Session seeding`, `Session picker opened`, `All lists both
 workspaces`, `Workspace tab filters`, `Session search`, `Session resumed`,
 `Resumed workspace shown`, `Resumed tools use its workspace`, `Old workspace
-untouched`, `Session identity preserved`, `Escape closes the selector`). The last
-full run could not reach them: the free tier answered
-`HTTP 429: You've used all 1000 free Flint requests for today`, which also
-blocked the three compaction rows and the token/context rows that need a live
-answer. Those rows are **blocked by quota, not failing on behaviour**: every row
-before the quota answered passed (54/54 of the pre-compaction rows).
+untouched`, `Session identity preserved`, `Escape closes the selector`).
+
+Two live runs after the model change show how far the free tier lets the suite
+get: the first reached the token/context rows before answering
+`HTTP 429: You've used all 1000 free Flint requests for today` (it was still on
+Flint — the account's Flint quota is gone), and the second, pinned to
+`glyph-cluster:free`, passed 42 rows — including streaming, token accounting,
+attachments and the tool card above — before the provider answered
+`HTTP 429: Upstream model provider is temporarily unavailable`. Those rows are
+**blocked by provider availability, not failing on behaviour**; the offline
+selector run below needs no quota and is deterministic.
 
 The selector is therefore verified in a separate, quota-free terminal run that
 uses the real binary and real sessions against `scripts/mock-provider.py`:
-`./scripts/e2e-sessions-zellij.sh` → **14 passed, 0 failed** (see
+`./scripts/e2e-sessions-zellij.sh` → **16 passed, 0 failed** (see
 *Sessions and the selector*). `LIVE=1 ./scripts/e2e-sessions-zellij.sh` runs the
 same rows against the configured provider when the quota is back.
 

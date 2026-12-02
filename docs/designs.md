@@ -32,18 +32,24 @@ The transcript mixes two kinds of row, and the shape says which is which:
 A card has three regions, and the interface fills the two it knows:
 
 ```text
-╭ <glyph> header ─────────────────────────╮   what is speaking (a tool's name, a role)
-│ body text                               │   what it said (output, arguments, a diff)
-│                                         │
-│ footer                                  │   how it went (duration, status, exit code)
+╭ <glyph> bash ───────────────────────────╮   the title: what is speaking
+│ $ rg -n "own-harness" --glob '!target'  │   header region: what was asked for
+├─────────────────────────────────────────┤
+│ 130                                     │   body: what came back
+│ README.md:1:# own-harness               │
+├─────────────────────────────────────────┤
+│ ✔ done in 12 ms                         │   footer region: how it went
 ╰─────────────────────────────────────────╯
 ```
 
-The header is the design's static caption unless the interface has a better
-title (a tool call is titled `bash`, not `tool`); the footer is one dim row
-inside the frame, preceded by a blank row, and comes from the row itself — a
-tool result reads `done in 4 ms` or `failed in 7 ms`. A block with no details
-gets no footer, so a plain message is header and body only.
+The title is the design's static caption unless the interface has a better one
+(a tool call is titled `bash`, not `tool`); the header region is the input (the
+command the agent wrote), the body is the output, and the footer is one dim
+region after its own rule — `done in 4 ms` or `failed in 7 ms`. A region that
+is absent leaves its rule out, so a plain message is its title, the text and the
+bottom rule. A tool call and its result are one card: the call supplies the
+header, the result the body and the footer, and the result message is not drawn
+again.
 
 A band is the same text on a `role::PANEL` fill with no frame, padded to the
 transcript width so it reads as one surface; its footer, when it has one, is a

@@ -6,7 +6,7 @@
 //! `tool.<name>` for individual tools.
 
 use harness_api::{
-    AgentStatus, AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo,
+    AgentStatus, AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo, ToolCall,
     ToolResultMessage,
 };
 use ratatui::Frame;
@@ -15,6 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::app::AppState;
@@ -738,6 +739,9 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    // A tool call and its result are one card, so a result already drawn with
+    // its call is skipped when its own message comes around.
+    let mut paired: BTreeSet<String> = BTreeSet::new();
     for message in snapshot.messages.iter().skip(1) {
         match message {
             Message::System(system) => {
@@ -789,16 +793,29 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                 }
             }
             Message::Assistant(assistant) => {
-                push_assistant(&mut lines, assistant, width, None, &look);
+                push_assistant(
+                    &mut lines,
+                    assistant,
+                    width,
+                    None,
+                    &look,
+                    Some(Pairing {
+                        messages: &snapshot.messages,
+                        paired: &mut paired,
+                    }),
+                );
             }
             Message::ToolResult(result) => {
+                if paired.contains(&result.tool_call_id) {
+                    continue;
+                }
                 push_tool_result(&mut lines, result, width, &look);
             }
         }
     }
 
     if let Some(partial) = &snapshot.streaming_message {
-        push_assistant(&mut lines, partial, width, app.elapsed_secs(), &look);
+        push_assistant(&mut lines, partial, width, app.elapsed_secs(), &look, None);
     }
 
     for notice in &app.notices {
@@ -959,6 +976,100 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
     lines
 }
 
+/// Where an assistant message can find the results of the calls it makes.
+struct Pairing<'a, 'b> {
+    messages: &'a [Message],
+    /// Ids whose result has already been drawn inside its call's card.
+    paired: &'b mut BTreeSet<String>,
+}
+
+/// The result of one call, when the transcript already holds it.
+fn result_of<'a>(messages: &'a [Message], call: &ToolCall) -> Option<&'a ToolResultMessage> {
+    messages.iter().find_map(|message| match message {
+        Message::ToolResult(result) if result.tool_call_id == call.id => Some(result),
+        _ => None,
+    })
+}
+
+/// The header region of a tool card: what the agent asked the tool to do.
+fn tool_input(call: &ToolCall) -> String {
+    // `bash` is the common case: the command is the input, and repeating the
+    // tool's own name in front of it would only add noise.
+    if let Some(command) = call
+        .arguments
+        .get("command")
+        .and_then(|value| value.as_str())
+    {
+        return format!("$ {command}");
+    }
+    format!("{}({})", call.name, call.arguments)
+}
+
+/// The body of a tool card: what the tool printed back.
+fn tool_output(result: &ToolResultMessage) -> String {
+    result
+        .content
+        .iter()
+        .map(|content| match content {
+            Content::Text(text) => text.text.clone(),
+            Content::Image(_) => "[image]".to_string(),
+            Content::Thinking(_) | Content::ToolCall(_) => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The footer region of a tool card: did it work, and how long it took.
+fn tool_footer(result: Option<&ToolResultMessage>, look: &Look<'_>) -> String {
+    let Some(result) = result else {
+        return "running…".to_string();
+    };
+    let outcome = if result.is_error { "failed" } else { "done" };
+    let glyph = if result.is_error {
+        look.icons.of(Icon::Error)
+    } else {
+        look.icons.of(Icon::Check)
+    };
+    match result.duration_ms {
+        Some(ms) => format!("{glyph} {outcome} in {ms} ms"),
+        None => format!("{glyph} {outcome}"),
+    }
+}
+
+/// Pushes one tool call and its result as a single card: the input in the
+/// header, the output in the body, the status in the footer.
+fn push_tool_block(
+    lines: &mut Vec<Line<'static>>,
+    call: &ToolCall,
+    result: Option<&ToolResultMessage>,
+    width: usize,
+    look: &Look<'_>,
+) {
+    let role = palette::role::tool(&call.name);
+    // A tool the palette does not name falls back to `tool`, then `text`.
+    let color = if look.palette.spec(&role).is_some() {
+        Style::default().fg(look.palette.color(&role))
+    } else {
+        look.style(palette::role::TOOL)
+    };
+    let body = result.map(tool_output).unwrap_or_default();
+    let footer = tool_footer(result, look);
+    push_block_styled(
+        lines,
+        look,
+        design::block::TOOL,
+        look.icons.of(Icon::Tool),
+        color,
+        &body,
+        width,
+        Details {
+            title: Some(&call.name),
+            header: Some(&tool_input(call)),
+            footer: Some(&footer),
+        },
+    );
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn push_assistant(
     lines: &mut Vec<Line<'static>>,
@@ -966,6 +1077,7 @@ fn push_assistant(
     width: usize,
     elapsed: Option<f64>,
     look: &Look<'_>,
+    mut pairing: Option<Pairing<'_, '_>>,
 ) {
     let thinking = assistant.thinking_content();
     if !thinking.is_empty() {
@@ -980,27 +1092,15 @@ fn push_assistant(
         );
     }
     for call in assistant.tool_calls() {
-        let line = format!("{}({})", call.name, call.arguments);
-        let role = palette::role::tool(&call.name);
-        // A tool the palette does not name falls back to `tool`, then `text`.
-        let color = if look.palette.spec(&role).is_some() {
-            Style::default().fg(look.palette.color(&role))
-        } else {
-            look.style(palette::role::TOOL)
-        };
-        push_block_styled(
-            lines,
-            look,
-            design::block::TOOL,
-            look.icons.of(Icon::Tool),
-            color,
-            &line,
-            width,
-            Details {
-                header: Some(&call.name),
-                footer: None,
-            },
-        );
+        let result = pairing
+            .as_ref()
+            .and_then(|pairing| result_of(pairing.messages, call));
+        if result.is_some()
+            && let Some(pairing) = pairing.as_mut()
+        {
+            pairing.paired.insert(call.id.clone());
+        }
+        push_tool_block(lines, call, result, width, look);
     }
     let text = assistant.text_content();
     if !text.is_empty() {
@@ -1048,31 +1148,16 @@ fn push_tool_result(
     width: usize,
     look: &Look<'_>,
 ) {
-    let text = result
-        .content
-        .iter()
-        .map(|content| match content {
-            Content::Text(text) => text.text.clone(),
-            Content::Image(_) => "[image]".to_string(),
-            Content::Thinking(_) | Content::ToolCall(_) => String::new(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     // A tool result is a message the model reads, failed or not: the failure is
-    // the color and the footer, never a local-only row.
+    // the color and the footer, never a local-only row. A result whose call is
+    // not in the transcript still stands on its own.
+    let text = tool_output(result);
     let (glyph, role) = if result.is_error {
         (look.icons.of(Icon::Error), palette::role::ERROR)
     } else {
         (look.icons.of(Icon::Result), palette::role::MUTED)
     };
-    let footer = match result.duration_ms {
-        Some(ms) if result.is_error => {
-            format!("{} failed in {ms} ms", look.icons.of(Icon::Check))
-        }
-        Some(ms) => format!("{} done in {ms} ms", look.icons.of(Icon::Check)),
-        None if result.is_error => "failed".to_string(),
-        None => "done".to_string(),
-    };
+    let footer = tool_footer(Some(result), look);
     push_block_styled(
         lines,
         look,
@@ -1082,7 +1167,8 @@ fn push_tool_result(
         &text,
         width,
         Details {
-            header: Some(&result.tool_name),
+            title: Some(&result.tool_name),
+            header: None,
             footer: Some(&footer),
         },
     );
@@ -1092,7 +1178,11 @@ fn push_tool_result(
 /// one detail line (how long it took, whether it failed).
 #[derive(Debug, Clone, Copy, Default)]
 struct Details<'a> {
+    /// Title in the card's top border (a tool's name).
+    title: Option<&'a str>,
+    /// The header region: what was asked for (a tool call's input).
     header: Option<&'a str>,
+    /// The footer region: how it went (duration, status).
     footer: Option<&'a str>,
 }
 
@@ -1148,6 +1238,7 @@ fn push_block_styled(
         icons: look.icons,
         indent: block.map_or(0, |block| block.indent),
         background: block.and_then(|block| block.background.as_deref()),
+        title: details.title,
         header: details.header,
         footer: details.footer,
     };

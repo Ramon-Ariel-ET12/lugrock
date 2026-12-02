@@ -426,14 +426,16 @@ async fn list_models(harness: &Harness) -> Result<()> {
         bail!("no provider registered a model");
     }
     models.sort_by_key(|model| model.id.to_string());
+    // The full provider-scoped id, because that is exactly what `--model` takes
+    // (a bare `stealth/glyph-cluster:free` would parse the wrong provider).
     println!(
-        "{:<28} {:<34} {:>9}  {:<9} ROUTE",
-        "MODEL", "DISPLAY NAME", "CONTEXT", "COST"
+        "{:<44} {:<30} {:>9}  {:<9} ROUTE",
+        "MODEL (for --model)", "DISPLAY NAME", "CONTEXT", "COST"
     );
     for model in models {
         println!(
-            "{:<28} {:<34} {:>9}  {:<9} {}",
-            model.id.model,
+            "{:<44} {:<30} {:>9}  {:<9} {}",
+            model.id.to_string(),
             model.display_name,
             model.context_window,
             match model.cost_class {

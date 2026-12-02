@@ -169,8 +169,12 @@ pub struct BlockView<'a> {
     pub background: Option<&'a str>,
     /// Title the interface chose for the card's top border, overriding the
     /// style's static caption (a tool call is titled with its tool's name).
+    pub title: Option<&'a str>,
+    /// The header region: what was asked for (a tool call's input — the command
+    /// the agent wrote). Drawn above a dividing rule.
     pub header: Option<&'a str>,
-    /// One line of details drawn under the body: duration, status, exit code.
+    /// The footer region: details under the body (duration, status, exit code),
+    /// below a dividing rule.
     pub footer: Option<&'a str>,
 }
 
@@ -300,38 +304,53 @@ pub struct Popup {
 pub fn render_marker(view: &BlockView<'_>, lines: &mut Vec<Line<'static>>) {
     let indent = view.indent;
     let width = view.width.saturating_sub(indent + 2);
-    let wrapped = wrap(view.text, width);
-    for (index, chunk) in wrapped.into_iter().enumerate() {
+    let lead = Span::raw(" ".repeat(indent));
+    let marker = if view.marker.is_empty() {
+        Span::raw("  ")
+    } else {
+        Span::styled(
+            format!("{} ", view.marker),
+            view.style.add_modifier(Modifier::BOLD),
+        )
+    };
+
+    // The first row carries the glyph — the header when there is one, else the
+    // body; everything after it aligns under the body.
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    for chunk in view.header.into_iter().flat_map(|head| wrap(head, width)) {
+        rows.push((chunk, true));
+    }
+    if !view.text.trim().is_empty() {
+        for chunk in wrap(view.text, width) {
+            rows.push((chunk, false));
+        }
+    }
+    for (index, (chunk, is_header)) in rows.into_iter().enumerate() {
         let prefix = if index == 0 {
-            if view.marker.is_empty() {
-                Span::raw("  ")
-            } else {
-                Span::styled(
-                    format!("{} ", view.marker),
-                    view.style.add_modifier(Modifier::BOLD),
-                )
-            }
+            marker.clone()
         } else {
             Span::raw("  ")
         };
-        let line = Line::from(vec![
-            Span::raw(" ".repeat(indent)),
-            prefix,
-            Span::styled(chunk, view.style),
-        ]);
-        lines.push(paint(line, view));
+        let style = if is_header {
+            view.style.add_modifier(Modifier::BOLD)
+        } else {
+            view.style
+        };
+        lines.push(paint(
+            Line::from(vec![lead.clone(), prefix, Span::styled(chunk, style)]),
+            view,
+        ));
     }
     if let Some(footer) = view.footer {
-        let inner = view.width.saturating_sub(indent + 2);
-        for chunk in wrap(footer, inner) {
-            let line = Line::from(vec![
-                Span::raw(" ".repeat(indent + 2)),
-                Span::styled(
-                    chunk,
-                    Style::default().fg(view.palette.color(palette::role::MUTED)),
-                ),
-            ]);
-            lines.push(paint(line, view));
+        let dim = Style::default().fg(view.palette.color(palette::role::MUTED));
+        for chunk in wrap(footer, width) {
+            lines.push(paint(
+                Line::from(vec![
+                    Span::raw(" ".repeat(indent + 2)),
+                    Span::styled(chunk, dim),
+                ]),
+                view,
+            ));
         }
     }
 }
@@ -362,18 +381,23 @@ fn paint(mut line: Line<'static>, view: &BlockView<'_>) -> Line<'static> {
 /// Card layout:
 ///
 /// ```text
-/// ╭ <glyph> header ────────────────────────────╮
-/// │ wrapped body text                          │
-/// │                                            │
-/// │ ✔ done in 12 ms                            │
+/// ╭ <glyph> bash ──────────────────────────────╮
+/// │ $ rg -n "own-harness" --glob '!target'     │   header: what was asked
+/// ├────────────────────────────────────────────┤
+/// │ 130                                        │   body: what came back
+/// │ README.md:1:# own-harness                  │
+/// ├────────────────────────────────────────────┤
+/// │ ✔ done in 12 ms                            │   footer: how it went
 /// ╰────────────────────────────────────────────╯
 /// ```
 ///
-/// The header goes in the top border (the interface's dynamic title wins over
-/// the style's static caption), the body is the content, and the footer is one
-/// detail row inside the frame: a card says what is speaking, what it said and
-/// how it went. The caption carries the block's color, the walls use the
-/// palette's `border` role.
+/// The title sits in the top border (the interface's dynamic title wins over the
+/// style's static caption), and the card is divided into up to three regions by
+/// `├─┤` rules: the header (the input), the body (the output, a message, a diff)
+/// and the footer (the details). A region that is absent simply leaves its rule
+/// out, so a plain message stays one top rule, its text and one bottom rule.
+/// The title carries the block's color, the walls use the palette's `border`
+/// role.
 pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<Line<'static>>) {
     // "│ " + body + " │"
     let inner = view.width.saturating_sub(4);
@@ -382,7 +406,7 @@ pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<
         return;
     }
 
-    let caption = view.header.or(caption);
+    let caption = view.title.or(caption);
     let title = match (view.marker.is_empty(), caption) {
         (true, None) => String::new(),
         (true, Some(caption)) => format!(" {caption} "),
@@ -397,7 +421,8 @@ pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<
     }
 
     let body = wrap(view.text, inner);
-    if body.len() == 1 && body[0].is_empty() {
+    let has_body = !(body.len() == 1 && body[0].is_empty());
+    if !has_body && view.header.is_none() && view.footer.is_none() {
         return;
     }
 
@@ -410,39 +435,39 @@ pub fn render_card(view: &BlockView<'_>, caption: Option<&str>, lines: &mut Vec<
     top.push(Span::styled(format!("{}╮", "─".repeat(fill)), wall));
     lines.push(Line::from(top));
 
-    for chunk in body {
-        let row = Line::from(vec![
+    // A dividing rule between two regions: `├───┤`.
+    let divider = || {
+        Line::from(vec![Span::styled(
+            format!("├{}┤", "─".repeat(view.width.saturating_sub(2))),
+            wall,
+        )])
+    };
+    let row = |chunk: &str, style: Style| {
+        Line::from(vec![
             Span::styled("│ ", wall),
-            Span::styled(pad_to(&chunk, inner), view.style),
+            Span::styled(pad_to(chunk, inner), style),
             Span::styled(" │", wall),
-        ]);
-        lines.push(paint(row, view));
+        ])
+    };
+    let header_style = view.style.add_modifier(Modifier::BOLD);
+    if let Some(header) = view.header {
+        for chunk in wrap(header, inner) {
+            lines.push(paint(row(&chunk, header_style), view));
+        }
+        lines.push(divider());
     }
-
+    if has_body {
+        for chunk in body {
+            lines.push(paint(row(&chunk, view.style), view));
+        }
+    }
     if let Some(footer) = view.footer {
+        if has_body || view.header.is_some() {
+            lines.push(divider());
+        }
         let details = Style::default().fg(view.palette.color(palette::role::MUTED));
-        for (index, chunk) in wrap(footer, inner).into_iter().enumerate() {
-            let row = if index == 0 {
-                // A blank row separates the body from its details.
-                let blank = Line::from(vec![
-                    Span::styled("│ ", wall),
-                    Span::styled(pad_to("", inner), view.style),
-                    Span::styled(" │", wall),
-                ]);
-                lines.push(paint(blank, view));
-                Line::from(vec![
-                    Span::styled("│ ", wall),
-                    Span::styled(pad_to(&chunk, inner), details),
-                    Span::styled(" │", wall),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled("│ ", wall),
-                    Span::styled(pad_to(&chunk, inner), details),
-                    Span::styled(" │", wall),
-                ])
-            };
-            lines.push(paint(row, view));
+        for chunk in wrap(footer, inner) {
+            lines.push(paint(row(&chunk, details), view));
         }
     }
 
@@ -739,6 +764,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -815,6 +841,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: Some(crate::palette::role::PANEL),
+            title: None,
             header: None,
             footer: None,
         };
@@ -847,6 +874,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -877,13 +905,14 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
-            header: Some("bash"),
+            title: Some("bash"),
+            header: None,
             footer: None,
         };
         let mut lines = Vec::new();
         cards().render(&view, &mut lines);
         let top = lines[0].to_string();
-        assert!(top.contains(" bash "), "the header names the tool: {top}");
+        assert!(top.contains(" bash "), "the title names the tool: {top}");
         assert!(
             !top.contains(" tool "),
             "the static caption is replaced: {top}"
@@ -903,7 +932,8 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
-            header: Some("bash"),
+            title: Some("bash"),
+            header: Some("$ ls"),
             footer: Some("v done in 4 ms"),
         };
         let mut lines = Vec::new();
@@ -923,11 +953,14 @@ mod tests {
             rendered.len() - 2,
             "the footer is the last row inside the frame: {rendered:?}"
         );
+        let dividers = rendered.iter().filter(|row| row.starts_with('├')).count();
+        assert_eq!(
+            dividers, 2,
+            "the card is divided into header, body and footer: {rendered:?}"
+        );
         assert!(
-            rendered[footer - 1]
-                .trim_matches(|c: char| c == '│' || c == ' ')
-                .is_empty(),
-            "a blank row separates the body from its details: {rendered:?}"
+            rendered[1].contains("$ ls"),
+            "the input is the header region: {rendered:?}"
         );
         for row in &rendered {
             assert_eq!(
@@ -952,16 +985,17 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
-            header: Some("bash"),
+            title: Some("bash"),
+            header: Some("$ ls"),
             footer: Some("v done in 4 ms"),
         };
         let mut lines = Vec::new();
         render_marker(&view, &mut lines);
-        assert_eq!(lines.len(), 2, "body and one detail row");
-        let footer = lines[1].to_string();
+        assert_eq!(lines.len(), 3, "header, body and one detail row");
+        let footer = lines[2].to_string();
         assert!(footer.contains("done in 4 ms"), "{footer}");
         assert!(
-            lines[1]
+            lines[2]
                 .spans
                 .iter()
                 .any(|span| span.style.fg == Some(muted)),
@@ -1011,6 +1045,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -1032,6 +1067,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -1063,6 +1099,7 @@ mod tests {
                 icons: IconPack::Ascii,
                 indent: 0,
                 background: None,
+                title: None,
                 header: None,
                 footer: None,
             };
@@ -1085,6 +1122,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -1107,6 +1145,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };
@@ -1135,6 +1174,7 @@ mod tests {
             icons: IconPack::Ascii,
             indent: 0,
             background: None,
+            title: None,
             header: None,
             footer: None,
         };

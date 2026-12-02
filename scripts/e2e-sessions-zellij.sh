@@ -57,8 +57,10 @@ send_key() { zellij --session "$SESSION" action send-keys "$1" >/dev/null 2>&1; 
 
 MOCK_PID=""
 if [[ "${LIVE:-0}" == "1" ]]; then
-    # A live run uses the configured provider (and its key/quota).
+    # A live run uses the configured provider (and its key/quota). The catalog's
+    # first free entry can be an expired model, so name the working one.
     PORT=""
+    export CMD_MODEL="${E2E_MODEL:-stealth/glyph-cluster:free}"
 fi
 cleanup() {
     zellij kill-session "$SESSION" >/dev/null 2>&1

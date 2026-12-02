@@ -199,8 +199,16 @@ else
     sed -n '1,5p' "$WORK/skills.txt"
 fi
 
-# The provider extension reads .env itself; this only checks that a catalog and
-# a model are reachable, without printing the key.
+# The provider extension reads .env from the working directory, and a seeded
+# session runs in its own workspace, so the key is carried in the environment
+# for every invocation (never printed).
+if [[ -z "${CMD_API_KEY:-}" && -f "$ROOT/.env" ]]; then
+    CMD_API_KEY="$(sed -n 's/^CMD_API_KEY=//p' "$ROOT/.env" | head -1 | tr -d "\"\r")"
+    if [[ -n "$CMD_API_KEY" ]]; then export CMD_API_KEY; fi
+fi
+
+# This only checks that a catalog and a model are reachable, without printing
+# the key.
 note "Checking provider access"
 if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.err" ); then
     printf 'live validation skipped: no usable Command Code credentials\n'
@@ -232,13 +240,32 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     printf '\nSummary (skipped): no verifiable live credentials\n'
     exit 2
 fi
-FREE_MODEL="$(awk 'NR>1 && $4=="free" {print $1; exit}' "$WORK/models.txt")"
+# Two catalog entries can be marked free while only one is still usable for the
+# account (an expired free model still has the flag). Prefer the one named in
+# `E2E_MODEL`, fall back to the first free entry.
+E2E_MODEL="${E2E_MODEL:-stealth/glyph-cluster:free}"
+# Columns are fixed-width: id 1-44, name 46-75, context 77-85, cost 88-96. Field
+# splitting cannot be used for the cost (a display name may contain a space).
+WANT_ID="command-code/$E2E_MODEL"
+WANT_ROW="$(awk -v id="$WANT_ID" 'NR>1 && $1==id' "$WORK/models.txt")"
+if [[ -n "$WANT_ROW" && "$(printf '%s' "$WANT_ROW" | cut -c88-96 | tr -d ' ')" == "free" ]]; then
+    FREE_MODEL="$WANT_ID"
+else
+    FREE_MODEL="$(awk 'NR>1 && substr($0,88,9) ~ /free/' "$WORK/models.txt" | head -1 | awk '{print $1}')"
+fi
 printf 'Selected model: %s\n' "${FREE_MODEL:-<none>}"
 if [[ -z "$FREE_MODEL" ]]; then
     fail "Free model verified" "the catalog offered no model marked free"
     printf '\nRefusing to run live requests without a verifiably free model.\n'
     exit 1
 fi
+# The provider pins this id for every run below (the seeds and the interface).
+export CMD_MODEL="${FREE_MODEL#command-code/}"
+# The panel shows the display name, which is the fixed-width second column.
+FREE_NAME="$(awk -v id="$FREE_MODEL" 'NR>1 && $1==id' "$WORK/models.txt" | cut -c46-75 | sed 's/ *$//')"
+FREE_NAME="${FREE_NAME:-${CMD_MODEL%%:*}}"
+FREE_CONTEXT="$(awk -v id="$FREE_MODEL" 'NR>1 && $1==id' "$WORK/models.txt" | cut -c77-85 | tr -d ' ,')"
+FREE_CONTEXT="${FREE_CONTEXT:-0}"
 pass "Free model verified" "$FREE_MODEL (catalog marks it free)"
 
 # --------------------------------------------------------------- the session
@@ -294,8 +321,8 @@ else
     fail_screen
 fi
 
-if screen | grep -qF "Model: Flint"; then
-    pass "Provider and model displayed" "Flint"
+if screen | grep -qF "Model: $FREE_NAME"; then
+    pass "Provider and model displayed" "$FREE_NAME"
 else
     fail "Provider and model displayed" "expected the free model in the panel"
 fi
@@ -382,8 +409,8 @@ else
     fail "Token accounting" "no non-zero input count in: ${TOKENS_LINE:-<missing>}"
 fi
 
-if screen | grep -qE 'Context: [0-9,]+ / 262,144'; then
-    pass "Context metrics" "$(screen | grep -m1 -oE 'Context: [0-9,]+ / 262,144 \([0-9.]+%\)')"
+if screen | grep -qE "Context: [0-9,]+ / $(printf '%s' "$FREE_CONTEXT" | sed 's/...$/,&/')"; then
+    pass "Context metrics" "$(screen | grep -m1 -oE 'Context: [0-9,]+ / [0-9,]+ \([0-9.]+%\)')"
 else
     fail "Context metrics" "context window not shown"
 fi
@@ -404,7 +431,7 @@ fi
 note "Asking about the repository instructions"
 type_text "According to the repository instructions, which command runs the full verification gate? Answer with the command and nothing else."
 press_enter
-if wait_for "./scripts/check.sh" 60; then
+if wait_for "./scripts/check.sh" 120; then
     pass "Instructions reach the model" "it answered from AGENTS.md"
     wait_run 45
 else
@@ -426,8 +453,10 @@ rm -f "$TOOL_PROOF"
 type_text "You must call the bash tool, not answer from memory. Run exactly: echo bash-tool-wrote-this > $TOOL_PROOF; echo \$((123456+1))"
 press_enter
 
-if wait_for "bash(" 30; then
-    pass "Tool call rendered" "the model called bash in the transcript"
+# The card's header region shows the input the agent wrote, prefixed like a shell
+# line (`$ <command>`), so this cannot match the prompt that asked for it.
+if wait_for '$ echo bash-tool-wrote-this' 30; then
+    pass "Tool call rendered" "the model called bash, and the card shows the command"
 else
     fail "Tool call rendered" "the model never called the bash tool"
     fail_screen
@@ -546,7 +575,7 @@ else
     fail "Interaction opened" "/model did not open an interaction"
     fail_screen
 fi
-if screen | grep -qF "Flint"; then
+if screen | grep -qF "$FREE_NAME"; then
     pass "Selection defaults" "the catalog is listed and the current model is preselected"
 else
     fail "Selection defaults" "no model options in the popup"
@@ -594,11 +623,16 @@ if wait_for "Select a model" 20; then
         fail_screen
     fi
     # The first escape clears the query, the second closes the request, so no
-    # answer is submitted and the session keeps its model.
+    # answer is submitted and the session keeps its model. A notice from the
+    # earlier `/model` row is already on screen, so what matters is that no new
+    # one appears.
+    BEFORE_NOTICES="$(screen | grep -c 'model set to' || true)"
     send_key "Esc"
     sleep 1
     send_key "Esc"
-    if wait_for "model set to" 3; then
+    sleep 2
+    AFTER_NOTICES="$(screen | grep -c 'model set to' || true)"
+    if [[ "$AFTER_NOTICES" -gt "$BEFORE_NOTICES" ]]; then
         fail "Selection search leaves the model alone" "escape answered the request"
         fail_screen
     else
@@ -618,7 +652,7 @@ else
     fail "Extension reload" "/reload did not report a result"
     fail_screen
 fi
-if screen | grep -qF "Provider: Command Code" && screen | grep -qF "Model: Flint"; then
+if screen | grep -qF "Provider: Command Code" && screen | grep -qF "Model: $FREE_NAME"; then
     pass "Reload keeps provider and model" "still on the verified-free model"
 else
     fail "Reload keeps provider and model" "provider or model lost after reload"
@@ -642,7 +676,7 @@ RELOAD_PROOF="$ROOT/target/e2e-reload-proof.txt"
 rm -f "$RELOAD_PROOF"
 type_text "You must call the bash tool, not answer from memory. Run exactly: echo survived-the-reload > $RELOAD_PROOF; echo \$((765432+1))"
 press_enter
-if wait_for_file "$RELOAD_PROOF" 60 && grep -q "survived-the-reload" "$RELOAD_PROOF"; then
+if wait_for_file "$RELOAD_PROOF" 120 && grep -q "survived-the-reload" "$RELOAD_PROOF"; then
     pass "Tool survives reload" "the recomposed tool set still runs commands"
     if wait_for "765433" 15; then
         pass "Reloaded tool result rendered" "the fresh result reached the screen"

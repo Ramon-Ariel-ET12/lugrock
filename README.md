@@ -312,24 +312,26 @@ the replayed assistant message), `@path` chips, notices and local failures are
 only ever shown here, so they are `panel`-filled bands padded to the transcript
 width.
 
-A card has three regions: a **header** in the top border naming what is
-speaking, a **body** with the content, and a **footer** with the details — the
-duration and status of a tool call, blank-separated inside the frame:
+A card is titled in its top border (what is speaking) and divided into up to
+three regions by two rules: the **header** (what was asked for), the **body**
+(what came back) and the **footer** (how it went). One tool call and its result
+are one card, not two:
 
 ```text
-╭ bash ───────────────────────────────────────────╮
-│ bash({"command":"cargo test 2>&1 | tail -3"})    │
-╰──────────────────────────────────────────────────╯
-╭ bash ───────────────────────────────────────────╮
-│ test result: FAILED. 1 passed; 1 failed          │
-│                                                   │
-│ ✔ done in 1204 ms                                 │
+╭ + bash ─────────────────────────────────────────╮
+│ $ cargo test 2>&1 | tail -3                      │   header: the input
+├──────────────────────────────────────────────────┤
+│ test result: FAILED. 1 passed; 1 failed          │   body: the output
+│ process didn't exit successfully                  │
+├──────────────────────────────────────────────────┤
+│ ✔ done in 1204 ms                                 │   footer: the details
 ╰──────────────────────────────────────────────────╯
 ```
 
 The tool's name replaces the static `tool` caption, and a failed call keeps its
 card — the failure is the color and the `✗ failed in 7 ms` footer, not a
-different shape.
+different shape. A message has no header region (its title already says who is
+speaking), so it is one rule, the text and one rule.
 
 Both designs stay icon-rich: the pack (Nerd Font by default, ASCII fallback)
 draws the glyph in front of every block.
@@ -346,8 +348,12 @@ HARNESS_DESIGN=cards ./target/debug/own-harness
 │ do the thing                                     │
 ╰──────────────────────────────────────────────────╯
 ~ weighing the options                             ── a band: the model never sees it
-╭ bash ───────────────────────────────────────────╮
-│ bash({"command":"ls"})                           │
+╭ + bash ─────────────────────────────────────────╮
+│ $ ls                                             │
+├──────────────────────────────────────────────────┤
+│ Cargo.toml  README.md  crates  extensions        │
+├──────────────────────────────────────────────────┤
+│ ✔ done in 12 ms                                   │
 ╰──────────────────────────────────────────────────╯
 ╭ agent ──────────────────────────────────────────╮
 │ here is the answer                               │
@@ -415,7 +421,7 @@ gitignored):
 ```env
 CMD_API_KEY=...
 # optional:
-# CMD_MODEL=recursive/flint-v1.0:free
+# CMD_MODEL=stealth/glyph-cluster:free
 # CMD_ZDR=1
 # CMD_API_BASE=https://api.commandcode.ai
 # CMD_MODELS_URL=https://api.commandcode.ai/provider/v1/models

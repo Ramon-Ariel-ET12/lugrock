@@ -2763,7 +2763,7 @@ mod tests {
             "the card fills the transcript column: {top:?}"
         );
         let bottom = screen.lines().filter(|line| line.contains('╰')).count();
-        assert!(bottom >= 5, "every card is closed: {bottom}");
+        assert!(bottom >= 4, "every card is closed: {bottom}");
         // A band is padded to the same width, so its fill covers the row.
         let band = screen
             .lines()
@@ -2906,19 +2906,27 @@ mod tests {
         );
         let tool = screen
             .lines()
-            .find(|line| line.contains("bash("))
+            .find(|line| line.contains("$ ls"))
             .expect("the tool call");
         assert!(
             tool.trim_start().starts_with('+'),
-            "the tool keeps its icon: {tool:?}"
+            "the tool keeps its icon and shows the command it was asked to run: {tool:?}"
         );
         let result = screen
             .lines()
             .find(|line| line.contains("file-a"))
             .expect("the tool result");
         assert!(
-            result.starts_with("  | "),
-            "a result is indented under its call: {result:?}"
+            result.starts_with("  "),
+            "the output is indented under its call: {result:?}"
+        );
+        let footer = screen
+            .lines()
+            .find(|line| line.contains("done in"))
+            .expect("the tool footer");
+        assert!(
+            footer.starts_with("  ") && !footer.trim_start().starts_with('+'),
+            "the details align under the body: {footer:?}"
         );
     }
 
