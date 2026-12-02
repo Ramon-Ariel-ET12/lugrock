@@ -191,6 +191,7 @@ pub async fn resume(app: &mut AppState, api: &dyn FrontendApi, id: &str) -> bool
             // displayed directory are the resumed session's, not the old one's.
             app.root.clone_from(&summary.meta.workspace);
             app.scroll_back = 0;
+            app.adopt_session(api.session_id());
             app.refresh(api.snapshot());
             app.record_notice(format!(
                 "resumed `{}` · {}",

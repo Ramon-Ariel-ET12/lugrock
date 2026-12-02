@@ -43,7 +43,7 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   usage, argument hint, detail lines), `CommandArgs`, `CommandContext` (the public
   API, install scope, export directory) and `CommandOutcome` (notices, error,
   prompt, quit). Extensions register them like tools; the harness contributes
-  `reload`, `tools`, `skills`, `context` and `quit`; `/help` and completion are
+  `reload`, `tools`, `skills`, `context`, `clear` and `quit`; `/help` and completion are
   generated from `FrontendApi::commands()`.
 * `/context` writes what is sent to the model as markdown — the system prompt and
   its named sections, every tool with its JSON schema, and the transcript — into
@@ -173,7 +173,8 @@ docs/ + scripts/                                2.9k lines architecture, mapping
   used/window/percent, cost, credits), each compact and each omitted when the
   provider never reported it; queue occupancy, extension failures and transient
   command errors append rows only when they happen.
-* Slash commands: `/reload` (re-run the extension lifecycle and report what
+* Slash commands: `/clear` (a new session, the current one stored), `/reload`
+  (re-run the extension lifecycle and report what
   changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
   to the model.
 * Interface: Claude-Code-style transcript with role markers (icon pack: Nerd Font

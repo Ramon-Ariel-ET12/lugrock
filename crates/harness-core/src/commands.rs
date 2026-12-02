@@ -25,6 +25,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn Command>> {
         Arc::new(SkillsCommand),
         Arc::new(CompactCommand),
         Arc::new(ContextCommand),
+        Arc::new(ClearCommand),
         Arc::new(QuitCommand),
     ]
 }
@@ -454,6 +455,33 @@ impl Command for ContextCommand {
 }
 
 /// `/quit` — leaves the interface.
+/// `/clear` — start a new session, keeping the current one stored.
+pub struct ClearCommand;
+
+#[async_trait]
+impl Command for ClearCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new(
+            "clear",
+            "start a new session; the current one is stored and can be resumed",
+        )
+        .with_aliases(&["new"])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        match context.api.new_session().await {
+            Ok(summary) => CommandOutcome::notice(format!(
+                "new session {} — the previous one is stored; /resume lists it",
+                summary.id()
+            )),
+            Err(error) => CommandOutcome {
+                error: Some(format!("cannot start a new session: {error}")),
+                ..CommandOutcome::default()
+            },
+        }
+    }
+}
+
 pub struct QuitCommand;
 
 #[async_trait]

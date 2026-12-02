@@ -64,6 +64,32 @@ the footer (the bottom of the screen), so the prompt line is not drawn under it.
 ────────────────────────────────────────────────────────────────────
 ```
 
+## Starting a new one: `/clear`
+
+`/clear` (alias `/new`) ends the current session and begins another in the same
+workspace. It is a command like any other, so a frontend that knows no sessions
+still gets it:
+
+* the session being left is written first — `save_session` runs before anything
+  else, so its transcript, model and reasoning level are on disk — and then
+  released;
+* a fresh id (`session-<8 hex>`, checked against the store) is created and
+  claimed by this process; with no store configured the switch still happens, the
+  new id just has nowhere to land;
+* the conversation is emptied: messages back to the system prompt, usage zeroed,
+  the compaction checkpoint dropped, both queues cleared, the error and the
+  stream state reset. The model, the reasoning level, the mode, the tools and the
+  workspace stay — they describe the environment, not the turn;
+* the interface follows: the prompt edge names the new session, the prompt
+  history is emptied with it (it belongs to the session that sent it), notices of
+  the previous session are dropped, and the transcript falls back to the landing
+  panel;
+* `/resume` (or `Ctrl+S`) still lists the session that was left, and resuming it
+  brings its transcript and its own history back.
+
+It is refused while a run is active (`AlreadyRunning`): a session is never reset
+under a turn that is still writing to it.
+
 ## What a session remembers
 
 A session file carries the transcript, the compaction checkpoint, **the model and

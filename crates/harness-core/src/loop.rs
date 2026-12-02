@@ -294,6 +294,34 @@ impl Agent {
         state.messages.len()
     }
 
+    /// Empties the conversation, keeping everything that describes the session
+    /// rather than the turn: system prompt, model, reasoning level, tools, credits.
+    ///
+    /// Usage and the compaction checkpoint belong to the transcript that is going
+    /// away, so they go with it; the queues are drained, because a message queued
+    /// for a run that ended already has nothing to land in.
+    pub fn reset_conversation(&self) {
+        {
+            let mut state = self.lock_state();
+            let system = state
+                .messages
+                .first()
+                .filter(|message| matches!(message, Message::System(_)))
+                .cloned();
+            state.messages = Arc::new(system.into_iter().collect());
+            state.usage = harness_api::UsageTotals::default();
+            state.compaction = None;
+            state.last_context_tokens = None;
+            state.streaming_message = None;
+            state.pending_tool_calls.clear();
+            state.error_message = None;
+            state.is_streaming = false;
+            state.turn_index = 0;
+            state.run_id = None;
+        }
+        self.clear_all_queues();
+    }
+
     /// Context pressure of the next request, when the model publishes a window.
     #[must_use]
     pub fn context_budget(&self) -> Option<ContextBudget> {

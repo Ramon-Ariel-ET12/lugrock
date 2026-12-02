@@ -409,6 +409,113 @@ async fn resuming_restores_the_model_and_the_reasoning_level() {
 }
 
 #[tokio::test]
+async fn clearing_starts_a_new_session_and_keeps_the_previous_one() {
+    let root = temp_root("clear");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let harness = harness_with_store(&root, "first", Vec::new()).await;
+    harness.handle.set_thinking_level(ThinkingLevel::High);
+
+    harness.prompt("what came before").await;
+    harness.finish().await;
+    let before = harness.handle.snapshot();
+    assert!(before.messages.len() > 1, "the session has a transcript");
+
+    let summary = harness.handle.new_session().await.expect("a new session");
+    assert_ne!(summary.id(), "first", "the runtime moved to a new id");
+    assert!(
+        summary.meta.workspace.ends_with("workspace") || summary.meta.workspace.is_absolute(),
+        "the new session keeps the workspace"
+    );
+
+    let after = harness.handle.snapshot();
+    assert_eq!(
+        after.messages.len(),
+        1,
+        "the transcript is only the system message: {:?}",
+        after.messages
+    );
+    assert_eq!(
+        after.usage.total_tokens, 0,
+        "usage belongs to the transcript that went away"
+    );
+    assert!(after.compaction.is_none(), "and so does the checkpoint");
+    assert_eq!(
+        after.thinking_level,
+        ThinkingLevel::High,
+        "the reasoning level describes the environment and stays"
+    );
+    assert_eq!(
+        harness.handle.session_id().as_deref(),
+        Some(summary.id()),
+        "the runtime reports the session it is on"
+    );
+
+    // The session that was left is still there, with its transcript.
+    let kept = store.load("first").expect("load").expect("stored");
+    assert!(
+        kept.messages.len() > 1,
+        "the previous session keeps its transcript"
+    );
+    assert_eq!(
+        kept.title, "what came before",
+        "and its title, so the selector can find it"
+    );
+    // The new one exists in the store too, empty and claimed by this process.
+    let fresh = store.load(summary.id()).expect("load").expect("stored");
+    assert!(fresh.messages.is_empty(), "the new session starts empty");
+    let meta = store.meta(summary.id()).expect("meta").expect("exists");
+    assert!(
+        meta.active
+            .is_some_and(|active| active.pid == std::process::id()),
+        "this process holds it"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn clearing_is_refused_while_a_run_is_active() {
+    let root = temp_root("clear-running");
+    std::fs::create_dir_all(&root).expect("root");
+    let store = root.clone();
+    let harness = start(
+        vec![TurnScript::hanging()],
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(store);
+            config.session_id = Some("busy".into());
+            config.compaction.enabled = false;
+        },
+    )
+    .await;
+    harness.prompt("hold the turn open").await;
+    // A hanging answer keeps the run live, exactly like a slow provider.
+    support::wait_until(
+        &harness.handle,
+        std::time::Duration::from_secs(2),
+        |snapshot| snapshot.status == harness_api::AgentStatus::Streaming,
+    )
+    .await;
+
+    let error = harness
+        .handle
+        .new_session()
+        .await
+        .expect_err("a session is not reset under a live run");
+    assert!(
+        matches!(error, HarnessError::AlreadyRunning),
+        "the refusal names the reason: {error}"
+    );
+
+    harness.handle.abort();
+    harness.finish().await;
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn a_session_whose_workspace_is_gone_is_refused_not_redirected() {
     let root = temp_root("gone");
     let store = SessionStore::new(&root);

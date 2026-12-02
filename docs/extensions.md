@@ -384,6 +384,7 @@ trait Frontend: Send + Sync {
 ```
 
 `FrontendApi` is the whole surface: `snapshot()`, `subscribe()`,
+`resume_session()`/`new_session()` (the session switch, including `/clear`),
 `subscribe_with_replay()`, `prompt()`, `continue_run()`, `steer()`,
 `follow_up()`, `abort()`, `wait_for_idle()`, the queue clears and modes,
 `set_model()`, `models()`, `modes()`, `active_mode()`, `set_mode()`,

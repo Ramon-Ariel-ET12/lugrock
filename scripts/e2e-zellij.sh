@@ -981,6 +981,28 @@ else
     pass "Escape closes the selector" "esc dismissed it without resuming"
 fi
 
+note "Starting a new session with /clear"
+type_text "/clear"
+press_enter
+if wait_for "new session session-" 20; then
+    pass "Clear starts a new session" "$(screen | grep -m1 -oE 'new session session-[0-9a-f]+')"
+else
+    fail "Clear starts a new session" "/clear did not report a new session"
+    fail_screen
+fi
+if screen | grep -qF "Reply with exactly: HARNESS_OK"; then
+    fail "Clear empties the transcript" "the previous session's messages are still drawn"
+    fail_screen
+else
+    pass "Clear empties the transcript" "the conversation is gone, the notice says where it went"
+fi
+NEW_SESSION_DIR="$(find "$SESSIONS_DIR" -mindepth 1 -maxdepth 1 -type d -name 'session-*' | head -1)"
+if [[ -n "$NEW_SESSION_DIR" ]] && grep -q '"id":"e2e-' "$SESSIONS_DIR"/*/session.json 2>/dev/null; then
+    pass "Clear keeps the previous session" "$(basename "$NEW_SESSION_DIR") is the new one; the old file still holds its transcript"
+else
+    fail "Clear keeps the previous session" "no new stored session beside the previous one"
+fi
+
 if [[ -z "$(screen | grep -E '\[0m|\[38;|HARNESS_OKHARNESS')" ]]; then
     pass "Terminal rendering" "no escape artefacts in the rendered screen"
 else

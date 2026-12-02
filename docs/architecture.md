@@ -164,6 +164,8 @@ set_model()           models()               providers()          set_thinking_l
 model_catalog()       refresh_model_catalog()
 credits()             extension_states()
 request_interaction() respond_interaction()  cancel_interaction() pending_interactions()
+sessions()            resume_session()        new_session()        session_id()
+reload_extensions()   modes()                 active_mode()        set_mode()
 ```
 
 There is deliberately no accessor for runtime internals, no way to mutate the

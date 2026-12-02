@@ -298,6 +298,13 @@ gone.
 
 Keys in the selector: `↑`/`↓` move, `←`/`→` (or `Tab`) switch tab, printable
 characters search, `Enter` resumes, `Esc` clears the search then closes.
+
+**`/clear`** (alias `/new`) ends the current session and starts a fresh one in
+the same workspace: the transcript it was writing is stored and released, a new
+session is created and claimed, and the conversation — messages, usage, the
+compaction checkpoint, the queues — is emptied. What describes the environment
+stays: model, reasoning effort, mode, tools. The prompt history belongs to the
+session, so the new one starts with none, and `/resume` lists both.
 [`docs/sessions.md`](docs/sessions.md) covers the on-disk format, workspace
 matching, concurrency and the limits.
 
@@ -505,7 +512,10 @@ refuses a model whose price the catalog does not publish unless
   beside the session name, so the footer keeps its rows for what changes.
   `@path` references attach files and directories, and typing `/` opens a
   command menu — both with completion (`⇥` fills, enter runs the highlighted
-  command); slash commands cover `/reload`, `/tools`, `/help` and `/quit`. The transcript is rendered through a design (`cards` by
+  command); slash commands cover `/reload`, `/tools`, `/skills`, `/compact`,
+  `/context`, `/clear`, `/resume`, `/model`, `/mode`, `/help` and `/quit`. `/clear`
+  starts a new session and keeps the current one stored. The transcript is
+  rendered through a design (`cards` by
   default: a frame for what the model is sent, a band for what it is not;
   `claude` for marker lines), selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,

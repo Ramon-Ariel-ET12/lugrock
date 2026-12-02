@@ -290,6 +290,11 @@ pub struct AppState {
     pub quit: bool,
     /// The local picker currently open, when the interface opened one.
     pub local_picker: Option<LocalPicker>,
+    /// The session the runtime reports, as last seen.
+    ///
+    /// Kept so a switch (`/clear`, `/resume`, Ctrl+S) is noticed once, when it
+    /// happens, instead of being inferred from a transcript that shrank.
+    pub session: Option<String>,
 }
 
 impl AppState {
@@ -332,6 +337,7 @@ impl AppState {
             tick: 0,
             quit: false,
             local_picker: None,
+            session: None,
         };
         // A resumed session starts with the prompts it already sent.
         state.seed_history(&state.snapshot.clone());
@@ -406,6 +412,26 @@ impl AppState {
             let draft = std::mem::take(&mut self.history_draft);
             self.input.set(&draft);
         }
+        self.completion = None;
+    }
+
+    /// Follows the session the runtime reports.
+    ///
+    /// Everything the transcript owned goes with the session: the prompt history
+    /// belongs to the session that sent it, and a notice about the previous
+    /// session is not about this one. Rendering follows on the next snapshot.
+    pub fn adopt_session(&mut self, session: Option<String>) {
+        if self.session == session {
+            return;
+        }
+        self.session = session;
+        self.history.clear();
+        self.history_index = None;
+        self.history_draft.clear();
+        self.history_seen = 0;
+        self.notices.clear();
+        self.error = None;
+        self.scroll_back = 0;
         self.completion = None;
     }
 
@@ -911,6 +937,29 @@ mod tests {
             content: vec![harness_api::Content::text(text)],
             timestamp: 0,
         })
+    }
+
+    #[test]
+    fn a_session_switch_takes_what_the_old_session_owned_with_it() {
+        let mut app = state();
+        app.record_prompt("a prompt of the old session");
+        app.record_notice("an old notice");
+        app.scroll_back = 4;
+        app.completion = None;
+        app.session = Some("old-session".into());
+
+        // The same session: nothing is thrown away on a plain refresh.
+        app.adopt_session(Some("old-session".into()));
+        assert_eq!(app.history.len(), 1, "a refresh is not a session switch");
+
+        app.adopt_session(Some("session-1a2b".into()));
+        assert_eq!(app.session.as_deref(), Some("session-1a2b"));
+        assert!(
+            app.history.is_empty(),
+            "the history belongs to the session that sent it"
+        );
+        assert!(app.notices.is_empty(), "and so do the notices");
+        assert_eq!(app.scroll_back, 0, "the new transcript starts at the top");
     }
 
     #[test]

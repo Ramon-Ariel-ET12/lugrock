@@ -371,6 +371,28 @@ pub fn release(store: &SessionStore, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A session id no file in the store uses.
+///
+/// Short enough to read in the interface, unique enough for a store that a person
+/// also names sessions in by hand.
+#[must_use]
+pub fn fresh_id(store: &SessionStore) -> String {
+    for _ in 0..64 {
+        let candidate = fresh_id_without_store();
+        if !matches!(store.meta(&candidate), Ok(Some(_))) {
+            return candidate;
+        }
+    }
+    format!("session-{}", uuid::Uuid::new_v4())
+}
+
+/// A fresh session id, without asking a store.
+#[must_use]
+pub fn fresh_id_without_store() -> String {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    format!("session-{}", &unique[..8])
+}
+
 /// Whether the process that claimed a session is still running.
 ///
 /// A record whose pid is gone is a stale claim: a crashed session must not look

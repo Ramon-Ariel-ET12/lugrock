@@ -471,6 +471,23 @@ fn read_context(inner: &Arc<Inner>) -> std::sync::RwLockReadGuard<'_, ExecutionC
 }
 
 impl Inner {
+    /// The workspace the runtime operates in.
+    fn workspace_dir(&self) -> std::path::PathBuf {
+        self.context
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .working_dir
+            .clone()
+    }
+
+    /// Points the runtime at another session without moving the workspace.
+    fn set_session_id(&self, id: &str) {
+        self.context
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_id = id.to_string();
+    }
+
     /// The session id in force.
     fn session_id(&self) -> String {
         self.context
@@ -616,6 +633,73 @@ async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, 
         .meta(id)
         .map_err(HarnessError::Message)?
         .unwrap_or(meta);
+    let in_use = crate::session::is_active(&meta);
+    Ok(SessionSummary::new(meta, in_use))
+}
+
+/// Starts a new session: the current transcript is written and released, then a
+/// fresh session is created in the same workspace and the conversation cleared.
+///
+/// Settings survive the switch — the model, the reasoning level, the mode and the
+/// tools describe the environment, not the turn. Everything the transcript owned
+/// goes: usage, the compaction checkpoint, the queues, the error.
+fn new_session(inner: &Arc<Inner>) -> Result<SessionSummary, HarnessError> {
+    if inner.agent.is_running() {
+        return Err(HarnessError::AlreadyRunning);
+    }
+    let previous = inner.session_id();
+    // Save before releasing: the session being left has to stay resumable, and an
+    // untouched harness must not leave an empty row behind.
+    let has_history = inner
+        .agent
+        .snapshot()
+        .messages
+        .iter()
+        .any(|message| !matches!(message, Message::System(_)));
+    if has_history && let Err(error) = inner.agent.save_session() {
+        tracing::warn!(%error, session = %previous, "the previous session could not be written");
+    }
+
+    let workspace = inner.workspace_dir();
+    let (id, meta) = if let Some(store) = inner.store.clone() {
+        let _ = crate::session::release(&store, &previous);
+        let id = crate::session::fresh_id(&store);
+        let file = store
+            .create(&id, workspace.clone())
+            .map_err(HarnessError::Message)?;
+        inner.agent.set_session_store(store.clone());
+        // Claimed like a resumed session: this process is writing to it.
+        if let Err(error) = crate::session::claim(&store, &id) {
+            tracing::warn!(%error, session = %id, "the new session could not be claimed");
+        }
+        let meta = store
+            .meta(&id)
+            .map_err(HarnessError::Message)?
+            .unwrap_or_else(|| file.meta());
+        (id, meta)
+    } else {
+        // No store: the switch still means a new session id, so provider
+        // requests and logs carry the boundary.
+        let id = crate::session::fresh_id_without_store();
+        let now = harness_api::now_millis();
+        let meta = harness_api::SessionMeta {
+            version: harness_api::SESSION_META_VERSION,
+            id: id.clone(),
+            title: String::new(),
+            workspace: workspace.clone(),
+            created_at: now,
+            updated_at: now,
+            model: None,
+            messages: 1,
+            active: None,
+        };
+        (id, meta)
+    };
+
+    inner.agent.set_session_id(Some(id.clone()));
+    inner.set_session_id(&id);
+    inner.agent.reset_conversation();
+    tracing::info!(session = %id, previous = %previous, workspace = %workspace.display(), "new session");
     let in_use = crate::session::is_active(&meta);
     Ok(SessionSummary::new(meta, in_use))
 }
@@ -1430,6 +1514,12 @@ impl FrontendApi for AgentHandle {
 
     fn session_id(&self) -> Option<String> {
         Some(self.inner.session_id())
+    }
+
+    async fn new_session(&self) -> Result<SessionSummary, HarnessError> {
+        // The trait is async for a frontend's convenience; the switch itself is
+        // file work, so this does not await anything.
+        new_session(&self.inner)
     }
 
     async fn resume_session(&self, id: &str) -> Result<SessionSummary, HarnessError> {

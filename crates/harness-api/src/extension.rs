@@ -810,6 +810,19 @@ pub trait FrontendApi: crate::interaction::InteractionHost {
         )))
     }
 
+    /// Starts a new session, leaving the current one stored.
+    ///
+    /// The transcript, usage and compaction are cleared; the model, the reasoning
+    /// level, the tools and the workspace stay. A session store, when the runtime
+    /// has one, gains a fresh entry: the previous session keeps its own file and
+    /// can be resumed later. It refuses while a run is active — a session is not
+    /// reset under a turn that is still writing to it.
+    async fn new_session(&self) -> Result<crate::session::SessionSummary, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot start a new session".to_string(),
+        ))
+    }
+
     /// Every slash command a frontend may run, in registration order.
     fn commands(&self) -> Vec<crate::commands::CommandDescriptor> {
         Vec::new()

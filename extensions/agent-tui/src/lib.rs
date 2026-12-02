@@ -125,6 +125,7 @@ impl AgentTui {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
         app.command_sink = Some(command_tx);
         app.api = Some(ApiHandle::from(api.clone()));
+        app.session = api.session_id();
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -170,7 +171,7 @@ impl AgentTui {
                 }
                 _ = ticker.tick() => {
                     app.tick = app.tick.wrapping_add(1);
-                    app.refresh(api.snapshot());
+                    sync(&mut app, api.as_ref());
                 }
             }
         }
@@ -255,7 +256,17 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
         .collect();
     app.interactions.sync(api.pending_interactions());
     app.mode = api.active_mode();
+    app.session = api.session_id();
     app
+}
+
+/// Follows the runtime: adopts the session it reports, then pulls its snapshot.
+///
+/// One place, because every path that re-reads state (a tick, an event, a
+/// command's report) must notice a session switch the same way.
+fn sync(app: &mut AppState, api: &dyn FrontendApi) {
+    app.adopt_session(api.session_id());
+    app.refresh(api.snapshot());
 }
 
 /// Applies one harness event to the interface state.
@@ -284,7 +295,7 @@ pub fn apply_harness_event(app: &mut AppState, api: &dyn FrontendApi, event: &Ha
     // Every agent event can change the observable state, and the snapshot is
     // cheap (shared transcript), so the interface never re-derives metrics.
     if event.as_agent().is_some() || event.as_skill().is_some() {
-        app.refresh(api.snapshot());
+        sync(app, api);
     }
     if let HarnessEvent::Interaction(interaction) = event {
         match interaction.kind {
@@ -490,7 +501,7 @@ async fn apply_command_report(
     api: &dyn FrontendApi,
     report: CommandReport,
 ) -> Result<bool, FrontendError> {
-    app.refresh(api.snapshot());
+    sync(app, api);
     // A command may have switched the mode (/mode, /guardrails mode …): read it
     // back rather than guessing which command changes what.
     app.mode = api.active_mode();
@@ -1085,6 +1096,19 @@ mod tests {
             // Canned outcomes that mirror what the runtime's built-ins answer,
             // so the interface tests exercise rendering, not command semantics.
             Ok(match name {
+                "clear" => {
+                    // What the runtime does: the conversation is gone and the
+                    // session the frontend is on has a new id.
+                    let mut snapshot = self.snapshot.lock().unwrap().clone();
+                    let system = snapshot.messages.first().cloned();
+                    snapshot.messages = Arc::new(system.into_iter().collect());
+                    snapshot.usage = harness_api::UsageTotals::default();
+                    self.set_snapshot(snapshot);
+                    *self.session_id.lock().unwrap() = Some("session-c1e02".into());
+                    harness_api::CommandOutcome::notice(
+                        "new session session-c1e02 — the previous one is stored; /resume lists it",
+                    )
+                }
                 "reload" => harness_api::CommandOutcome::notice(
                     "reloaded 2 extension(s), 3 model(s), model Flint (12 ms)",
                 ),
@@ -2064,6 +2088,80 @@ mod tests {
         handle_key(app, api, key(crossterm::event::KeyCode::Enter))
             .await
             .expect("key")
+    }
+
+    #[tokio::test]
+    async fn clear_starts_a_new_session_and_empties_the_transcript_and_the_history() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        // A transcript with one prompt, so both the screen and the history have
+        // something to lose.
+        let mut snapshot = runtime.snapshot();
+        let mut messages = (*snapshot.messages).clone();
+        // The transcript always starts with the system prompt; the renderer skips
+        // it and draws everything after it.
+        messages.push(Message::System(harness_api::SystemMessage::text(
+            "system prompt",
+            0,
+        )));
+        messages.push(Message::user_text("the earlier prompt"));
+        messages.push(Message::Assistant(AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "stealth/glyph-cluster:free",
+            ThinkingLevel::Off,
+        )));
+        snapshot.messages = Arc::new(messages);
+        runtime.set_snapshot(snapshot);
+
+        let mut app = bootstrap(runtime.as_ref());
+        assert_eq!(app.history, vec!["the earlier prompt".to_string()]);
+        assert_eq!(app.snapshot.messages.len(), 3, "system + prompt + answer");
+        assert!(app.snapshot.messages.len() > 1, "not the landing panel");
+        let before = render_ascii(&mut app, 100, 30);
+        assert!(before.contains("the earlier prompt"), "{before}");
+
+        submit(&mut app, runtime.as_ref(), "/clear").await;
+
+        assert_eq!(
+            runtime.command_calls(),
+            vec![("clear".to_string(), String::new())],
+            "the line reaches the runtime's command"
+        );
+        assert_eq!(
+            app.session.as_deref(),
+            Some("session-c1e02"),
+            "the interface follows the session the runtime moved to"
+        );
+        assert!(
+            app.snapshot.messages.len() == 1,
+            "the transcript is emptied: {:?}",
+            app.snapshot.messages
+        );
+        assert!(
+            app.history.is_empty(),
+            "the new session has sent nothing: {:?}",
+            app.history
+        );
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("new session")),
+            "the command says what happened: {:?}",
+            app.notices
+        );
+        let after = render_ascii(&mut app, 100, 30);
+        assert!(!after.contains("the earlier prompt"), "{after}");
+        assert!(
+            after.contains("new session session-c1e02"),
+            "the notice is drawn in the emptied transcript:\n{after}"
+        );
+        // Once the notice goes, the empty transcript is the landing panel again.
+        app.notices.clear();
+        let panel = render_ascii(&mut app, 100, 30);
+        assert!(
+            panel.contains("getting started"),
+            "the landing panel is back on an empty transcript:\n{panel}"
+        );
     }
 
     #[tokio::test]
