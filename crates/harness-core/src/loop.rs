@@ -329,12 +329,18 @@ impl Agent {
                 state.model.as_ref().map(|model| model.id.clone()),
             )
         };
-        let file = crate::session::SessionFile::new(
+        let mut file = crate::session::SessionFile::new(
             self.current_session_id()
                 .unwrap_or_else(|| "session".to_string()),
             messages,
             compaction,
             model,
+        );
+        // The session's workspace is the one the runtime is operating in: the
+        // policy gate carries the execution context, which resume keeps current.
+        file.workspace = self.policy().map_or_else(
+            || std::env::current_dir().unwrap_or_default(),
+            |gate| gate.context().working_dir.clone(),
         );
         store.save(&file)?;
         // The first write is also when a new session becomes visible; claiming

@@ -97,6 +97,28 @@ let request = InteractionRequest::select_one(
 .without_cancel();
 ```
 
+### Tabs and search
+
+A list can carry chrome without becoming a new kind. `SelectSpec::with_filters`
+adds tabs (`SelectFilter { id, label, options }`, each naming the option ids it
+shows; an empty list means every option), and `SelectSpec::searchable()` offers a
+search line. Both default to off, so every existing request renders exactly as
+before.
+
+- The TUI renders the tabs as `< All | Workspace >`, switches with
+  `Left`/`Right` (and `Tab` when the request has no notes field), and keeps the
+  highlight on a visible row.
+- Search matches label, description and option id, case-insensitively. The first
+  `Esc` clears the query, the second dismisses the request.
+- An answer must be a **visible** row: a filter or query that hides the highlight
+  makes `Enter` refuse instead of submitting an option the user cannot see.
+- A tab whose options are all hidden shows `nothing to show`; a query with no
+  matches shows `nothing matches "…"`. Empty states are the requester's job: the
+  session selector passes a disabled placeholder row per tab.
+
+The session selector ([docs/sessions.md](sessions.md)) is the first consumer;
+`/model` could gain provider tabs with the same fields.
+
 ## Answer and outcome
 
 ```rust

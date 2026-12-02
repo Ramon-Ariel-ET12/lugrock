@@ -1023,7 +1023,7 @@ if ! wait_for "Resume a session" 20; then
     fail "Escape closes the selector" "the selector did not reopen"
     fail_screen
 fi
-send_key "Escape"
+send_key "Esc"
 sleep 1
 if screen | grep -qF "Resume a session"; then
     fail "Escape closes the selector" "escape left the selector open"

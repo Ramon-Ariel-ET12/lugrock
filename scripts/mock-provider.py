@@ -14,6 +14,10 @@ Endpoints:
 Behaviour:
   * a request whose body mentions a compaction summary is answered with a
     structured summary (the actual title is copied from the focus line);
+  * a request whose last user message contains `RUN-BASH: <command>` is answered
+    with one `bash` tool call carrying that command, so a terminal test can prove
+    where a tool runs; once the request carries the tool's result the next answer
+    is ordinary text;
   * a request for an ordinary answer is answered with `MOCK-ANSWER`;
   * if `--overflow-file` exists, the next request fails with an HTTP 400 that
     reports a context overflow, then the file is removed (one-shot, so a test can
@@ -34,6 +38,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL_ID = "mock/free-model:free"
 SUMMARY_MARKER = "You compact a coding-agent conversation"
+TOOL_MARKER = "RUN-BASH: "
+
+
+def tool_command(messages: list) -> str:
+    """The command the last user message asks the model to run, if any."""
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content", "")
+        text = content if isinstance(content, str) else "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
+        if TOOL_MARKER in text:
+            return text.split(TOOL_MARKER, 1)[1].splitlines()[0].strip()
+        return ""
+    return ""
+
+
+def has_tool_result(messages: list) -> bool:
+    return any(message.get("role") == "tool" for message in messages)
 
 
 def summary_text(body: str) -> str:
@@ -137,6 +161,54 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-length", str(len(encoded)))
             self.end_headers()
             self.wfile.write(encoded)
+            return
+
+        command = tool_command(messages)
+        if command and not has_tool_result(messages):
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("cache-control", "no-cache")
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.emit(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_mock_bash",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "bash",
+                                            "arguments": json.dumps(
+                                                {"command": command}
+                                            ),
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ]
+                }
+            )
+            self.emit(
+                {
+                    "choices": [
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                    ],
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "total_tokens": 120,
+                    },
+                }
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
             return
 
         text = summary_text(body) if SUMMARY_MARKER in body else "MOCK-ANSWER"

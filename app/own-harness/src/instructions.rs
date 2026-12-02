@@ -225,7 +225,9 @@ pub fn section(files: &[InstructionFile]) -> Option<String> {
 /// current text instead of keeping the one read at startup.
 #[derive(Debug)]
 pub struct InstructionSections {
-    working_dir: PathBuf,
+    /// The directory instructions are discovered from. A resumed session moves
+    /// it, so it is behind a lock.
+    working_dir: std::sync::RwLock<PathBuf>,
     config_dir: PathBuf,
     enabled: bool,
 }
@@ -235,7 +237,7 @@ impl InstructionSections {
     #[must_use]
     pub fn new(working_dir: PathBuf, config_dir: PathBuf, enabled: bool) -> Self {
         Self {
-            working_dir,
+            working_dir: std::sync::RwLock::new(working_dir),
             config_dir,
             enabled,
         }
@@ -247,11 +249,23 @@ impl InstructionSections {
         if !self.enabled {
             return Vec::new();
         }
-        discover(&self.working_dir, &self.config_dir)
+        let working_dir = self
+            .working_dir
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        discover(&working_dir, &self.config_dir)
     }
 }
 
 impl harness_api::PromptSectionProvider for InstructionSections {
+    fn set_root(&self, root: &std::path::Path) {
+        *self
+            .working_dir
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = root.to_path_buf();
+    }
+
     fn sections(&self) -> std::collections::BTreeMap<String, String> {
         let files = self.files();
         match section(&files) {

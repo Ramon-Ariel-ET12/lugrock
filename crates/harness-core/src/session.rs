@@ -164,7 +164,15 @@ impl SessionStore {
             } else {
                 meta.created_at
             };
+            // A writer that does not carry a directory (the runtime derives it
+            // from its execution context) must not erase the one on record.
+            if meta.workspace.as_os_str().is_empty() {
+                meta.workspace = existing.workspace;
+            }
             meta.active = existing.active;
+        }
+        if meta.created_at == 0 {
+            meta.created_at = harness_api::now_millis();
         }
         write_atomic(
             &dir.join(META_FILE),

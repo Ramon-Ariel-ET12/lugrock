@@ -363,7 +363,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 599 tests, no API key needed
+cargo test --workspace           # 674 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ```
 
@@ -514,4 +514,5 @@ app/own-harness/                           composition binary
 docs/                                      architecture, mapping, testing, report
 scripts/check.sh                           verification gate + boundary assertions
 scripts/e2e-zellij.sh                      real-terminal end-to-end validation
+scripts/e2e-sessions-zellij.sh             session selector, scripted provider (no quota)
 ```

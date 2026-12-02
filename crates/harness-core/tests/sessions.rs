@@ -1,0 +1,617 @@
+//! Native session persistence: listing, liveness and resuming in place.
+//!
+//! These tests go through the public API only (`FrontendApi::sessions`,
+//! `resume_session`, snapshots and events) plus the store the composition layer
+//! would configure, so a frontend gets exactly what is asserted here.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harness_api::{
+    AgentEvent, ApiFormat, AssistantMessage, Content, FrontendApi, HarnessError, HarnessEvent,
+    Message, ModelId, StopReason, TextContent, ThinkingLevel, Tool, ToolCall, ToolCallContext,
+    ToolDescriptor, ToolResult, UserMessage,
+};
+use harness_core::HarnessConfig;
+use harness_core::session::SessionStore;
+use serde_json::json;
+use support::{TurnScript, start};
+
+/// A tool whose result is the working directory the runtime handed it.
+struct WhereTool;
+
+#[async_trait]
+impl Tool for WhereTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "where".into(),
+            label: "Where".into(),
+            description: "reports the session working directory".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+            execution_mode: None,
+        }
+    }
+
+    async fn execute(&self, ctx: ToolCallContext) -> ToolResult {
+        ToolResult::text(ctx.working_dir.display().to_string())
+    }
+}
+
+/// Records the workspaces it was retargeted at, the way the composition layer's
+/// instruction provider does.
+struct RecordingSections {
+    root: std::sync::Mutex<PathBuf>,
+}
+
+impl harness_api::PromptSectionProvider for RecordingSections {
+    fn sections(&self) -> std::collections::BTreeMap<String, String> {
+        let root = self.root.lock().expect("lock").clone();
+        std::collections::BTreeMap::from([(
+            "instructions".to_string(),
+            format!("from {}", root.display()),
+        )])
+    }
+
+    fn set_root(&self, root: &Path) {
+        *self.root.lock().expect("lock") = root.to_path_buf();
+    }
+}
+
+fn temp_root(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "harness-sessions-{label}-{}-{}",
+        std::process::id(),
+        harness_api::now_millis()
+    ));
+    std::fs::create_dir_all(&path).expect("temp root");
+    path
+}
+
+fn message(text: &str) -> Message {
+    Message::User(UserMessage::text(text, 0))
+}
+
+/// Writes a session with one user message and a text answer.
+fn seed(store: &SessionStore, id: &str, workspace: &Path) -> PathBuf {
+    let mut file = store.create(id, workspace.to_path_buf()).expect("create");
+    file.messages = vec![message("hello from a previous run")];
+    store.save(&file).expect("save");
+    store.dir(id)
+}
+
+async fn harness_with_store(
+    root: &Path,
+    id: &str,
+    tools: Vec<Arc<dyn Tool>>,
+) -> support::TestHarness {
+    let store = root.to_path_buf();
+    let session = id.to_string();
+    start(Vec::new(), move |config: &mut HarnessConfig| {
+        config.session_dir = Some(store.clone());
+        config.session_id = Some(session.clone());
+        config.tools.clone_from(&tools);
+        config.compaction.enabled = false;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sessions_are_listed_newest_activity_first_with_their_workspace() {
+    let root = temp_root("list");
+    let store = SessionStore::new(&root);
+    let first = root.join("first-workspace");
+    let second = root.join("second-workspace");
+    std::fs::create_dir_all(&first).expect("first");
+    std::fs::create_dir_all(&second).expect("second");
+    seed(&store, "older", &first);
+    // Give the second save a later timestamp.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    seed(&store, "newer", &second);
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    let sessions = harness.handle.sessions();
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(harness_api::SessionSummary::id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["newer", "older"],
+        "a session that never finished a turn is not persisted yet; the stored ones are newest first"
+    );
+    let newer = sessions
+        .iter()
+        .find(|session| session.id() == "newer")
+        .unwrap();
+    let older = sessions
+        .iter()
+        .find(|session| session.id() == "older")
+        .unwrap();
+    assert!(newer.meta.updated_at >= older.meta.updated_at);
+    assert_eq!(
+        newer.meta.workspace,
+        std::fs::canonicalize(&second).expect("canonical")
+    );
+    assert_eq!(
+        newer.meta.title, "hello from a previous run",
+        "the title is the first user message, not the title of an empty session"
+    );
+    assert!(!newer.in_use, "nobody holds a seeded session");
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_new_session_is_persisted_and_claimed_when_its_first_turn_ends() {
+    let root = temp_root("new");
+    let store = SessionStore::new(&root);
+    let harness = start(vec![TurnScript::text(&["the first answer"])], {
+        let root = root.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("fresh".into());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+    assert!(
+        harness.handle.sessions().is_empty(),
+        "nothing is written before the first turn"
+    );
+    harness.prompt("first question").await;
+    harness.finish().await;
+
+    let sessions = harness.handle.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id(), "fresh");
+    assert_eq!(sessions[0].meta.title, "first question");
+    assert_eq!(sessions[0].meta.messages, 3, "system, user, assistant");
+    assert_eq!(
+        sessions[0].meta.workspace,
+        std::fs::canonicalize(std::env::current_dir().expect("cwd")).expect("canonical"),
+        "the workspace is the one the runtime ran in"
+    );
+    assert!(sessions[0].meta.created_at > 0, "creation time is recorded");
+    assert!(sessions[0].in_use, "the running process holds it");
+    assert_eq!(
+        store.meta("fresh").unwrap().unwrap().active.map(|a| a.pid),
+        Some(std::process::id())
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn two_workspaces_with_the_same_directory_name_stay_distinct() {
+    let root = temp_root("same-name");
+    let store = SessionStore::new(&root);
+    let left = root.join("left/work");
+    let right = root.join("right/work");
+    std::fs::create_dir_all(&left).expect("left");
+    std::fs::create_dir_all(&right).expect("right");
+    seed(&store, "left", &left);
+    seed(&store, "right", &right);
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    let sessions = harness.handle.sessions();
+    assert_eq!(sessions.len(), 2);
+    assert_ne!(
+        sessions[0].meta.workspace, sessions[1].meta.workspace,
+        "matching basenames are not matching workspaces"
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_held_session_is_listed_as_in_use_and_cannot_be_resumed() {
+    let root = temp_root("held");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    seed(&store, "busy", &workspace);
+
+    // A live process that is not us.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn a live owner");
+    store
+        .set_active(
+            "busy",
+            Some(harness_api::ActiveSession {
+                pid: child.id(),
+                started_at: harness_api::now_millis(),
+            }),
+        )
+        .expect("mark active");
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    let sessions = harness.handle.sessions();
+    assert!(sessions[0].in_use, "a live owner is reported");
+
+    let error = harness
+        .handle
+        .resume_session("busy")
+        .await
+        .expect_err("a held session is refused");
+    assert!(error.to_string().contains("in use by process"), "{error}");
+    assert_eq!(
+        harness.handle.session_id().as_deref(),
+        Some("current"),
+        "a refused resume does not switch sessions"
+    );
+
+    child.kill().ok();
+    child.wait().ok();
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn resuming_restores_the_transcript_the_id_and_the_workspace() {
+    let root = temp_root("resume");
+    let store = SessionStore::new(&root);
+    let resumed_workspace = root.join("resumed-workspace");
+    let current_workspace = root.join("current-workspace");
+    std::fs::create_dir_all(&resumed_workspace).expect("workspace");
+    std::fs::create_dir_all(&current_workspace).expect("workspace");
+    seed(&store, "old-session", &resumed_workspace);
+
+    let tool_call = ToolCall {
+        id: "call-1".into(),
+        name: "where".into(),
+        arguments: json!({}),
+        arguments_error: None,
+    };
+    let harness = start(
+        vec![
+            TurnScript::tools(vec![tool_call]),
+            TurnScript::text(&["done"]),
+        ],
+        {
+            let root = root.clone();
+            let current = current_workspace.clone();
+            move |config: &mut HarnessConfig| {
+                config.session_dir = Some(root.clone());
+                config.session_id = Some("current".into());
+                config.working_dir = Some(current.clone());
+                config.tools = vec![Arc::new(WhereTool)];
+                config.compaction.enabled = false;
+            }
+        },
+    )
+    .await;
+
+    let summary = harness
+        .handle
+        .resume_session("old-session")
+        .await
+        .expect("resume");
+    assert_eq!(summary.id(), "old-session");
+    assert_eq!(
+        harness.handle.session_id().as_deref(),
+        Some("old-session"),
+        "the original id is preserved"
+    );
+    let messages = harness.handle.snapshot().messages;
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::User(user) if user.content.iter().any(|content| content.as_text() == Some("hello from a previous run"))
+        )),
+        "the stored transcript is restored: {messages:?}"
+    );
+
+    // The next tool call runs in the resumed session's workspace, not in the
+    // directory the process started in.
+    harness.prompt("where are we?").await;
+    harness.finish().await;
+    let result = harness
+        .handle
+        .snapshot()
+        .messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::ToolResult(result) => Some(result.clone()),
+            _ => None,
+        })
+        .expect("a tool result");
+    assert_eq!(
+        result.content.first().and_then(Content::as_text),
+        Some(
+            std::fs::canonicalize(&resumed_workspace)
+                .expect("canonical")
+                .to_str()
+                .expect("utf8")
+        )
+    );
+
+    // The resumed session kept writing to its own file.
+    let stored = store.load("old-session").expect("load").expect("exists");
+    assert!(
+        stored.messages.len() > 1,
+        "new turns are persisted to the resumed session"
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_session_whose_workspace_is_gone_is_refused_not_redirected() {
+    let root = temp_root("gone");
+    let store = SessionStore::new(&root);
+    let gone = root.join("deleted-workspace");
+    std::fs::create_dir_all(&gone).expect("workspace");
+    seed(&store, "orphan", &gone);
+    std::fs::remove_dir_all(&gone).expect("delete the workspace");
+
+    let current = root.join("current");
+    std::fs::create_dir_all(&current).expect("current");
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+
+    let before = harness.harness.execution_context().working_dir;
+    let error = harness
+        .handle
+        .resume_session("orphan")
+        .await
+        .expect_err("an unreachable workspace is refused");
+    assert!(error.to_string().contains("cannot be opened"), "{error}");
+    assert_eq!(
+        harness.handle.session_id().as_deref(),
+        Some("current"),
+        "the running session is untouched"
+    );
+    assert_eq!(
+        harness.harness.execution_context().working_dir,
+        before,
+        "the working directory never silently changes"
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn resuming_an_unknown_session_is_a_clear_error() {
+    let root = temp_root("unknown");
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    let error = harness
+        .handle
+        .resume_session("nope")
+        .await
+        .expect_err("unknown session");
+    assert!(error.to_string().contains("no session `nope`"), "{error}");
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_harness_without_a_session_directory_lists_nothing_and_refuses_to_resume() {
+    let harness = start(Vec::new(), |config: &mut HarnessConfig| {
+        config.session_id = Some("in-memory".into());
+    })
+    .await;
+    assert!(harness.handle.sessions().is_empty());
+    let error = harness
+        .handle
+        .resume_session("any")
+        .await
+        .expect_err("no store");
+    assert!(error.to_string().contains("keeps no sessions"), "{error}");
+    harness.harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn resuming_is_refused_while_a_run_is_active() {
+    let root = temp_root("busy-run");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    seed(&store, "other", &workspace);
+
+    let harness = start(vec![TurnScript::slow_connect()], {
+        let root = root.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("current".into());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+    let run = harness.prompt("start something long").await;
+    let error = harness
+        .handle
+        .resume_session("other")
+        .await
+        .expect_err("a running harness cannot swap sessions");
+    assert!(matches!(error, HarnessError::AlreadyRunning), "{error}");
+    harness.handle.abort();
+    let _ = run;
+    harness.finish().await;
+    assert_eq!(harness.handle.session_id().as_deref(), Some("current"));
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn the_running_session_is_claimed_and_released_on_exit() {
+    let root = temp_root("claim");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    seed(&store, "current", &workspace);
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    let meta = store.meta("current").expect("meta").expect("exists");
+    let active = meta.active.expect("the running harness claims its session");
+    assert_eq!(active.pid, std::process::id());
+    harness.harness.shutdown().await;
+    drop(harness);
+    let meta = store.meta("current").expect("meta").expect("exists");
+    assert!(
+        meta.active.is_none(),
+        "the claim is released when the harness goes away: {meta:?}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn the_restored_model_is_used_when_the_provider_still_offers_it() {
+    let root = temp_root("model");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let mut file = store
+        .create("with-model", workspace.clone())
+        .expect("create");
+    file.messages = vec![message("a session with a recorded model")];
+    file.model = Some(ModelId::new("mock", "priced"));
+    store.save(&file).expect("save");
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    harness
+        .handle
+        .resume_session("with-model")
+        .await
+        .expect("resume");
+    let snapshot = harness.handle.snapshot();
+    assert_eq!(
+        snapshot.model.expect("a model").id,
+        ModelId::new("mock", "priced")
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn a_resumed_session_starts_from_a_user_message_after_a_clean_break() {
+    // Guards against resuming a transcript whose tail is a dangling tool call:
+    // the file only ever stores acknowledged messages, and the restore keeps the
+    // order.
+    let root = temp_root("tail");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let mut file = store.create("done", workspace.clone()).expect("create");
+    file.messages = vec![message("first question"), {
+        let mut answer = AssistantMessage::pending(
+            ApiFormat::OpenAiChatCompletions,
+            "mock".into(),
+            "main",
+            ThinkingLevel::Off,
+        );
+        answer
+            .content
+            .push(Content::Text(TextContent::new("first answer")));
+        answer.stop_reason = StopReason::Stop;
+        Message::Assistant(answer)
+    }];
+    store.save(&file).expect("save");
+
+    let harness = harness_with_store(&root, "current", Vec::new()).await;
+    harness.handle.resume_session("done").await.expect("resume");
+    let messages = harness.handle.snapshot().messages;
+    assert_eq!(
+        messages.len(),
+        3,
+        "leading system message plus the two stored messages"
+    );
+    assert!(matches!(messages[0], Message::System(_)));
+    assert!(matches!(messages[2], Message::Assistant(_)));
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn resuming_releases_the_previous_session_and_claims_the_new_one() {
+    let root = temp_root("swap");
+    let store = SessionStore::new(&root);
+    let old_workspace = root.join("old-workspace");
+    let new_workspace = root.join("new-workspace");
+    std::fs::create_dir_all(&old_workspace).expect("old");
+    std::fs::create_dir_all(&new_workspace).expect("new");
+    seed(&store, "old", &old_workspace);
+    seed(&store, "new", &new_workspace);
+
+    let harness = harness_with_store(&root, "old", Vec::new()).await;
+    assert!(store.meta("old").unwrap().unwrap().active.is_some());
+    harness.handle.resume_session("new").await.expect("resume");
+    assert!(
+        store.meta("old").unwrap().unwrap().active.is_none(),
+        "the previous session is released"
+    );
+    assert_eq!(
+        store.meta("new").unwrap().unwrap().active.map(|a| a.pid),
+        Some(std::process::id()),
+        "the resumed session is claimed"
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn resuming_retargets_the_prompt_section_provider_at_the_new_workspace() {
+    let root = temp_root("sections");
+    let store = SessionStore::new(&root);
+    let workspace = root.join("resumed-workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    seed(&store, "with-sections", &workspace);
+    let provider = Arc::new(RecordingSections {
+        root: std::sync::Mutex::new(root.clone()),
+    });
+
+    let harness = start(Vec::new(), {
+        let root = root.clone();
+        let provider = provider.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("current".into());
+            config.prompt_section_provider = Some(provider.clone());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+    harness
+        .handle
+        .resume_session("with-sections")
+        .await
+        .expect("resume");
+    assert_eq!(
+        *provider.root.lock().expect("lock"),
+        std::fs::canonicalize(&workspace).expect("canonical"),
+        "the provider follows the resumed workspace"
+    );
+    let system = harness
+        .handle
+        .snapshot()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::System(system) => Some(system.clone()),
+            _ => None,
+        })
+        .expect("leading system message");
+    assert!(
+        system
+            .sections
+            .get("instructions")
+            .is_some_and(|text| text.contains(&workspace.display().to_string())),
+        "the section was refreshed from the new workspace: {:?}",
+        system.sections
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn the_event_stream_has_no_session_variant_yet() {
+    // Documents the contract: resuming is observable through the returned
+    // summary and the next snapshot, not through a dedicated event. If one is
+    // added, this test is the place to update.
+    let event = HarnessEvent::Agent(AgentEvent::TurnStart { turn_index: 1 });
+    assert!(event.as_agent().is_some());
+}

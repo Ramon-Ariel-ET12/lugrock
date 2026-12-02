@@ -202,14 +202,38 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   599 passed, 0 failed
+cargo test --workspace                                   674 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
-Test distribution: `harness-api` 51, `harness-core` 214, `command-code-provider-no-official`
-62 (43 unit + 19 HTTP integration), `guardrails` 116 (106 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 128, `own-harness` 28 (18 + 10 end-to-end
+Test distribution: `harness-api` 51, `harness-core` 229, `command-code-provider-no-official`
+62 (43 unit + 19 HTTP integration), `guardrails` 117 (107 unit + 2 launcher unit + 8
+real-Landlock integration), `agent-tui` 184, `own-harness` 31 (21 + 10 end-to-end
 through the real runtime and the `bash` tool registered by guardrails).
+
+### Sessions and the selector
+
+```text
+cargo test -p harness-core --test sessions             15 passed (listing, filtering, liveness, resume)
+cargo test -p agent-tui                                184 passed (picker chrome, selector rows, Ctrl+S flow)
+./scripts/e2e-sessions-zellij.sh                       14 passed, 0 failed (real TUI, scripted provider)
+```
+
+The store tests go through the public API: newest-first listing with the
+canonical workspace and the derived title, two directories sharing a basename
+staying distinct, a live holder being `in_use` and unresumable, a resume
+restoring the transcript and keeping the id, the next tool call running in the
+resumed workspace while new turns go back to the same file, a missing workspace
+being refused without disturbing the running session, `AlreadyRunning` during a
+run, the claim/release pair, model restore, the current leading system message,
+and the prompt-section provider being retargeted.
+
+The offline terminal run is the selector's live proof: two real sessions seeded
+by the real binary in two directories, then `Ctrl+S` → both tabs and both rows,
+`→` → only the exact directory, typing → one row, `Enter` → resumed in place with
+its transcript, a `bash` call writing into the resumed workspace (and nothing in
+the previous one), no duplicate session, `Esc` → closed, `Ctrl+Q` → terminal
+restored. `LIVE=1` runs the same rows against the configured provider.
 
 Architecture assertions in `scripts/check.sh`:
 
@@ -385,6 +409,25 @@ Session isolation                          PASS every pre-existing session survi
 
 All checks passed.
 ```
+
+### Session rows and today's quota
+
+The suite now also seeds two persisted sessions in two workspaces and drives the
+`Ctrl+S` selector (`Session seeding`, `Session picker opened`, `All lists both
+workspaces`, `Workspace tab filters`, `Session search`, `Session resumed`,
+`Resumed workspace shown`, `Resumed tools use its workspace`, `Old workspace
+untouched`, `Session identity preserved`, `Escape closes the selector`). The last
+full run could not reach them: the free tier answered
+`HTTP 429: You've used all 1000 free Flint requests for today`, which also
+blocked the three compaction rows and the token/context rows that need a live
+answer. Those rows are **blocked by quota, not failing on behaviour**: every row
+before the quota answered passed (54/54 of the pre-compaction rows).
+
+The selector is therefore verified in a separate, quota-free terminal run that
+uses the real binary and real sessions against `scripts/mock-provider.py`:
+`./scripts/e2e-sessions-zellij.sh` → **14 passed, 0 failed** (see
+*Sessions and the selector*). `LIVE=1 ./scripts/e2e-sessions-zellij.sh` runs the
+same rows against the configured provider when the quota is back.
 
 ### What each row actually exercised
 

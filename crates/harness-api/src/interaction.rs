@@ -318,6 +318,59 @@ pub struct SelectSpec {
     pub max: Option<usize>,
     /// Free text accepted next to the selection.
     pub notes: Option<NotesSpec>,
+    /// Tabs the list can be narrowed to, in presentation order.
+    ///
+    /// A filter names the options it shows by id; the frontend renders one tab
+    /// per filter and switches with the left/right keys. Empty (the default)
+    /// means no tabs: every option is always shown.
+    #[serde(default)]
+    pub filters: Vec<SelectFilter>,
+    /// True when the frontend offers a search line over the options.
+    ///
+    /// Search matches the label, the description and the option id, without
+    /// regard to case. A frontend that cannot search ignores it.
+    #[serde(default)]
+    pub searchable: bool,
+}
+
+/// One tab of a list: a label and the options it contains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectFilter {
+    /// Stable identifier the frontend reports (a filter is never an answer).
+    pub id: String,
+    /// Text the user reads on the tab.
+    pub label: String,
+    /// Options shown under this filter, in the spec's order.
+    ///
+    /// Empty means every option. An id that names no option is ignored, so a
+    /// filter can be built before its options are.
+    #[serde(default)]
+    pub options: Vec<OptionId>,
+}
+
+impl SelectFilter {
+    /// A filter that starts empty (every option until ids are added).
+    #[must_use]
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            options: Vec::new(),
+        }
+    }
+
+    /// Adds the options this tab shows.
+    #[must_use]
+    pub fn with(mut self, options: impl IntoIterator<Item = OptionId>) -> Self {
+        self.options.extend(options);
+        self
+    }
+
+    /// Whether an option is shown under this filter.
+    #[must_use]
+    pub fn allows(&self, id: &OptionId) -> bool {
+        self.options.is_empty() || self.options.contains(id)
+    }
 }
 
 impl SelectSpec {
@@ -329,6 +382,8 @@ impl SelectSpec {
             min: 1,
             max: Some(1),
             notes: None,
+            filters: Vec::new(),
+            searchable: false,
         }
     }
 
@@ -340,6 +395,8 @@ impl SelectSpec {
             min: 1,
             max: None,
             notes: None,
+            filters: Vec::new(),
+            searchable: false,
         }
     }
 
@@ -362,6 +419,20 @@ impl SelectSpec {
     #[must_use]
     pub fn with_notes(mut self, notes: NotesSpec) -> Self {
         self.notes = Some(notes);
+        self
+    }
+
+    /// Adds tabs to the list.
+    #[must_use]
+    pub fn with_filters(mut self, filters: impl IntoIterator<Item = SelectFilter>) -> Self {
+        self.filters = filters.into_iter().collect();
+        self
+    }
+
+    /// Offers a search line over the options.
+    #[must_use]
+    pub fn searchable(mut self) -> Self {
+        self.searchable = true;
         self
     }
 

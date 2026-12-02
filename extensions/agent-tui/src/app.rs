@@ -152,6 +152,14 @@ pub const MAX_NOTICES: usize = 8;
 /// Lines one mouse-wheel notch moves, matching what terminals usually scroll.
 pub const WHEEL_LINES: usize = 3;
 
+/// A picker the interface opened for itself rather than one the runtime asked
+/// for, so its answer is routed to the feature that owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPicker {
+    /// The session selector opened with Ctrl+S.
+    Sessions,
+}
+
 /// What the event loop should do after applying an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -262,6 +270,8 @@ pub struct AppState {
     pub tick: usize,
     /// True when the frontend should stop.
     pub quit: bool,
+    /// The local picker currently open, when the interface opened one.
+    pub local_picker: Option<LocalPicker>,
 }
 
 impl AppState {
@@ -298,6 +308,7 @@ impl AppState {
             run_id,
             tick: 0,
             quit: false,
+            local_picker: None,
         }
     }
 

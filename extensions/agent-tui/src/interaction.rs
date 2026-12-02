@@ -26,7 +26,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use harness_api::{
     ConfirmSpec, FormField, FormFieldKind, InteractionAnswer, InteractionBody, InteractionId,
     InteractionOption, InteractionRequest, InteractionSeverity, NotesSpec, OptionId,
-    PendingInteraction, SelectSpec,
+    PendingInteraction, SelectFilter, SelectSpec,
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -93,6 +93,10 @@ pub struct OpenInteraction {
     notes: Input,
     fields: Vec<FieldState>,
     focus: Focus,
+    /// Index of the active filter (tab), when the spec has filters.
+    filter: usize,
+    /// Search query over the option list, when the spec is searchable.
+    query: String,
     /// Why the last submission was refused.
     error: Option<String>,
 }
@@ -109,6 +113,8 @@ impl OpenInteraction {
             notes: Input::default(),
             fields: Vec::new(),
             focus: Focus::List,
+            filter: 0,
+            query: String::new(),
             error: None,
             pending,
         };
@@ -150,6 +156,9 @@ impl OpenInteraction {
                     open.focus = Focus::Field(0);
                 }
             }
+        }
+        if !open.filters().is_empty() && !open.is_visible(open.cursor) {
+            open.select_first_visible();
         }
         open
     }
@@ -198,6 +207,56 @@ impl OpenInteraction {
         self.cursor
     }
 
+    /// The filters (tabs) the request offers.
+    #[must_use]
+    pub fn filters(&self) -> &[SelectFilter] {
+        match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => &spec.filters,
+            _ => &[],
+        }
+    }
+
+    /// Index of the active filter.
+    #[must_use]
+    pub fn filter(&self) -> usize {
+        self.filter
+    }
+
+    /// Label of the active filter, when there is one.
+    #[must_use]
+    pub fn filter_label(&self) -> Option<&str> {
+        self.filters()
+            .get(self.filter)
+            .map(|filter| filter.label.as_str())
+    }
+
+    /// The search query, empty when the user has not typed one.
+    #[must_use]
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Whether the request offers a search line.
+    #[must_use]
+    pub fn is_searchable(&self) -> bool {
+        match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => spec.searchable,
+            _ => false,
+        }
+    }
+
+    /// Option indices the active filter and query leave visible, in order.
+    #[must_use]
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let options = match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => &spec.options,
+            _ => return Vec::new(),
+        };
+        (0..options.len())
+            .filter(|index| self.is_visible(*index))
+            .collect()
+    }
+
     /// The first visible option row.
     #[must_use]
     pub fn scroll(&self) -> usize {
@@ -242,6 +301,48 @@ impl OpenInteraction {
             // Ctrl chords belong to the interface (quit, abort), not the popup.
             return KeyOutcome::Redraw;
         }
+        // Tabs and the search line belong to the list: they are handled before
+        // the generic keys, so Left/Right do not become cursor movement and a
+        // printable character does not become an edit.
+        if self.list_focused() {
+            if !self.filters().is_empty() && !self.has_side_fields() {
+                match key.code {
+                    KeyCode::Left | KeyCode::BackTab => {
+                        self.switch_filter(-1);
+                        return KeyOutcome::Redraw;
+                    }
+                    KeyCode::Right | KeyCode::Tab => {
+                        self.switch_filter(1);
+                        return KeyOutcome::Redraw;
+                    }
+                    _ => {}
+                }
+            }
+            if self.is_searchable() {
+                match key.code {
+                    KeyCode::Char(character)
+                        if !character.is_control()
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        self.query.push(character);
+                        self.select_first_visible();
+                        return KeyOutcome::Redraw;
+                    }
+                    KeyCode::Backspace if !self.query.is_empty() => {
+                        self.query.pop();
+                        self.select_first_visible();
+                        return KeyOutcome::Redraw;
+                    }
+                    // The first Esc clears the query; a second one dismisses.
+                    KeyCode::Esc if !self.query.is_empty() => {
+                        self.query.clear();
+                        self.select_first_visible();
+                        return KeyOutcome::Redraw;
+                    }
+                    _ => {}
+                }
+            }
+        }
         match key.code {
             KeyCode::Esc => return self.cancel(),
             KeyCode::Enter => return self.submit(),
@@ -280,6 +381,10 @@ impl OpenInteraction {
                 let option = spec
                     .options
                     .get(self.cursor)
+                    // An answer must be a row the user can actually see: a
+                    // filter or a search that hides the highlight must not let
+                    // it be submitted behind their back.
+                    .filter(|_| self.is_visible(self.cursor))
                     .filter(|option| option.is_enabled())
                     .ok_or_else(|| "choose an option first".to_string())?;
                 Ok(InteractionAnswer::Selected {
@@ -356,6 +461,70 @@ impl OpenInteraction {
         self.focus == Focus::List
     }
 
+    fn is_visible(&self, index: usize) -> bool {
+        let options = match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => &spec.options,
+            _ => return false,
+        };
+        let Some(option) = options.get(index) else {
+            return false;
+        };
+        if let Some(filter) = self.filters().get(self.filter)
+            && !filter.allows(&option.id)
+        {
+            return false;
+        }
+        if self.query.is_empty() {
+            return true;
+        }
+        let query = self.query.to_lowercase();
+        option.label.to_lowercase().contains(&query)
+            || option
+                .description
+                .as_ref()
+                .is_some_and(|description| description.to_lowercase().contains(&query))
+            || option.id.as_str().to_lowercase().contains(&query)
+    }
+
+    /// Moves the highlight to the first visible, enabled option.
+    fn select_first_visible(&mut self) {
+        let visible = self.visible_indices();
+        let options = self.request_options();
+        if let Some(index) = visible.iter().copied().find(|index| {
+            options
+                .get(*index)
+                .is_some_and(InteractionOption::is_enabled)
+        }) {
+            self.cursor = index;
+        } else {
+            self.cursor = visible.first().copied().unwrap_or(0);
+        }
+        self.scroll = 0;
+    }
+
+    /// True when a notes field or a form competes with the tabs for `Tab`.
+    fn has_side_fields(&self) -> bool {
+        match &self.pending.request.body {
+            InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => {
+                spec.notes.is_some()
+            }
+            InteractionBody::Form(spec) => !spec.fields.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Switches the active tab, wrapping at the ends.
+    fn switch_filter(&mut self, delta: isize) {
+        let count = self.filters().len();
+        if count == 0 {
+            return;
+        }
+        self.filter = wrap_index(self.filter, delta.signum(), count);
+        // Prefer an option the new tab shows, so the highlight never sits on a
+        // row that is not rendered.
+        self.select_first_visible();
+    }
+
     fn is_multi_select(&self) -> bool {
         matches!(self.pending.request.body, InteractionBody::SelectMany(_))
     }
@@ -390,9 +559,13 @@ impl OpenInteraction {
                     self.cursor = wrap_index(self.cursor, delta.signum(), count);
                     return KeyOutcome::Redraw;
                 }
+                let visible = self.visible_indices();
+                if visible.is_empty() {
+                    return KeyOutcome::Redraw;
+                }
                 let options = self.request_options();
-                self.cursor = step_enabled(&options, self.cursor, delta);
-                self.keep_visible(count);
+                self.cursor = step_visible(&options, &visible, self.cursor, delta);
+                self.keep_visible(&visible);
             }
             Focus::Field(index) => {
                 let len = match self.form_field(index).map(|field| &field.kind) {
@@ -486,13 +659,19 @@ impl OpenInteraction {
         self.pending.request.options().to_vec()
     }
 
-    fn keep_visible(&mut self, count: usize) {
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-        } else if self.cursor >= self.scroll + VISIBLE_OPTIONS {
-            self.scroll = self.cursor + 1 - VISIBLE_OPTIONS;
+    fn keep_visible(&mut self, visible: &[usize]) {
+        let position = visible
+            .iter()
+            .position(|index| *index == self.cursor)
+            .unwrap_or(0);
+        if position < self.scroll {
+            self.scroll = position;
+        } else if position >= self.scroll + VISIBLE_OPTIONS {
+            self.scroll = position + 1 - VISIBLE_OPTIONS;
         }
-        self.scroll = self.scroll.min(count.saturating_sub(VISIBLE_OPTIONS));
+        self.scroll = self
+            .scroll
+            .min(visible.len().saturating_sub(VISIBLE_OPTIONS));
     }
 
     /// Cycle the focusable parts: the list, the notes field, form fields.
@@ -594,10 +773,48 @@ impl OpenInteraction {
             }
             InteractionBody::SelectOne(spec) | InteractionBody::SelectMany(spec) => {
                 let multi = matches!(request.body, InteractionBody::SelectMany(_));
-                let visible = spec.options.len().min(VISIBLE_OPTIONS);
-                let label_column = option_label_column(&spec.options, visible, inner);
-                let end = (self.scroll + visible).min(spec.options.len());
-                for index in self.scroll..end {
+                if !spec.filters.is_empty() {
+                    let mut spans = vec![Span::styled("< ", muted)];
+                    for (index, filter) in spec.filters.iter().enumerate() {
+                        if index > 0 {
+                            spans.push(Span::styled(" | ", muted));
+                        }
+                        spans.push(if index == self.filter {
+                            Span::styled(
+                                filter.label.clone(),
+                                Style::default()
+                                    .fg(palette.color(palette::role::PRIMARY))
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            Span::styled(filter.label.clone(), text)
+                        });
+                    }
+                    spans.push(Span::styled(" >", muted));
+                    content.push(Line::from(spans));
+                    content.push(Line::from(""));
+                }
+                if spec.searchable {
+                    content.push(Line::from(vec![
+                        Span::styled("search: ", label_style),
+                        if self.query.is_empty() {
+                            Span::styled("type to filter", dim)
+                        } else {
+                            Span::styled(self.query.clone(), text)
+                        },
+                    ]));
+                    content.push(Line::from(""));
+                }
+                let visible = self.visible_indices();
+                let shown = visible.len().min(VISIBLE_OPTIONS);
+                let label_column = option_label_column(&spec.options, shown, inner);
+                let end = (self.scroll + shown).min(visible.len());
+                for index in visible
+                    .iter()
+                    .skip(self.scroll)
+                    .take(end.saturating_sub(self.scroll))
+                    .copied()
+                {
                     let option = &spec.options[index];
                     let highlighted = index == self.cursor && self.list_focused();
                     let marker = if highlighted {
@@ -650,6 +867,16 @@ impl OpenInteraction {
                         }
                     }
                     content.push(Line::from(spans));
+                }
+                if visible.is_empty() {
+                    content.push(Line::from(Span::styled(
+                        if self.query.is_empty() {
+                            "nothing to show".to_string()
+                        } else {
+                            format!("nothing matches `{}`", self.query)
+                        },
+                        dim,
+                    )));
                 }
                 if multi {
                     content.push(Line::from(Span::styled(
@@ -1066,29 +1293,36 @@ fn first_enabled(options: &[InteractionOption]) -> usize {
         .unwrap_or(0)
 }
 
-/// Moves the highlight by `delta`, skipping disabled options.
-fn step_enabled(options: &[InteractionOption], from: usize, delta: isize) -> usize {
-    if options.is_empty() {
-        return 0;
-    }
+/// Moves the highlight by `delta` over the visible rows, skipping disabled ones.
+fn step_visible(
+    options: &[InteractionOption],
+    visible: &[usize],
+    from: usize,
+    delta: isize,
+) -> usize {
+    let Some(mut position) = visible.iter().position(|index| *index == from) else {
+        return visible.first().copied().unwrap_or(0);
+    };
     let step = delta.signum();
     let magnitude = delta.unsigned_abs().max(1);
-    let last = options.len().saturating_sub(1).cast_signed();
-    let mut index = from;
+    let last = visible.len().saturating_sub(1).cast_signed();
     for _ in 0..magnitude {
-        let mut next = index.cast_signed();
-        for _ in 0..options.len() {
+        let mut next = position.cast_signed();
+        for _ in 0..visible.len() {
             next = (next + step).clamp(0, last);
-            if next == index.cast_signed() {
+            if next == position.cast_signed() {
                 break;
             }
-            if options[usize::try_from(next).unwrap_or(0)].is_enabled() {
+            if options
+                .get(visible[usize::try_from(next).unwrap_or(0)])
+                .is_some_and(InteractionOption::is_enabled)
+            {
                 break;
             }
         }
-        index = usize::try_from(next).unwrap_or(index);
+        position = usize::try_from(next).unwrap_or(position);
     }
-    index
+    visible.get(position).copied().unwrap_or(from)
 }
 
 fn wrap_index(current: usize, delta: isize, len: usize) -> usize {
@@ -1354,6 +1588,168 @@ mod tests {
         assert_eq!(open.cursor(), 2, "the list does not wrap past the end");
         press(&mut open, KeyCode::Up);
         assert_eq!(open.cursor(), 0);
+    }
+
+    fn filtered() -> SelectSpec {
+        SelectSpec::one(vec![
+            InteractionOption::new("a1", "workspace one").described("/tmp/a"),
+            InteractionOption::new("a2", "workspace two").described("/tmp/a2"),
+            InteractionOption::new("b1", "elsewhere").described("/tmp/b"),
+        ])
+        .with_filters(vec![
+            SelectFilter::new("all", "All").with([
+                OptionId::new("a1"),
+                OptionId::new("a2"),
+                OptionId::new("b1"),
+            ]),
+            SelectFilter::new("ws", "Workspace").with([OptionId::new("a1")]),
+        ])
+        .searchable()
+    }
+
+    #[test]
+    fn tabs_switch_with_left_right_and_tab_and_filter_the_rows() {
+        let mut open = present(InteractionRequest::select_one(
+            origin(),
+            "pick a session",
+            filtered(),
+        ));
+        assert_eq!(open.filter(), 0);
+        assert_eq!(open.filter_label(), Some("All"));
+        assert_eq!(open.visible_indices(), vec![0, 1, 2]);
+        press(&mut open, KeyCode::Right);
+        assert_eq!(open.filter(), 1, "right moves to the next tab");
+        assert_eq!(open.filter_label(), Some("Workspace"));
+        assert_eq!(
+            open.visible_indices(),
+            vec![0],
+            "only the workspace tab's row is shown"
+        );
+        assert_eq!(open.cursor(), 0, "the highlight lands on a visible row");
+        press(&mut open, KeyCode::Right);
+        assert_eq!(open.filter(), 0, "tabs wrap");
+        press(&mut open, KeyCode::Tab);
+        assert_eq!(open.filter(), 1);
+        press(&mut open, KeyCode::Left);
+        assert_eq!(open.filter(), 0);
+    }
+
+    #[test]
+    fn tab_reaches_the_notes_field_instead_of_switching_when_one_exists() {
+        let spec = filtered().with_notes(NotesSpec::new());
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", spec));
+        press(&mut open, KeyCode::Tab);
+        assert_eq!(open.focus(), Focus::Notes, "Tab still reaches the notes");
+        assert_eq!(open.filter(), 0, "and does not switch the tab");
+    }
+
+    #[test]
+    fn typing_searches_and_the_first_esc_clears_the_query() {
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", filtered()));
+        type_str(&mut open, "two");
+        assert_eq!(open.query(), "two");
+        assert_eq!(open.visible_indices(), vec![1], "only the matching row");
+        assert_eq!(open.cursor(), 1, "the highlight follows the match");
+        assert_eq!(
+            press(&mut open, KeyCode::Enter),
+            KeyOutcome::Submit(InteractionAnswer::selected("a2"))
+        );
+    }
+
+    #[test]
+    fn search_matches_the_description_and_the_id_case_insensitively() {
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", filtered()));
+        type_str(&mut open, "TMP/B");
+        assert_eq!(open.visible_indices(), vec![2], "the description matches");
+        press(&mut open, KeyCode::Esc);
+        assert_eq!(open.query(), "", "the first esc clears the query");
+        type_str(&mut open, "A1");
+        assert_eq!(open.query(), "A1");
+        assert_eq!(open.visible_indices(), vec![0], "the id matches");
+        assert_eq!(
+            press(&mut open, KeyCode::Esc),
+            KeyOutcome::Redraw,
+            "the query is cleared first"
+        );
+        assert_eq!(open.query(), "");
+        assert_eq!(
+            press(&mut open, KeyCode::Esc),
+            KeyOutcome::Cancel,
+            "then esc dismisses the picker"
+        );
+    }
+
+    #[test]
+    fn a_query_without_matches_leaves_no_rows_and_cannot_submit() {
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", filtered()));
+        type_str(&mut open, "zzz");
+        assert!(open.visible_indices().is_empty());
+        press(&mut open, KeyCode::Enter);
+        assert!(
+            open.error().is_some(),
+            "submitting with no visible row is refused"
+        );
+    }
+
+    #[test]
+    fn switching_to_a_tab_whose_option_is_the_current_one_keeps_the_answer() {
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", filtered()));
+        press(&mut open, KeyCode::Right);
+        assert_eq!(
+            press(&mut open, KeyCode::Enter),
+            KeyOutcome::Submit(InteractionAnswer::selected("a1"))
+        );
+    }
+
+    #[test]
+    fn render_draws_the_tabs_the_search_line_and_only_the_visible_rows() {
+        let palette = ColorPalette::default_dark();
+        let mut open = present(InteractionRequest::select_one(
+            origin(),
+            "pick a session",
+            filtered(),
+        ));
+        press(&mut open, KeyCode::Right);
+        let popup = open.render(Rect::new(0, 0, 80, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        assert!(text.contains("All"), "{text}");
+        assert!(text.contains("Workspace"), "{text}");
+        assert!(text.contains("search:"), "{text}");
+        assert!(text.contains("workspace one"), "{text}");
+        assert!(
+            !text.contains("elsewhere"),
+            "rows outside the tab are hidden:\n{text}"
+        );
+        for line in &popup.lines {
+            assert_eq!(
+                columns(&line.to_string()),
+                usize::from(popup.area.width),
+                "every popup row is exactly the popup width: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_says_when_the_search_matches_nothing() {
+        let palette = ColorPalette::default_dark();
+        let mut open = present(InteractionRequest::select_one(origin(), "pick", filtered()));
+        type_str(&mut open, "zzz");
+        let popup = open.render(Rect::new(0, 0, 80, 30), &palette, IconPack::Ascii);
+        let text = popup
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("nothing matches `zzz`"), "{text}");
     }
 
     #[test]

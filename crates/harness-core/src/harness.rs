@@ -531,7 +531,16 @@ async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, 
         })?;
 
     let previous = inner.session_id();
-    if let Err(error) = inner.agent.save_session() {
+    // Write the session being left, but only when it holds a conversation: an
+    // untouched harness must not leave an empty row behind just because the user
+    // opened the selector.
+    let has_history = inner
+        .agent
+        .snapshot()
+        .messages
+        .iter()
+        .any(|message| !matches!(message, Message::System(_)));
+    if has_history && let Err(error) = inner.agent.save_session() {
         tracing::warn!(%error, session = %previous, "the previous session could not be written");
     }
     let _ = crate::session::release(&store, &previous);

@@ -1,0 +1,152 @@
+# Sessions and the session selector
+
+A session is one conversation with everything the harness needs to continue it:
+the transcript, the compaction checkpoint, the model it ran with, and the
+directory it belongs to. The runtime owns it — the interface only lists and asks
+for it.
+
+## What is stored, and where
+
+`HarnessConfig.session_dir` is the root; the shipped binary defaults it to
+`<config dir>/sessions` (`--session-dir DIR` changes it, `--no-session-store`
+turns persistence off). Each session gets a directory named after its id:
+
+```text
+<sessions dir>/<id>/session.json   full transcript, compaction checkpoint, model
+<sessions dir>/<id>/meta.json      small record: title, workspace, times, count, holder
+```
+
+- `session.json` is written atomically (temporary file, fsync, rename): a crash
+  or a full disk leaves the previous file intact.
+- `meta.json` is rewritten from the file on every save, so listing never reads a
+  transcript. It is the session's own record, not a second index.
+- Directories are `0700`, files `0600`, and an id must be a single safe path
+  segment (`A-Z a-z 0-9 . _ -`, at most 64 characters). An id is never a path.
+- The session id is the one providers receive, and it is stable across runs.
+
+A session is written at the end of its first turn: an empty harness does not
+create a row. The title is the first user message, one line, at most 80
+characters.
+
+### Concurrent use
+
+`meta.json` records the process holding the session (pid and start time). The
+runtime claims a session when it loads or writes it and releases the claim when
+the process goes away; a claim whose pid is gone is stale and is taken over.
+Two live processes never write the same session, and the selector shows such a
+session as *in use* instead of letting a second window resume it.
+
+## Opening the selector
+
+**`Ctrl+S`** opens it. Escape with an empty search closes it. It is a
+frontend-local picker: the runtime lists sessions and moves the execution
+context, the interface renders the shared interaction component.
+
+```text
+╭ > Resume a session ──────────────────────────────────────────────╮
+│ left/right switches tabs · type to search … · enter resumes      │
+│                                                                  │
+│ < All | Workspace >                                              │
+│                                                                  │
+│ search: type to filter                                           │
+│                                                                  │
+│ ❯ Fix the parser in the config loader                            │
+│   /home/u/project · 5 min ago · mock/main · 12 message(s)        │
+│   Refactor the session store                                     │
+│   /home/u/other · 2 h ago · 31 message(s)                        │
+│                                                                  │
+│ ↑↓ move · ⏎ choose · esc cancel                                  │
+╰──────────────────────────────────────────────────────────────────╯
+```
+
+## The two tabs
+
+| Tab | Rows |
+|---|---|
+| **All** | every persisted session, whatever its directory |
+| **Workspace** | only sessions whose recorded workspace is *this* directory |
+
+`Workspace` compares **canonical absolute paths**: the session records the
+directory it ran in (canonicalized when it was created), and the interface
+compares its own root the same way. A shared folder name, a common parent or a
+matching suffix is not a match — `/work/a/api` and `/work/b/api` are two
+workspaces. Symlinks resolve to their target on both sides, so a session started
+through a symlink belongs to the same workspace as one started directly.
+
+The tabs never change the list; they narrow what is shown. Switching tabs keeps
+the search text, and the highlight moves to the first visible row of the new tab.
+
+## Search
+
+Typing filters the rows of the current tab by title, directory, message count
+text and session id, case-insensitively. `Backspace` edits the query, the first
+`Esc` clears it, the second closes the picker. A query with no matches shows
+`nothing matches "…"` and nothing can be submitted.
+
+## Keys
+
+| Key | Effect |
+|---|---|
+| `↑` / `↓` | move the highlight (disabled rows are skipped) |
+| `←` / `→`, `Tab` / `Shift+Tab` | switch tab (`Tab` only when the picker has no notes field) |
+| printable characters | search the current tab |
+| `Backspace` | delete a search character |
+| `Enter` | resume the highlighted session |
+| `Esc` | clear the search, then close |
+
+`Ctrl+C`/`Ctrl+Q` keep their global meaning and leave the interface.
+
+## Resuming
+
+`Enter` calls `FrontendApi::resume_session(id)`. The runtime:
+
+1. refuses while a run is active (`agent is already running`);
+2. refuses when another live process holds the session, naming its pid;
+3. canonicalizes the session's recorded workspace and **refuses** if it is gone
+   — a session is never redirected to the current directory;
+4. writes the current session first, so switching loses nothing;
+5. keeps the **same session id**, restores the stored transcript (the leading
+   system message is the current one: tools, skills and instructions may have
+   changed since the file was written), restores the model when the provider
+   still offers it, and continues writing to the same session file;
+6. moves the execution context — and therefore the tools' working directory,
+   the policy's workspace and the `workspace` prompt section — to the session's
+   own directory;
+7. re-runs the prompt-section provider with the new root, so `AGENTS.md`
+   discovery follows the session;
+8. claims the session, and releases the one it left.
+
+The interface follows: its root (used for `@path` references and the displayed
+directory) becomes the resumed workspace, the transcript is re-rendered, and a
+notice names what was resumed. A resumed session's tools and file writes land in
+*its* directory — that is asserted end to end in `scripts/e2e-zellij.sh`.
+
+Resuming the session this harness is already running is refused by the selector
+(it is marked *the session this harness is running*), and a session whose
+workspace no longer exists is disabled with that reason.
+
+## Empty states
+
+| Situation | What is shown |
+|---|---|
+| no session has been persisted yet | `No sessions yet — a session is saved when its first answer finishes` |
+| this directory has no sessions | `No sessions in this workspace`, naming the exact directory it matched |
+| the search matches nothing | `nothing matches "…"` |
+| a session is held by another process | the row is disabled with `in use by process N` |
+| a session's workspace is gone | the row is disabled with `the workspace no longer exists` |
+
+## Limits
+
+- The list shows the newest 200 sessions; there is no pagination.
+- A session's title is its first user message; there is no rename.
+- The session's scratch directory (the `0700` temporary workspace tools are told
+  about) belongs to the *process*, not the session: resuming another workspace
+  keeps the scratch directory the process started with. Scratch files are not
+  part of a session.
+- Skill packages are discovered from the workspace the process started in;
+  resuming another workspace does not rescan them (the skill menu and `skill`
+  tool keep the startup set until `/reload`).
+- Compaction checkpoints travel with the session; the project instructions are
+  re-read, the transcript is not re-summarized.
+- A session file that cannot be parsed is reported and never replaced: the
+  runtime keeps running and the row stays in the list (it cannot be resumed).

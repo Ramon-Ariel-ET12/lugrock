@@ -42,6 +42,7 @@ into the repository for experiments — install, inspect, then `/skills remove`.
 cargo test --workspace        # unit + integration, no API key
 ./scripts/check.sh            # fmt, clippy -D warnings, tests, build, boundaries
 ./scripts/e2e-zellij.sh       # real terminal run (own session, cleaned up)
+./scripts/e2e-sessions-zellij.sh  # session selector, scripted provider, own session
 ```
 
 The zellij end-to-end script creates `harness-e2e-<pid>`, drives the real binary,

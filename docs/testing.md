@@ -80,7 +80,7 @@ required and length, a form checks every field and refuses unknown keys and
 unreachable options, a confirmation reports both outcomes, a mandatory request
 refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core` (228)
+### `harness-core` (229)
 
 | File | What it proves |
 |---|---|
@@ -194,6 +194,27 @@ What it does:
 6. asserts on `zellij action dump-screen` output, not on application logs;
 7. kills and deletes only its own session, then verifies every pre-existing
    session survived.
+
+### The selector, offline
+
+The full script needs the live model, so a session-only run exists that does not:
+
+```bash
+./scripts/e2e-sessions-zellij.sh          # scripted provider, own session, cleaned up
+LIVE=1 ./scripts/e2e-sessions-zellij.sh   # same rows against the configured provider
+```
+
+It seeds two sessions with the real binary in two directories (`--no-tui
+--session-dir … --prompt …`), starts the real interface in a throwaway
+`harness-probe-<pid>` session, and drives the selector with real keys: `Ctrl+S`
+opens it, `All` lists both workspaces, `→` leaves only the exact directory,
+typing narrows the rows, `Enter` resumes the other session in place, a `bash`
+call then runs in *that* workspace (asserted by the file it writes and by the
+absence of the file in the previous directory), no duplicate session is created,
+the id stays the same, `Esc` closes, `Ctrl+Q` restores the terminal. The provider
+is `scripts/mock-provider.py`, which answers text, can emit one `bash` tool call
+on request (`RUN-BASH: …`) and scripts compaction summaries — the selector, the
+store and the runtime are the real ones. All 14 rows pass.
 
 Command rows: `/help` must list the runtime's commands (`/context` included), and
 `/context` must leave a markdown file whose `## Tools` section exists. The abort
