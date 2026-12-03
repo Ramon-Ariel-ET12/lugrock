@@ -170,18 +170,18 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 
 ## Live smoke (needs credentials)
 
+There is no separate smoke binary: the live test *is* the smoke test, and it is
+the only thing in the tree that touches the network.
+
 ```bash
-cargo run -p command-code-provider-no-official --example live_smoke             # chat completions
-CMD_LIVE_TEST=1 cargo test -p command-code-provider-no-official --test live   # live catalog + free stream
-cargo run -p command-code-provider-no-official --example live_smoke -- --responses
-CMD_ALLOW_PAID=1 CMD_MODEL=deepseek/deepseek-v4.1-flash \
-  cargo run -p command-code-provider-no-official --example live_smoke -- --messages
+CMD_LIVE_TEST=1 cargo test -p command-code-provider-no-official --test live
 ```
 
 Reads `CMD_API_KEY`/`COMMAND_CODE_API_KEY` from the environment or `.env`,
 prefers a model the catalog marks free, and refuses a paid one unless
 `CMD_ALLOW_PAID=1` is also set. Prints the selected model, the event count, the
-usage and the streamed text.
+usage and the streamed text. Without `CMD_LIVE_TEST=1` it returns immediately, so
+`cargo test --workspace` never spends a request.
 
 Observed run (2026-12-02, free tier):
 
@@ -270,9 +270,11 @@ Instruction rows: `--list-instructions` names the config directory and the
 project file, and a prompt asking for the verification gate is answered from
 `AGENTS.md` (`./scripts/check.sh`) — proof the instructions reached the model.
 
-Skill rows: `--list-skills` discovers the repository's own
-`.agents/skills/harness-e2e` package and prints its root and resource summary;
-`/skill:harness-e2e ping-1234` activates it and the model answers
+Skill rows: the script writes its own package (`e2e-probe`, with a reference
+file) into a config directory it owns and points the binary at it with
+`HARNESS_CONFIG_DIR` — a skill is data a user installs, so none ships in the tree.
+`--list-skills` discovers it and prints its root and resource summary;
+`/skill:e2e-probe ping-1234` activates it and the model answers
 `SKILL-E2E:PING-1234` (the skill asks for the uppercased marker, so the answer
 cannot be a copy of the prompt); `/skills` then lists it as active; and a prompt
 that asks the model to *use its skill tool* makes it load the same package and

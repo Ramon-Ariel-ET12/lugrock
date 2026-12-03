@@ -19,9 +19,11 @@ runtime is provider-agnostic and knows no extension by name.
 ## Skills
 
 Skill packages live in `.agents/skills/<name>/SKILL.md` (project) and
-`~/.agents/skills` (user). `.agents/skills/harness-e2e` is committed on purpose:
-the zellij end-to-end script activates it. Do not install marketplace packages
-into the repository for experiments — install, inspect, then `/skills remove`.
+`~/.agents/skills` (user). No skill ships in this repository: a skill is data a
+user installs, so the zellij end-to-end script writes its own package into a
+config directory it owns and points the binary at it with `HARNESS_CONFIG_DIR`.
+Do not install marketplace packages into the repository for experiments —
+install, inspect, then `/skills remove`.
 
 ## Rules
 

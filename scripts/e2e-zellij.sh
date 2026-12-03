@@ -19,6 +19,43 @@ COLS=132
 BIN="$ROOT/target/debug/own-harness"
 WORK="$(mktemp -d -t harness-e2e-XXXXXX)"
 
+# The skills rows need a skill to find, and the repository ships none: a skill is
+# data a user installs, not a fixture. The test writes its own package into a
+# config directory it owns and points the binary at it with
+# `HARNESS_CONFIG_DIR`, so discovery, activation and the skill tool are exercised
+# against a real package that is left behind with the work directory.
+E2E_SKILL="$WORK/config/skills/e2e-probe"
+mkdir -p "$E2E_SKILL/references"
+cat >"$E2E_SKILL/SKILL.md" <<'SKILL'
+---
+name: e2e-probe
+description: Marker skill for the own-harness end-to-end run.
+allowed-tools: bash, skill
+argument-hint: [marker]
+---
+
+# E2E probe
+
+The marker for this run is: $1
+
+If that line is empty, the marker is the one named in the user's message.
+
+Answer with exactly one line: `SKILL-E2E:` followed by the marker, uppercased.
+
+- marker `abc-1` → answer `SKILL-E2E:ABC-1`
+- do not repeat the marker as typed anywhere
+- no commentary, no punctuation, no second line
+
+If the user asks for the reference instead, read `references/details.md` with the
+skill tool and answer with its `TOKEN` line.
+SKILL
+cat >"$E2E_SKILL/references/details.md" <<'DETAILS'
+# Details
+
+TOKEN: E2E-REFERENCE-TOKEN
+DETAILS
+export HARNESS_CONFIG_DIR="$WORK/config"
+
 # Zellij's first run on a machine with no config opens a setup wizard (choose a
 # keybinding preset) instead of a session, which takes the terminal from the test.
 # Generate the default config into a directory this run owns and point Zellij at
@@ -202,14 +239,14 @@ fi
 # listing proves project-level discovery, metadata and the resource index.
 note "Checking skill discovery"
 if ( cd "$ROOT" && "$BIN" --list-skills >"$WORK/skills.txt" 2>&1 ); then
-    if grep -q 'harness-e2e' "$WORK/skills.txt"; then
-        pass "Skills listed" "$(grep -m1 'harness-e2e' "$WORK/skills.txt" | cut -c1-72)"
+    if grep -q 'e2e-probe' "$WORK/skills.txt"; then
+        pass "Skills listed" "$(grep -m1 'e2e-probe' "$WORK/skills.txt" | cut -c1-72)"
     else
-        fail "Skills listed" "harness-e2e was not discovered"
+        fail "Skills listed" "the seeded skill was not discovered"
         sed -n '1,12p' "$WORK/skills.txt"
     fi
-    if grep -q '\.agents/skills/harness-e2e' "$WORK/skills.txt"; then
-        pass "Skill resources indexed" "$(awk '/^  harness-e2e/{found=1; next} found && /^    /{print; exit}' "$WORK/skills.txt" | sed 's/^ *//' | cut -c1-72)"
+    if grep -qF "$E2E_SKILL" "$WORK/skills.txt"; then
+        pass "Skill resources indexed" "$(awk '/^  e2e-probe/{found=1; next} found && /^    /{print; exit}' "$WORK/skills.txt" | sed 's/^ *//' | cut -c1-72)"
     else
         fail "Skill resources indexed" "the skill's root was not reported"
     fi
@@ -828,10 +865,10 @@ fi
 # --------------------------------------------------------------- skills
 note "Activating a skill with arguments"
 wait_idle 30
-type_text "/skill:harness-e2e ping-1234"
+type_text "/skill:e2e-probe ping-1234"
 press_enter
 if wait_for "SKILL-E2E:PING-1234" 90; then
-    pass "Skill activation" "/skill:harness-e2e ran and the model followed the instructions"
+    pass "Skill activation" "/skill:e2e-probe ran and the model followed the instructions"
 else
     fail "Skill activation" "the skill instructions did not reach the model"
     fail_screen
@@ -842,8 +879,8 @@ note "Listing the active skill"
 send_key "Ctrl u"
 type_text "/skills"
 press_enter
-if wait_for "* harness-e2e" 20; then
-    pass "Skill listed after activation" "$(screen | grep -m1 '\* harness-e2e' | tr -s ' ' | cut -c1-70)"
+if wait_for "* e2e-probe" 20; then
+    pass "Skill listed after activation" "$(screen | grep -m1 '\* e2e-probe' | tr -s ' ' | cut -c1-70)"
 else
     fail "Skill listed after activation" "/skills did not list the skill"
     fail_screen
@@ -852,7 +889,7 @@ fi
 note "Letting the model invoke the skill itself"
 # Spelled out, because the point is the tool call itself: a model that answers
 # from the prompt without loading the package must not pass this row.
-type_text "Call the skill tool with action load, name harness-e2e, arguments tool-42. Then follow the instructions it returns exactly."
+type_text "Call the skill tool with action load, name e2e-probe, arguments tool-42. Then follow the instructions it returns exactly."
 press_enter
 if wait_for "SKILL-E2E:TOOL-42" 150; then
     pass "Skill tool invocation" "the model loaded the skill through the skill tool"
