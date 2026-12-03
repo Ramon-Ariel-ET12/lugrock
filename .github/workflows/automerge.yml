@@ -1,0 +1,72 @@
+name: Auto-merge
+
+# GitHub's own auto-merge and branch protection need a paid plan for a private
+# repository, so this workflow is both, built from what a free private repo has:
+# CI's own verdict and the API.
+#
+# When a `CI` run finishes green for a pull request, this merges that pull
+# request (squash) and deletes its branch. A red run does nothing, a draft does
+# nothing, and a run that is not behind a pull request (a push to a branch, a
+# tag) does nothing — so a merge cannot trigger itself.
+#
+# It is deliberately small. When the repository gains Pro or becomes public,
+# delete this file and turn on the native auto-merge plus a branch rule that
+# requires the five CI checks; the effect is the same and GitHub enforces it.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  merge:
+    name: merge the green pull request
+    # Only a pull request's run can merge anything, and only when it passed.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge when every job passed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # The pull request whose head is this commit. A run with none — a
+          # branch push, a fork without a PR — has nothing to merge.
+          pr="$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
+            --jq 'map(select(.state == "open")) | first | .number // ""')"
+          if [[ -z "$pr" ]]; then
+            echo "no open pull request for $HEAD_SHA; nothing to merge"
+            exit 0
+          fi
+
+          draft="$(gh api "repos/$REPO/pulls/$pr" --jq '.draft')"
+          if [[ "$draft" == "true" ]]; then
+            echo "pull request #$pr is a draft"
+            exit 0
+          fi
+
+          # `conclusion` is the run's, which can hide a job that was skipped or
+          # cancelled; require every job to say success on its own.
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --jq '.jobs | length')"
+          passed="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
+            --jq '[.jobs[] | select(.conclusion == "success")] | length')"
+          if [[ "$jobs" != "$passed" ]]; then
+            echo "run $RUN_ID has $passed/$jobs job(s) green; not merging"
+            exit 1
+          fi
+
+          # `--match-head-commit` refuses if the branch moved since this run: a
+          # merged tree must be the tree CI actually tested.
+          gh pr merge "$pr" --repo "$REPO" --squash --delete-branch \
+            --match-head-commit "$HEAD_SHA"
+          echo "merged #$pr (squashed) and deleted its branch"

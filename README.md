@@ -432,8 +432,12 @@ cargo test --workspace           # 767 tests, no API key needed
 ```
 
 Pushing runs the same gates on GitHub Actions (`.github/workflows/ci.yml`), one
-job per step, plus the session-selector end-to-end in a real terminal. The live
-provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY` secret.
+job per step, plus the session-selector end-to-end in a real terminal. A green
+pull request merges itself (`.github/workflows/automerge.yml`): GitHub's own
+auto-merge and branch protection are paid features for a private repository, so
+the workflow plays that part — open a pull request as a draft to hold it. The
+live provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY`
+secret.
 
 Live use needs a Command Code key in the environment or in `.env` (which is
 gitignored):

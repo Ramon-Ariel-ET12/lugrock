@@ -28,6 +28,31 @@ no `CMD_API_KEY` secret its rows report `blocked` rather than passing quietly.
 The scripts are the source of truth in both directions — no workflow re-implements
 a gate.
 
+### Merge protection on a private repository
+
+Branch protection, rulesets and auto-merge are paid features for a private
+repository on a personal account, and auto-merge is the quiet one: the API
+answers `200` and leaves the setting off. Measured on this repository:
+
+```text
+gh api repos/…/rulesets                      → 403, "Upgrade to GitHub Pro …"
+gh api repos/…/branches/master/protection    → 403, same message
+gh api -X PATCH repos/… -F allow_auto_merge=true
+                                             → 200, "allow_auto_merge": false
+```
+
+What the plan does allow is set instead: squash-only merges, delete the branch on
+merge, and suggest updating a branch. What it does not allow is handled by
+`.github/workflows/automerge.yml`: when a `CI` run finishes green behind an open,
+non-draft pull request, the workflow squash-merges it and deletes its branch. A
+red run, a draft or a run with no pull request does nothing, every job of the run
+must report success on its own, and `--match-head-commit` refuses a branch that
+moved after CI ran. Open a pull request as a **draft** to hold it back.
+
+When the account has Pro (or the repository is public), delete that workflow and
+turn on native auto-merge plus a `master` rule requiring the five checks; the
+server then enforces what a workflow can only imitate.
+
 `scripts/check.sh` also fails the build if `harness-core` gains a dependency on
 `reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `guardrails`
 depends on `harness-core`, another extension or a UI/HTTP library, if `crates/`
