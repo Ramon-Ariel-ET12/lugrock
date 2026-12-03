@@ -396,7 +396,7 @@ file, and `/guardrails` answers through the public command surface.
 
 ### Real API integration (free model only)
 
-`cargo run -p command-code-provider-no-official --example live_smoke -- --responses`
+`CMD_LIVE_TEST=1 cargo test -p command-code-provider-no-official --test live`
 
 ```text
 catalog: 107 models, 2 verified free
@@ -625,9 +625,11 @@ same rows against the configured provider when the quota is back.
   two tools with their JSON schemas — the same snapshot the provider request is
   built from.
 * **Skills listed / resources indexed** (`--list-skills`, no credentials): the
-  repository's own `.agents/skills/harness-e2e` package is reported as a project
-  skill with its root and `1 reference · tools: bash, skill`, which proves
-  discovery, frontmatter parsing and the resource index without a model.
+  package the run seeds (`e2e-probe`, written into a config directory the script
+  owns — at the time of this run it was a committed project skill named
+  `harness-e2e`) is reported with its root and `1 reference · tools: bash,
+  skill`, which proves discovery, frontmatter parsing and the resource index
+  without a model. No skill ships in the repository now.
 * **Skill activation**: `/skill:harness-e2e ping-1234` parsed the command,
   rendered `$1` into the body, submitted the instructions as the prompt, and the
   model answered `SKILL-E2E:PING-1234`. The skill asks for the marker
@@ -780,7 +782,7 @@ cargo test --workspace
 cargo build --workspace
 
 # live provider smoke (verified-free model only)
-cargo run -p command-code-provider-no-official --example live_smoke -- --responses
+CMD_LIVE_TEST=1 cargo test -p command-code-provider-no-official --test live
 
 # terminal end-to-end
 ./scripts/e2e-zellij.sh
