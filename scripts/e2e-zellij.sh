@@ -18,6 +18,23 @@ ROWS=44
 COLS=132
 BIN="$ROOT/target/debug/own-harness"
 WORK="$(mktemp -d -t harness-e2e-XXXXXX)"
+
+# Zellij's first run on a machine with no config opens a setup wizard (choose a
+# keybinding preset) instead of a session, which takes the terminal from the test.
+# Generate the default config into a directory this run owns and point Zellij at
+# it: the wizard never appears, and the user's own config is not touched. The
+# startup tips are off too — a first run would otherwise show them over the pane
+# the test is reading.
+ZELLIJ_CONFIG_DIR="${ZELLIJ_CONFIG_DIR:-$WORK/zellij-config}"
+export ZELLIJ_CONFIG_DIR
+mkdir -p "$ZELLIJ_CONFIG_DIR"
+if [[ ! -f "$ZELLIJ_CONFIG_DIR/config.kdl" ]]; then
+    zellij setup --dump-config 2>/dev/null \
+        | sed -e 's|^// show_startup_tips false|show_startup_tips false|' \
+              -e 's|^// show_release_notes false|show_release_notes false|' \
+        >"$ZELLIJ_CONFIG_DIR/config.kdl" || true
+fi
+
 KEEP=0
 [[ "${1:-}" == "--keep" ]] && KEEP=1
 

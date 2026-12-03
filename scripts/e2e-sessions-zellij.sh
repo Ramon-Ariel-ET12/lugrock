@@ -16,6 +16,23 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/debug/own-harness"
 WORK="$(mktemp -d /tmp/probe-sessions-XXXXXX)"
+
+# Zellij's first run on a machine with no config opens a setup wizard (choose a
+# keybinding preset) instead of a session, which takes the terminal from the test.
+# Generate the default config into a directory this run owns and point Zellij at
+# it: the wizard never appears, and the user's own config is not touched. The
+# startup tips are off too — a first run would otherwise show them over the pane
+# the test is reading.
+ZELLIJ_CONFIG_DIR="${ZELLIJ_CONFIG_DIR:-$WORK/zellij-config}"
+export ZELLIJ_CONFIG_DIR
+mkdir -p "$ZELLIJ_CONFIG_DIR"
+if [[ ! -f "$ZELLIJ_CONFIG_DIR/config.kdl" ]]; then
+    zellij setup --dump-config 2>/dev/null \
+        | sed -e 's|^// show_startup_tips false|show_startup_tips false|' \
+              -e 's|^// show_release_notes false|show_release_notes false|' \
+        >"$ZELLIJ_CONFIG_DIR/config.kdl" || true
+fi
+
 SESSION="harness-probe-$$"
 PORT=8917
 ROWS=42
@@ -179,6 +196,7 @@ if screen | grep -qF "$WORK/ws-beta"; then
     pass "Resumed workspace shown" "the interface follows the session's directory"
 else
     fail "Resumed workspace shown" "the resumed directory is not reported"
+    screen | sed -n '1,45p'
 fi
 
 echo "== running a tool in the resumed session"

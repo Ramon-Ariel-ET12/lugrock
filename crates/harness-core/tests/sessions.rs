@@ -342,6 +342,61 @@ async fn resuming_restores_the_transcript_the_id_and_the_workspace() {
 }
 
 #[tokio::test]
+async fn resuming_keeps_the_sessions_own_workspace_on_disk() {
+    // A session stores its workspace. Resuming one from another directory must
+    // not rewrite that record with the directory the process started in: the
+    // settings restored during the switch save the file, and the save takes the
+    // workspace from the execution context.
+    let root = temp_root("resume-workspace");
+    let store = SessionStore::new(&root);
+    let theirs = root.join("theirs");
+    std::fs::create_dir_all(&theirs).expect("workspace");
+    let mut file = store.create("traveller", theirs.clone()).expect("create");
+    file.messages = vec![message("hello from elsewhere")];
+    file.model = Some(ModelId::new("mock", "priced"));
+    store.save(&file).expect("save");
+
+    let here = root.join("here");
+    std::fs::create_dir_all(&here).expect("current");
+    let harness = start(Vec::new(), {
+        let root = root.clone();
+        let here = here.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("here".into());
+            config.working_dir = Some(here.clone());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+
+    let summary = harness
+        .handle
+        .resume_session("traveller")
+        .await
+        .expect("resume");
+    assert_eq!(
+        summary.meta.workspace,
+        std::fs::canonicalize(&theirs).expect("canonical"),
+        "the summary reports the session's workspace, not the process's"
+    );
+    let stored = store.meta("traveller").expect("meta").expect("exists");
+    assert_eq!(
+        stored.workspace,
+        std::fs::canonicalize(&theirs).expect("canonical"),
+        "and the file on disk was not rewritten with the starting directory"
+    );
+    assert_eq!(
+        harness.harness.execution_context().working_dir,
+        std::fs::canonicalize(&theirs).expect("canonical"),
+        "the runtime operates in the session's directory"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
 async fn resuming_restores_the_model_and_the_reasoning_level() {
     let root = temp_root("settings");
     let store = SessionStore::new(&root);

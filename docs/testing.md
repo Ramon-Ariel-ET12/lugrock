@@ -1,6 +1,6 @@
 # Testing
 
-746 tests, no API key required. Live validation is separate and explicit.
+767 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -16,7 +16,17 @@ or, in one step, with the architecture assertions included:
 ```bash
 ./scripts/check.sh          # everything
 ./scripts/check.sh --quick  # skip the final build (tests already build)
+./scripts/check.sh fmt clippy test   # just those steps, in this order
 ```
+
+`.github/workflows/ci.yml` runs the same steps, one job each, on every push and
+pull request: `fmt`, `clippy`, `test`, `boundaries`, and the session-selector
+end-to-end against the scripted provider (zellij installed from its release,
+`KEEP=1` so a failure uploads the screens). `.github/workflows/e2e-live.yml` is
+the full live run, `workflow_dispatch` only because it spends provider quota; with
+no `CMD_API_KEY` secret its rows report `blocked` rather than passing quietly.
+The scripts are the source of truth in both directions — no workflow re-implements
+a gate.
 
 `scripts/check.sh` also fails the build if `harness-core` gains a dependency on
 `reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `guardrails`
@@ -88,7 +98,7 @@ required and length, a form checks every field and refuses unknown keys and
 unreachable options, a confirmation reports both outcomes, a mandatory request
 refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core` (242)
+### `harness-core` (243)
 
 | File | What it proves |
 |---|---|
@@ -115,7 +125,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/tool_capability.rs` (13) | an extension's tool is declared to the model and executes, the leading prompt names the tools (and a tool-less harness has no section), a failed extension's tools roll back, two extensions cannot claim one name, composition tools win a collision without duplicating, reload recomposes the set and announces the delta, a reload that empties the loadout removes the section, an unchanged set announces nothing, declarations sort, a tool sees its args and cancel token, an unknown tool is reported to the model |
 | `tests/commands.rs` (7) | the harness registers its built-ins for every frontend (aliases included), `/tools` `/reload` `/quit` answer through the public API, `/context` writes the markdown with sections/tools/transcript, an extension command is indistinguishable from a built-in, a duplicate name fails the second extension, an alias cannot shadow a built-in, and a panicking command becomes an error outcome |
 | `tests/skills.rs` (15) | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
-| `tests/sessions.rs` (17) | through the public API: sessions list newest-activity first with their canonical workspace and derived title, two directories that share a basename stay distinct, a live holder is `in_use` and cannot be resumed, resuming restores the transcript and keeps the original id, the next tool call runs in the resumed workspace and the new turns go back to the same file, a session whose workspace is gone is refused without moving the running one, an unknown id and a harness without a store report precisely, resuming during a run is `AlreadyRunning`, the running session is claimed and released, a recorded model is restored when still offered, the leading system message stays the current one, the previous session is released and the new one claimed, and the prompt-section provider is retargeted at the new workspace; `/clear` starts a new session (empty transcript, zeroed usage, settings kept) while the previous one stays stored with its transcript and title, and is refused with `AlreadyRunning` under a live run |
+| `tests/sessions.rs` (18) | through the public API: sessions list newest-activity first with their canonical workspace and derived title, two directories that share a basename stay distinct, a live holder is `in_use` and cannot be resumed, resuming restores the transcript and keeps the original id, the next tool call runs in the resumed workspace and the new turns go back to the same file, a session whose workspace is gone is refused without moving the running one, an unknown id and a harness without a store report precisely, resuming during a run is `AlreadyRunning`, the running session is claimed and released, a recorded model is restored when still offered, the leading system message stays the current one, the previous session is released and the new one claimed, and the prompt-section provider is retargeted at the new workspace; `/clear` starts a new session (empty transcript, zeroed usage, settings kept) while the previous one stays stored with its transcript and title, and is refused with `AlreadyRunning` under a live run; resuming from another directory keeps the session's recorded workspace (a settings restore during the switch must not rewrite it with the starting directory) |
 | `tests/instructions.rs` (4) | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone (the runtime's own `tools` and `workspace` sections aside) |
 | `src/policy.rs` (10) | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, a required policy refuses a call, and the session workspace: private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
 | `tests/policy_gateway.rs` (12) | through the public API: an allow runs a tool once, a deny never executes and names its rule, an ask runs only after an approval, a session approval reaches the policy as such, a rejection and a dismissal are both refusals with different text, no interface fails closed, the sandbox spec reaches the tool, every call of a parallel batch is evaluated, an unknown tool is reported without consulting the policy, a required-but-missing policy refuses, and a run with no tool call never reaches the policy |
