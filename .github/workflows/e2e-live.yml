@@ -1,0 +1,66 @@
+name: Live end-to-end
+
+# The full terminal end-to-end against a real provider: the one gate that spends
+# quota and needs a key, so it never runs on push. Dispatch it by hand when the
+# catalog or the provider changes, and read the rows in the log — with no
+# CMD_API_KEY secret every live row reports `blocked` instead of passing silently.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Provider-scoped model id to test (empty = the catalog's free model)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  live:
+    name: real provider end-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the binary
+        run: cargo build --workspace
+
+      - name: Install zellij and psmisc
+        env:
+          ZELLIJ_VERSION: v0.46.1
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends psmisc
+          curl -fsSL -o /tmp/zellij.tgz \
+            "https://github.com/zellij-org/zellij/releases/download/${ZELLIJ_VERSION}/zellij-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf /tmp/zellij.tgz -C /tmp zellij
+          sudo install -m 0755 /tmp/zellij /usr/local/bin/zellij
+          zellij --version
+
+      - name: Full end-to-end
+        env:
+          CMD_API_KEY: ${{ secrets.CMD_API_KEY }}
+          E2E_MODEL: ${{ inputs.model }}
+        run: |
+          if [[ -z "${CMD_API_KEY}" ]]; then
+            echo "::warning::CMD_API_KEY is not set; the script will report every live row as blocked"
+          fi
+          # --keep leaves the screens for the artifact step.
+          ./scripts/e2e-zellij.sh --keep
+
+      - name: Keep the screens on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-e2e-screens
+          path: /tmp/harness-e2e-*/screen.txt
+          if-no-files-found: ignore

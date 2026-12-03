@@ -1,0 +1,107 @@
+name: CI
+
+# Every gate `./scripts/check.sh` runs, one job per step so a red run says which
+# gate broke: formatting, lints, tests, the architecture boundaries, and the real
+# terminal end-to-end. The scripts are the source of truth — a job only invokes
+# them, so a local green run and a green pipeline mean the same thing.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh fmt
+
+  clippy:
+    name: clippy -D warnings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh clippy
+
+  test:
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh test
+
+  boundaries:
+    name: architecture boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      # `cargo tree` resolves the graph; nothing is compiled.
+      - run: ./scripts/check.sh boundaries
+
+  e2e:
+    name: terminal end-to-end (scripted provider)
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the binary
+        run: cargo build --workspace
+
+      # The selector test drives the real binary through a real terminal. It
+      # needs a multiplexer to attach to, and `fuser` to free the mock's port.
+      - name: Install zellij and psmisc
+        env:
+          ZELLIJ_VERSION: v0.46.1
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends psmisc
+          curl -fsSL -o /tmp/zellij.tgz \
+            "https://github.com/zellij-org/zellij/releases/download/${ZELLIJ_VERSION}/zellij-x86_64-unknown-linux-musl.tar.gz"
+          tar -xzf /tmp/zellij.tgz -C /tmp zellij
+          sudo install -m 0755 /tmp/zellij /usr/local/bin/zellij
+          zellij --version
+
+      # KEEP=1 leaves the work directory (and its screens) for the artifact step.
+      - name: Session selector end-to-end
+        env:
+          KEEP: "1"
+        run: ./scripts/e2e-sessions-zellij.sh
+
+      - name: Keep the screens on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screens
+          path: /tmp/probe-sessions-*/screen.txt
+          if-no-files-found: ignore

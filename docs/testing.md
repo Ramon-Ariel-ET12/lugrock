@@ -1,6 +1,6 @@
 # Testing
 
-746 tests, no API key required. Live validation is separate and explicit.
+766 tests, no API key required. Live validation is separate and explicit.
 
 ## The gates
 
@@ -16,7 +16,17 @@ or, in one step, with the architecture assertions included:
 ```bash
 ./scripts/check.sh          # everything
 ./scripts/check.sh --quick  # skip the final build (tests already build)
+./scripts/check.sh fmt clippy test   # just those steps, in this order
 ```
+
+`.github/workflows/ci.yml` runs the same steps, one job each, on every push and
+pull request: `fmt`, `clippy`, `test`, `boundaries`, and the session-selector
+end-to-end against the scripted provider (zellij installed from its release,
+`KEEP=1` so a failure uploads the screens). `.github/workflows/e2e-live.yml` is
+the full live run, `workflow_dispatch` only because it spends provider quota; with
+no `CMD_API_KEY` secret its rows report `blocked` rather than passing quietly.
+The scripts are the source of truth in both directions — no workflow re-implements
+a gate.
 
 `scripts/check.sh` also fails the build if `harness-core` gains a dependency on
 `reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `guardrails`

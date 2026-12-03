@@ -426,9 +426,14 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 746 tests, no API key needed
+cargo test --workspace           # 766 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
+./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
+
+Pushing runs the same gates on GitHub Actions (`.github/workflows/ci.yml`), one
+job per step, plus the session-selector end-to-end in a real terminal. The live
+provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY` secret.
 
 Live use needs a Command Code key in the environment or in `.env` (which is
 gitignored):
@@ -597,7 +602,9 @@ extensions/guardrails/                     security extension (policy, `bash` to
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary
 docs/                                      architecture, mapping, testing, report
-scripts/check.sh                           verification gate + boundary assertions
+.github/workflows/ci.yml                   the same gates, one job per step
+.github/workflows/e2e-live.yml             the live provider run, dispatched by hand
+scripts/check.sh                           verification gate + boundary assertions (step by step too)
 scripts/e2e-zellij.sh                      real-terminal end-to-end validation
 scripts/e2e-sessions-zellij.sh             session selector, scripted provider (no quota)
 ```
