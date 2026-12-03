@@ -595,14 +595,6 @@ async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, 
     inner.agent.set_session_id(Some(id.to_string()));
     let restored = inner.agent.restore_session(&file);
     inner.agent.set_session_store(store.clone());
-    if let Some(model) = file.model.clone()
-        && set_model(inner, model).await.is_err()
-    {
-        tracing::warn!(session = %id, "the session's model is no longer offered; keeping the current one");
-    }
-    if let Some(thinking) = file.thinking {
-        inner.agent.set_thinking_level(thinking);
-    }
     {
         let context = ExecutionContext::new(id, &workspace, inner.workspace.path());
         inner
@@ -620,6 +612,17 @@ async fn resume_session(inner: &Arc<Inner>, id: &str) -> Result<SessionSummary, 
     }
     refresh_prompt_sections(inner);
     refresh_policy(inner);
+    // Restoring a setting *after* the workspace is installed in the policy: the
+    // write a model change makes takes its workspace from there, and doing it
+    // earlier would record the directory the process started in as the session's.
+    if let Some(model) = file.model.clone()
+        && set_model(inner, model).await.is_err()
+    {
+        tracing::warn!(session = %id, "the session's model is no longer offered; keeping the current one");
+    }
+    if let Some(thinking) = file.thinking {
+        inner.agent.set_thinking_level(thinking);
+    }
     let claimed = crate::session::claim(&store, id).map_err(HarnessError::Message)?;
     tracing::info!(
         session = %id,
