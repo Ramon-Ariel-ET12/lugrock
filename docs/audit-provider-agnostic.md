@@ -1,5 +1,14 @@
 # Provider-Agnostic Architecture Audit — own-harness
 
+> **Status note (read first).** This is a dated, point-in-time audit: it describes
+> the tree as it was, and its findings are kept as written. Several of them have
+> since been implemented — the shared `provider-protocols` crate, `PartialResponse`
+> and `merged_sections` in the contract, the gate holes, the session-id and panic
+> fixes, the credential boundary, and the TUI cache — and the others are
+> deliberately gated on a second provider. [`report.md`](report.md) records what
+> was done; this document records what was found, so read it as history rather
+> than as a description of the current tree.
+
 Read-only audit. No source file was modified; this document is the only artifact.
 Every claim is grounded in the working tree; inferences are labelled
 **Inference**.

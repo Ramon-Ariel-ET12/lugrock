@@ -7,6 +7,10 @@ runtime is provider-agnostic and knows no extension by name.
   `Frontend`, `Tool`, the extension traits. No I/O, no runtime.
 - `crates/harness-core` — the runtime: loop, state, event bus, queues, tool
   execution, extension host, skills (discovery, activation, the `skill` tool).
+- `crates/provider-protocols` — the shared provider layer: SSE decoding and the
+  stream driver a protocol decoder plugs into, retry/backoff, the HTTP status
+  table, the three usage shapes, null-tolerant JSON reads, reasoning effort. It
+  may speak HTTP and may never depend on the core, a UI or an extension.
 - `extensions/command-code-provider-no-official` — provider.
 - `extensions/guardrails` — the mandatory tool-call policy and the `bash` tool
   it governs: modes, rules, Bash analysis, the sensitive floor, output
@@ -34,6 +38,18 @@ install, inspect, then `/skills remove`.
   `register_frontend`, `register_tool`, `register_capability`), never by editing
   the loop.
 - Unavailable is not zero: cost, credits and cache-write usage are `Option`s.
+- A protocol decoder implements `provider-protocols::wire::Format` and calls
+  `wire::drive`; it does not write the frame loop. A new protocol adds its
+  vocabulary and its request body, and `tests/equivalence.rs` asserts it decodes
+  an equivalent response.
+- Vendor policy stays in the vendor crate: a gateway-specific status, a `:free`
+  suffix, a body limit, a ZDR header. The shared crate holds only what every
+  provider needs.
+- A workspace configuration may only tighten: `redact: false`, `sandbox.mode: off`,
+  `sandbox.network: allow`, `sandbox.launcher`, `sensitive.allow` and built-in
+  modes are user-only. The check goes through `Source::may_weaken`.
+- A `bash` child gets a constructed environment (`shell::ENVIRONMENT_ALLOWLIST`),
+  never the harness's.
 - Tests render with the ASCII icon pack (`render_ascii`) so assertions never
   depend on a Nerd Font being installed.
 - Extension integration tests use `wiremock` fixtures, not the live API.

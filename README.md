@@ -426,7 +426,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 767 tests, no API key needed
+cargo test --workspace           # 826 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -516,9 +516,10 @@ silently.
   code in the result. The registered tools are announced in the system prompt
   (name plus the first line of the description), so a model that ignores the wire
   `tools` array still knows what it can call; `/tools` shows the same list.
-* **Terminal frontend** — Claude-Code-style transcript (role markers instead of
-  frames: `>` you, `⏺` agent, `✻` reasoning, `⎿` tool output, `✗` failure), a
-  single prompt line, and a two-row footer: model, provider and reasoning effort
+* **Terminal frontend** — a transcript rendered through a design: `cards` by
+  default (a frame for what the model is sent, a filled band for what it is not)
+  or `claude` for marker lines (`>` you, `⏺` agent, `✻` reasoning, `⎿` tool
+  output, `✗` failure). A single prompt line, and a two-row footer: model, provider and reasoning effort
   on one line, then the counters the provider reported — built purely from public
   snapshots and events. The run's status and age ride the prompt's own edge,
   beside the session name, so the footer keeps its rows for what changes.
@@ -527,9 +528,7 @@ silently.
   command); slash commands cover `/reload`, `/tools`, `/skills`, `/compact`,
   `/context`, `/clear`, `/resume`, `/model`, `/mode`, `/help` and `/quit`. `/clear`
   starts a new session and keeps the current one stored. The transcript is
-  rendered through a design (`cards` by
-  default: a frame for what the model is sent, a band for what it is not;
-  `claude` for marker lines), selected with `--design`/`HARNESS_DESIGN`.
+  rendered through whichever design is selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.
 * **Colors by semantic role.** Every cell is painted from a palette keyed by role
@@ -584,6 +583,9 @@ newest output.
 
 ## Documentation
 
+The [documentation index](docs/README.md) lists every document with what it
+answers. The main ones:
+
 | Document | Contents |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | crates, dependency rule, data flow, design decisions |
@@ -598,6 +600,8 @@ newest output.
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |
+| [docs/audit-provider-agnostic.md](docs/audit-provider-agnostic.md) | the provider-agnosticism audit, its benchmark, and what has been fixed since |
+| [docs/benchmarks/](docs/benchmarks/) | measured costs: token estimate, agent snapshot, transcript cache |
 
 ## Repository layout
 

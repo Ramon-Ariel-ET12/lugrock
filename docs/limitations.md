@@ -166,6 +166,16 @@ their own limits are in [sessions.md](sessions.md),
 * **Scrolling is instant, not animated**, and only three inputs drive it: the
   wheel, `PageUp`/`PageDown` and the automatic follow of new output. Arrows stay
   on the input line and the completion list.
+* **The transcript is cached, not virtualised.** The rendered lines are rebuilt
+  when the transcript, the width, the design, the palette, the glyph pack, the
+  notices or the instructions change — not on every frame — but a change still
+  materialises the whole line vector and the drawer renders all of it. A session
+  of tens of thousands of turns would need windowing; the measured cost at 400
+  turns is 1.5 ms per frame (see
+  [benchmarks/transcript-cache.md](benchmarks/transcript-cache.md)).
+* **A document copied with `Alt+C` goes through OSC 52**, so the terminal decides
+  whether to accept it. A terminal with clipboard integration disabled ignores the
+  sequence; the interface still reports that it sent it.
 
 ## Interactions
 
@@ -254,6 +264,17 @@ their own limits are in [sessions.md](sessions.md),
 
 ## Runtime specifics
 
+* **The environment file is the user's, not the workspace's.** `.env` is read from
+  the harness config directory (`$HARNESS_CONFIG_DIR`, `$XDG_CONFIG_HOME/own-harness`,
+  `~/.config/own-harness`) or from an explicit `--dotenv PATH`; the working
+  directory and its parents are never searched, because a cloned repository could
+  otherwise point the config directory, the sandbox launcher or the shell
+  somewhere of its choosing.
+* **A workspace Guardrails file may only tighten.** `redact: false`,
+  `sandbox.mode: off`, `sandbox.network: allow`, `sandbox.launcher`,
+  `sensitive.allow` and redefinitions of the built-in modes are user-only, and a
+  workspace file that sets them is told so in `/guardrails`. This is a behaviour
+  change from the first release, where the workspace file won.
 * **`abort()` during connect** is reported as `Operation aborted` even though the
   provider returned a cancellation error: the run token is the authoritative
   reason. A provider-internal cancellation that is not a run abort keeps its own

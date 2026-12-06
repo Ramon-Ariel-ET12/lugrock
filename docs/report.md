@@ -25,14 +25,14 @@ there rather than softened.
 ### Workspace
 
 ```text
-crates/harness-api/                             10.4k LOC  public contract, no I/O
-crates/harness-core/                            20.2k LOC  runtime, extension host, tests
-crates/provider-protocols/                      1.2k LOC   shared transport: SSE, retry, errors, usage, tests
-extensions/command-code-provider-no-official/   4.9k LOC   provider extension: catalog, routes, encoders/decoders, tests
-extensions/guardrails/                          8.3k LOC   security extension: policy, bash tool, analyzer, launcher, tests
-extensions/agent-tui/                           13.5k LOC  frontend, designs, layout, tests
-app/own-harness/                                3.4k LOC   composition binary
-                                                61.8k lines of Rust (tests included)
+crates/harness-api/                             10.9k LOC  public contract, no I/O
+crates/harness-core/                            20.9k LOC  runtime, extension host, tests
+crates/provider-protocols/                      1.6k LOC   shared transport: SSE, the stream driver, retry, errors, usage, tests
+extensions/command-code-provider-no-official/    5.1k LOC   provider extension: catalog, routes, wire vocabularies, tests
+extensions/guardrails/                           8.8k LOC   security extension: policy, bash tool, analyzer, launcher, tests
+extensions/agent-tui/                           14.4k LOC  frontend, designs, layout, render cache, tests
+app/own-harness/                                 3.6k LOC   composition binary
+                                                65.3k lines of Rust (tests included)
 ```
 
 ### Implemented features
@@ -229,6 +229,33 @@ app/own-harness/                                3.4k LOC   composition binary
   the model called `bash({"command":"echo HARNESS_BASH_TOOL_OK && uname -s"})` and
   returned the shell's real output, before and after a `/reload`.
 
+### The audit remediation pass
+
+A five-lens audit (architecture, security, providers, TUI, tests/docs/performance)
+produced the findings below; each was fixed with a regression test and a commit.
+The measured numbers are in [`docs/benchmarks/`](benchmarks/).
+
+| Area | Finding | Fix |
+|---|---|---|
+| Correctness | A compaction after `/new` or a resume wrote the transcript into the session just left | the id is resolved once in the builder; one `current_session_id()` is the only reader |
+| Correctness | A panic in the run task left `is_running` true forever | the lifecycle is panic-isolated and a `Drop` guard releases the run |
+| Correctness | A panicking hook or policy was unguarded (the failure-path test exposed it) | both are caught: a hook panic refuses the call, a policy panic denies it |
+| Security | `dotenvy` read `.env` from the working directory and its parents, before the config dir, launcher and shell were resolved | only the user's file or an explicit `--dotenv` |
+| Security | A workspace `guardrails/config.md` could set `redact: false`, `sandbox.mode: off`, `network: allow`, `launcher`, `sensitive.allow`, and redefine a built-in mode | `Source::may_weaken` gates every weakening key; built-in modes are immutable |
+| Security | `bash` children inherited the environment, so `printenv \| base64` reached the transcript | a constructed allowlist environment; `printenv`/`env` gained an `environment` mode effect |
+| Security | `Config` derived `Debug` over the API key; `/skills remove` joined an unvalidated name; `/context` wrote with the umask | manual `Debug`, one-segment validation, private atomic write |
+| Providers | ~1,020 of the three decoders' 1,118 lines were the same frame loop, retry, finish and fail sequences | `provider-protocols::wire` (`Format` + `drive`), with a cross-protocol equivalence test written first |
+| Providers | `ProviderError::ZdrUnavailable` named one vendor's feature in the shared contract | `ProviderError::Refused { code, model, message }` |
+| Providers | A second retry policy and an unused validator sat dead in the vendor crate | deleted |
+| Performance | `estimate_tokens` serialised the whole transcript per request | a length walk: 896 µs → 28 µs, and never under-counts |
+| Performance | A snapshot deep-cloned the 96 KiB prompt, the model and every rebuilt tool descriptor | `Arc<str>`, `Arc<ModelInfo>`, cached descriptors: 4.5 µs → 2.8 µs |
+| Performance | The TUI rebuilt and re-wrapped the whole transcript every frame | a keyed cache: 72 ms → 1.5 ms at 400 turns |
+| Maintainability | `CommandContext` handed every command the whole 48-method frontend | a 12-method `CommandApi`; the two composition commands opt in to the full one |
+| Maintainability | The prompt caret and box counted characters, not columns | `Input::cursor_column`/`visible` over `unicode-width` |
+| Maintainability | Boxes, rules and popup sizes were built four ways; three key tables; two advertised bindings did nothing | `layout::FrameGlyphs`/`box_row`/`popup_size`; one `KEY_TABLE`; `Esc`×2 and `Ctrl+C`×2 implemented, `Alt+C` via OSC 52 |
+| Gates | The boundary check missed dev-deps, target tables, `--all-features`, table-form manifests and case; `harness-api` inherited `tokio`'s `rt-multi-thread`/`process`/`signal` | the gate covers all of it and asserts `harness-api` enables `sync` only |
+| Tests | The Landlock suite skipped silently; the retry tests slept 4 s; four failure paths untested | `GUARDRAILS_REQUIRE_LANDLOCK=1`, a paused clock, and `tests/failure_paths.rs` |
+
 ## 2. Verification
 
 ### Static gates
@@ -236,22 +263,24 @@ app/own-harness/                                3.4k LOC   composition binary
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   786 passed, 0 failed
+cargo test --workspace                                   826 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 71, `harness-core` 243, `provider-protocols` 27 (18 unit +
-9 transport over wiremock), `command-code-provider-no-official` 73 (42 unit + 30
-HTTP integration + 1 live), `guardrails` 117 (107 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 216, `own-harness` 39 (29 + 10 end-to-end
-through the real runtime and the `bash` tool registered by guardrails).
+binary): `harness-api` 72, `harness-core` 251 (59 unit + 192 integration),
+`provider-protocols` 32 (22 unit + 10 transport over wiremock),
+`command-code-provider-no-official` 78 (43 unit + 4 cross-protocol equivalence +
+30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2 launcher unit + 8
+real-Landlock integration), `agent-tui` 229, `own-harness` 43 (30 + 3 environment
+source + 10 end-to-end through the real runtime and the `bash` tool registered by
+guardrails).
 
 ### Sessions and the selector
 
 ```text
-cargo test -p harness-core --test sessions             15 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                200 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
+cargo test -p harness-core --test sessions             19 passed (listing, filtering, liveness, resume)
+cargo test -p agent-tui                                229 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
 ./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 
@@ -319,8 +348,8 @@ no unsafe code                      clean
 
 ```text
 cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
-cargo test -p harness-api --lib                        71 passed, including the interaction contract
-cargo test -p agent-tui                                200 passed (queue, block layout, keys, selector)
+cargo test -p harness-api --lib                        72 passed, including the interaction contract
+cargo test -p agent-tui                                229 passed (queue, block layout, keys, selector)
 ```
 
 An interaction is a request the *runtime* makes and *a frontend* answers: one
@@ -426,6 +455,9 @@ input=17 output=19 cache_read=0 cache_write=0 total=36 cost=None context=Some(0.
 cost is claimed.
 
 ## 3. Zellij End-to-End Validation
+
+The procedure, the row list and what each row exercises live in
+[testing.md](testing.md); this section records one dated execution of it.
 
 Executed with `./scripts/e2e-zellij.sh`. The run recorded below is one full
 execution (repeated afterwards with the same result, reload in 128 ms instead of

@@ -190,8 +190,35 @@ Usage comes from `ChatUsage`/`ResponsesUsage`/`AnthropicUsage`, each with a
 `normalize`/`merge_into` that keeps an unreported field `None` rather than zero.
 
 The Command Code crate is the worked example: its `protocol/` modules are only
-request bodies, stream decoders and the gateway's quirks; the transport, error
-table and usage mapping come from the shared crate.
+request bodies, stream vocabularies and the gateway's quirks; the frame loop, the
+transport, the error table and the usage mapping come from the shared crate.
+
+### Adding a provider: what is left to write
+
+For a vendor that serves OpenAI Chat Completions, OpenAI Responses or Anthropic
+Messages, the shared layer already provides the transport (`open_sse_with`), the
+retry policy, the error table, the usage mapping and the stream frame
+(`wire::drive`). A provider therefore writes:
+
+1. **Configuration** — the key's source, the base URLs, any header.
+2. **Catalog discovery** — the models endpoint, parsed into `ModelInfo`. Capability
+   metadata it does not publish stays `Support::Unknown`; a price it does not
+   publish is `pricing: None` and `CostClass::Unknown`.
+3. **Route selection** — which endpoint serves which model, from the catalog's
+   own `supported_endpoints`, never a hardcoded guess.
+4. **`Quirks`** — the handful of wire differences: where reasoning deltas live,
+   whether usage arrives without an opt-in flag, the default `max_tokens`, which
+   thinking shape the model takes.
+5. **Vendor policy** — a cost rule, a refusal code, a body limit. Each is stated
+   where it belongs and reaches the shared layer through a closure, so it cannot
+   widen the retry policy.
+
+The three protocol modules in `extensions/command-code-provider-no-official/src/protocol/`
+are between 400 and 550 lines each including their tests, and roughly 60 % of what
+they contain is the protocol's own vocabulary — the part a profile cannot
+generalise without inventing vendor facts. `tests/equivalence.rs` is the test that
+keeps them aligned: one logical response in all three wire shapes, decoded to the
+same message.
 
 ### Model catalogs
 
