@@ -13,9 +13,9 @@ use harness_api::{
     AgentEvent, AgentHooks, AgentSnapshot, AssistantMessage, CompactionCheckpoint,
     CompactionConfig, CompactionError, CompactionOutcome, CompactionReason, CompactionState,
     CompletionRequest, ContextBudget, ExtensionEvent, HarnessError, HarnessEvent, Message,
-    ModelInfo, ProviderEvent, QueueMode, QueueSnapshot, RunEndReason, RunId, StopReason,
-    SystemMessage, ThinkingLevel, Tool, ToolCall, ToolDeclaration, ToolResultMessage, TurnContext,
-    TurnDecision, estimate_tokens, is_context_overflow_text,
+    ModelInfo, NOT_TERMINATED, ProviderEvent, QueueMode, QueueSnapshot, RunEndReason, RunId,
+    StopReason, SystemMessage, ThinkingLevel, Tool, ToolCall, ToolDeclaration, ToolResultMessage,
+    TurnContext, TurnDecision, estimate_tokens, is_context_overflow_text,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -1563,7 +1563,7 @@ impl Agent {
         message.error_message = Some(if aborted {
             "Operation aborted".to_string()
         } else {
-            "provider stream ended without a terminal event".to_string()
+            NOT_TERMINATED.to_string()
         });
         message.duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
         let message = Arc::new(message);

@@ -19,8 +19,8 @@ use crate::catalog::{
     CatalogModel, ParsedCatalog, RawCatalog, Route, index, parse_catalog, provider_metadata,
     verified_free,
 };
-use crate::config::{ANTHROPIC_VERSION, Config};
-use crate::protocol::{chat, messages, open_sse, responses};
+use crate::config::{ANTHROPIC_VERSION, Config, ZDR_REFUSAL_CODE};
+use crate::protocol::{chat, messages, open_sse_with, responses};
 
 /// Extension version reported by provider metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -355,7 +355,8 @@ impl Provider for CommandCodeProvider {
             });
         }
 
-        let events = open_sse(|| self.request(route, &body), &cancel).await?;
+        let events =
+            open_sse_with(|| self.request(route, &body), &cancel, classify_failure).await?;
         let template = message_template(&request);
         Ok(match route {
             Route::ChatCompletions => chat::stream(events, template),
@@ -413,7 +414,7 @@ pub async fn fetch_catalog(
         body = response.text() => body.unwrap_or_default(),
     };
     if !status.is_success() {
-        return Err(crate::error::from_response(status.as_u16(), &body));
+        return Err(classify_failure(status.as_u16(), &body));
     }
     match serde_json::from_str::<CatalogBody>(&body) {
         Ok(CatalogBody::Envelope(catalog)) => Ok(catalog),
@@ -422,6 +423,24 @@ pub async fn fetch_catalog(
             "the Command Code catalog is not valid JSON: {error}"
         ))),
     }
+}
+
+/// Classifies a failed response, with this gateway's own rule first.
+///
+/// The shared table in `provider-protocols` knows the generic statuses. A
+/// zero-data-retention refusal arrives as a 422 with a gateway-specific code, and
+/// mapping it to [`ProviderError::ZdrUnavailable`] is a fact about Command Code,
+/// so it is stated here rather than in the shared layer.
+#[must_use]
+pub fn classify_failure(status: u16, body: &str) -> ProviderError {
+    provider_protocols::classify_with(status, body, |status, parsed| {
+        (status == 422 && parsed.code.as_deref() == Some(ZDR_REFUSAL_CODE)).then(|| {
+            ProviderError::ZdrUnavailable {
+                model: None,
+                message: parsed.message.clone(),
+            }
+        })
+    })
 }
 
 /// Longest a retry may wait, including a `Retry-After` hint.
@@ -437,11 +456,20 @@ pub fn retry_delay(
     retry_after.map_or(backoff, |after| after.min(MAX_RETRY_AFTER))
 }
 
+/// The model used when `CMD_MODEL` names none.
+///
+/// It is the project's default and must stay a verified-free model, because the
+/// automatic choice may not spend money: the free-model rule is checked again in
+/// [`select_model`], so a catalog that stops pricing it free falls back to the
+/// first free model instead of silently calling it.
+pub const PREFERRED_MODEL: &str = "stealth/glyph-cluster:free";
+
 /// Chooses the model for this provider.
 ///
 /// The free-model rule is enforced here, once, before any request can be built:
 /// a pinned model must be verifiably free unless `allow_paid` is set, and the
-/// automatic choice only ever considers verified-free models.
+/// automatic choice only ever considers verified-free models, preferring
+/// [`PREFERRED_MODEL`].
 pub fn select_model(
     catalog: &[CatalogModel],
     requested: Option<&str>,
@@ -467,10 +495,20 @@ pub fn select_model(
         return Ok(Some(entry.info.id.clone()));
     }
 
-    Ok(catalog
+    Ok(preferred_free_model(catalog).map(|model| model.info.id.clone()))
+}
+
+/// The free model to use when the caller pinned none.
+///
+/// [`PREFERRED_MODEL`] wins while the catalog still classifies it free;
+/// otherwise the first verified-free entry is used, so a catalog that drops or
+/// reprices the default keeps working without a rebuild.
+#[must_use]
+pub fn preferred_free_model(catalog: &[CatalogModel]) -> Option<&CatalogModel> {
+    catalog
         .iter()
-        .find(|model| verified_free(&model.info))
-        .map(|model| model.info.id.clone()))
+        .find(|model| model.info.id.model == PREFERRED_MODEL && verified_free(&model.info))
+        .or_else(|| catalog.iter().find(|model| verified_free(&model.info)))
 }
 
 /// Ids of every verifiably free model, for error messages and diagnostics.
@@ -535,12 +573,62 @@ mod tests {
             .collect()
     }
 
+    /// A catalog whose free entries can be listed in any order.
+    fn catalog_with(ids: &[&str]) -> Vec<CatalogModel> {
+        ids.iter()
+            .filter_map(|id| {
+                let entry = RawModel {
+                    id: (*id).to_string(),
+                    supported_endpoints: Some(vec!["/chat/completions".into()]),
+                    ..RawModel::default()
+                };
+                to_catalog_model(
+                    &entry,
+                    "https://api.example/provider/v1",
+                    "https://api.example/provider",
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn auto_selection_picks_a_verified_free_model() {
         let selected = select_model(&catalog(), None, false).expect("selection works");
         assert_eq!(
             selected.map(|id| id.model),
             Some("free-model:free".to_string())
+        );
+    }
+
+    #[test]
+    fn the_preferred_model_wins_over_an_earlier_free_model() {
+        let catalog = catalog_with(&["recursive/flint-v1.0:free", PREFERRED_MODEL]);
+        assert_eq!(
+            select_model(&catalog, None, false)
+                .expect("selection works")
+                .map(|id| id.model),
+            Some(PREFERRED_MODEL.to_string()),
+            "the project default is used even though flint is listed first"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_repriced_default_falls_back_to_the_first_free_model() {
+        let without_default = catalog_with(&["recursive/flint-v1.0:free"]);
+        assert_eq!(
+            select_model(&without_default, None, false)
+                .expect("selection works")
+                .map(|id| id.model),
+            Some("recursive/flint-v1.0:free".to_string())
+        );
+
+        let repriced = catalog_with(&[PREFERRED_MODEL, "other-model:free"]);
+        let mut repriced = repriced;
+        repriced[0].info.cost_class = CostClass::Unknown;
+        assert_eq!(
+            preferred_free_model(&repriced).map(|model| model.info.id.model.clone()),
+            Some("other-model:free".to_string()),
+            "a default that is no longer free is never chosen automatically"
         );
     }
 

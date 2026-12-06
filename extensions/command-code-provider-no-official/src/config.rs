@@ -21,6 +21,8 @@ pub const PROVIDER_ID: &str = "command-code";
 pub const PROVIDER_NAME: &str = "Command Code";
 /// Header that enforces zero data retention.
 pub const ZDR_HEADER: &str = "x-cmd-zdr";
+/// Error code the gateway answers when no ZDR upstream can serve a model.
+pub const ZDR_REFUSAL_CODE: &str = "cmd_zdr_no_providers";
 /// Documented request body limit (32 MiB, the same as Anthropic's API).
 pub const MAX_REQUEST_BODY_BYTES: usize = 33_554_432;
 /// Anthropic API version header value sent on the Messages route.

@@ -1,26 +1,33 @@
-//! Error envelope parsing for the three wire formats Command Code answers on.
+//! Error envelopes and the HTTP status table shared by HTTP providers.
 //!
-//! Two envelopes exist in the wild: the route-level OpenAI/Anthropic shapes and
-//! a gateway shape (`{"success":false,"error":{code,status,message,docs}}`).
-//! Both are parsed here and mapped onto the classified [`ProviderError`]
-//! variants by [`from_response`].
+//! A provider answers an error with one of a few shapes: the route-level
+//! `OpenAI` envelope, the Anthropic envelope, or a gateway envelope that adds a
+//! numeric status. [`parse_error_body`] handles all of them tolerantly, and
+//! [`classify`] maps the status onto a typed [`ProviderError`] so the runtime can
+//! tell an auth failure from a rate limit without matching on English text.
+//!
+//! Vendor rules stay in the provider. Two examples that belong to a vendor and
+//! not here: a status that maps to a vendor-specific failure (for instance a
+//! zero-data-retention refusal), and a documented body limit that the provider
+//! wants spelled out in the message of a
+//! [`ProviderError::RequestTooLarge`].
 
 use harness_api::ProviderError;
 
 /// A parsed error body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ErrorBody {
-    /// Provider error code (`unsupported_model`, `cmd_zdr_no_providers`, …).
+    /// Provider error code (`unsupported_model`, `overloaded_error`, …).
     pub code: Option<String>,
     /// Human-readable message.
     pub message: String,
 }
 
-/// Extracts message and code from any of the envelopes.
+/// Extracts message and code from any of the known envelopes.
 ///
-/// All three shapes carry an `error` object: the route-level ones put the code
-/// in `code` (`OpenAI`) or `type` (Anthropic), the gateway one in `code`. A single
-/// tolerant parser handles them, and a non-JSON body falls back to a trimmed
+/// Every shape carries an `error` object: the route-level ones put the code in
+/// `code` (`OpenAI`) or `type` (Anthropic), the gateway one in `code`. One
+/// tolerant parser handles them all, and a non-JSON body falls back to a trimmed
 /// excerpt so the user still sees what the endpoint said.
 #[must_use]
 pub fn parse_error_body(body: &str) -> ErrorBody {
@@ -56,16 +63,21 @@ fn excerpt(body: &str) -> String {
         return "empty error body".to_string();
     }
     if trimmed.len() > 400 {
-        return format!("{}…", &trimmed[..400]);
+        // Cut on a character boundary so a multi-byte body cannot panic.
+        let mut end = 400;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return format!("{}…", &trimmed[..end]);
     }
     trimmed.to_string()
 }
 
-/// True for statuses the documented API says to retry with backoff.
+/// True for statuses the documented APIs say to retry with backoff.
 ///
 /// A rate limit and the upstream-availability answers (502/503) are raised
-/// before the request is billed; a 5xx is the same class of transient failure.
-/// A 4xx describing the request itself is never retried.
+/// before the request is billed; a 5xx is the same class of transient failure. A
+/// 4xx describing the request itself is never retried.
 #[must_use]
 pub fn retryable_status(status: u16) -> bool {
     matches!(status, 429 | 502 | 503 | 504) || (500..600).contains(&status)
@@ -73,43 +85,59 @@ pub fn retryable_status(status: u16) -> bool {
 
 /// Maps a failed response onto a classified provider error.
 #[must_use]
-pub fn from_response(status: u16, body: &str) -> ProviderError {
-    let parsed = parse_error_body(body);
+pub fn classify(status: u16, parsed: &ErrorBody) -> ProviderError {
+    let message = parsed.message.clone();
+    let code = parsed.code.clone();
     match status {
-        401 => ProviderError::Auth {
-            message: parsed.message,
-        },
+        401 => ProviderError::Auth { message },
         403 => ProviderError::PermissionDenied {
             status,
-            code: parsed.code,
-            message: parsed.message,
+            code,
+            message,
         },
-        422 if parsed.code.as_deref() == Some("cmd_zdr_no_providers") => {
-            ProviderError::ZdrUnavailable {
-                model: None,
-                message: parsed.message,
-            }
-        }
         400 | 422 => ProviderError::InvalidRequest {
             status,
-            code: parsed.code,
-            message: parsed.message,
+            code,
+            message,
         },
-        413 => ProviderError::RequestTooLarge {
-            message: format!(
-                "{} (the documented limit is 32 MiB; drop earlier images or compact the transcript)",
-                parsed.message
-            ),
-        },
+        413 => ProviderError::RequestTooLarge { message },
         429 => ProviderError::RateLimited {
             retry_after_ms: None,
-            message: parsed.message,
+            message,
         },
         _ => ProviderError::Http {
             status,
-            message: parsed.message,
-            code: parsed.code,
+            message,
+            code,
         },
+    }
+}
+
+/// Parses and classifies one failed response in a single step.
+///
+/// This is the path [`crate::sse::open_sse`] takes. A provider that refines one
+/// status for itself calls [`parse_error_body`] and [`classify`] separately, so
+/// its vendor rule sits next to the reason it exists.
+#[must_use]
+pub fn from_response(status: u16, body: &str) -> ProviderError {
+    classify(status, &parse_error_body(body))
+}
+
+/// Parses a body and lets the caller decide before the shared table runs.
+///
+/// A provider that owns one status passes a closure; returning `Some` short
+/// circuits the shared classification, returning `None` falls back to it. The
+/// order is deliberate: the vendor rule is the more specific one, so it must be
+/// able to override a generic mapping without the shared table growing a case
+/// only one provider needs.
+pub fn classify_with<F>(status: u16, body: &str, vendor: F) -> ProviderError
+where
+    F: FnOnce(u16, &ErrorBody) -> Option<ProviderError>,
+{
+    let parsed = parse_error_body(body);
+    match vendor(status, &parsed) {
+        Some(error) => error,
+        None => classify(status, &parsed),
     }
 }
 
@@ -127,7 +155,7 @@ mod tests {
 
     #[test]
     fn parses_gateway_envelope() {
-        let body = r#"{"success":false,"error":{"code":"UNAUTHORIZED","status":401,"message":"Invalid 'Authorization' header or token.","docs":"https://commandcode.ai/docs/reference/errors/unauthorized"}}"#;
+        let body = r#"{"success":false,"error":{"code":"UNAUTHORIZED","status":401,"message":"Invalid 'Authorization' header or token.","docs":"https://example.invalid/errors"}}"#;
         let parsed = parse_error_body(body);
         assert_eq!(parsed.code.as_deref(), Some("UNAUTHORIZED"));
         assert!(parsed.message.contains("Invalid"));
@@ -146,6 +174,15 @@ mod tests {
         let parsed = parse_error_body("upstream blew up");
         assert_eq!(parsed.message, "upstream blew up");
         assert!(parsed.code.is_none());
+        assert_eq!(parse_error_body("  ").message, "empty error body");
+    }
+
+    #[test]
+    fn a_long_multibyte_body_is_cut_on_a_character_boundary() {
+        let body = "é".repeat(500);
+        let parsed = parse_error_body(&body);
+        assert!(parsed.message.ends_with('…'));
+        assert!(parsed.message.chars().count() <= 401);
     }
 
     #[test]
@@ -190,17 +227,17 @@ mod tests {
     }
 
     #[test]
-    fn keeps_zdr_refusal_as_its_own_error_with_its_code() {
-        let error = from_response(
-            422,
-            r#"{"error":{"message":"This model has no zero-data-retention upstream.","type":"invalid_request_error","code":"cmd_zdr_no_providers"}}"#,
-        );
-        match error {
-            ProviderError::ZdrUnavailable { message, .. } => {
-                assert!(message.contains("zero-data-retention"));
-            }
-            other => panic!("expected a ZDR error, got {other:?}"),
-        }
+    fn a_vendor_rule_can_override_one_status() {
+        let body = r#"{"error":{"code":"vendor_specific","message":"nope"}}"#;
+        let overridden = classify_with(422, body, |status, parsed| {
+            (status == 422).then(|| ProviderError::Other(parsed.message.clone()))
+        });
+        assert!(matches!(overridden, ProviderError::Other(text) if text == "nope"));
+
+        let untouched = classify_with(400, body, |status, _| {
+            (status == 422).then_some(ProviderError::Cancelled)
+        });
+        assert!(matches!(untouched, ProviderError::InvalidRequest { .. }));
     }
 
     #[test]

@@ -75,8 +75,11 @@ if wanted boundaries; then
         printf '  %-42s no %s\n' "$crate" "$*"
     }
 
-    assert_absent harness-core reqwest eventsource-stream ratatui crossterm command-code-provider-no-official agent-tui
-    assert_absent harness-api harness-core reqwest ratatui crossterm
+    assert_absent harness-core reqwest eventsource-stream ratatui crossterm provider-protocols command-code-provider-no-official agent-tui guardrails
+    assert_absent harness-api harness-core reqwest ratatui crossterm provider-protocols
+    # The shared protocol layer is a library, not a second runtime: it may speak
+    # HTTP, and it may never learn about the core, an extension or a UI.
+    assert_absent provider-protocols harness-core ratatui crossterm command-code-provider-no-official agent-tui guardrails
     assert_absent agent-tui harness-core reqwest command-code-provider-no-official
     assert_absent command-code-provider-no-official harness-core ratatui crossterm agent-tui
     # Guardrails is a policy: it must stay a pure extension. It may use the shell

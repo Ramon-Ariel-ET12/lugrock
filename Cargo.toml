@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/harness-api",
     "crates/harness-core",
+    "crates/provider-protocols",
     "extensions/command-code-provider-no-official",
     "extensions/guardrails",
     "extensions/agent-tui",
@@ -18,6 +19,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 harness-api = { path = "crates/harness-api" }
 harness-core = { path = "crates/harness-core" }
+provider-protocols = { path = "crates/provider-protocols" }
 command-code-provider-no-official = { path = "extensions/command-code-provider-no-official" }
 agent-tui = { path = "extensions/agent-tui" }
 guardrails = { path = "extensions/guardrails" }

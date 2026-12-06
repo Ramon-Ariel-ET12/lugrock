@@ -402,16 +402,13 @@ name = "command-code-provider-no-official"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "bytes",
  "dotenvy",
- "eventsource-stream",
  "futures",
- "futures-util",
  "harness-api",
+ "provider-protocols",
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1654,6 +1651,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "provider-protocols"
+version = "0.1.0"
+dependencies = [
+ "eventsource-stream",
+ "futures",
+ "harness-api",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "wiremock",
 ]
 
 [[package]]

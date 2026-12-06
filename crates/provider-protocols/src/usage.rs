@@ -1,7 +1,12 @@
 //! Usage mapping for the three wire formats.
 //!
-//! Command Code reports usage on the terminal event of every stream, with no
-//! opt-in. Fields the provider does not send stay `None` instead of zero.
+//! Every streaming protocol eventually reports how many tokens it spent; the
+//! shapes differ, the normalised result does not. Fields the provider does not
+//! send stay `None` instead of zero, so an unreported cache-write can never be
+//! displayed as "no cache used".
+//!
+//! These structs are wire shapes, not policy: they are deserialized from what the
+//! provider sent and converted into [`harness_api::Usage`].
 
 use harness_api::Usage;
 use serde::Deserialize;
@@ -24,7 +29,7 @@ pub struct ChatUsage {
     /// Completion token details.
     #[serde(default)]
     pub completion_tokens_details: Option<ChatCompletionDetails>,
-    /// Cache-write tokens, reported by this gateway at the top level.
+    /// Cache-write tokens, when the gateway reports them at the top level.
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
 }
@@ -63,7 +68,7 @@ pub struct ResponsesUsage {
     /// Output token details.
     #[serde(default)]
     pub output_tokens_details: Option<ResponsesOutputDetails>,
-    /// Cache-write tokens, reported by this gateway at the top level.
+    /// Cache-write tokens, when the gateway reports them at the top level.
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
 }

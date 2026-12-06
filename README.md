@@ -441,7 +441,7 @@ gitignored):
 ```env
 CMD_API_KEY=...
 # optional:
-# CMD_MODEL=stealth/glyph-cluster:free
+# CMD_MODEL=stealth/glyph-cluster:free   (also the built-in default)
 # CMD_ZDR=1
 # CMD_API_BASE=https://api.commandcode.ai
 # CMD_MODELS_URL=https://api.commandcode.ai/provider/v1/models
@@ -456,9 +456,12 @@ CMD_API_KEY=...
 ./target/debug/own-harness --guardrails-mode plan   # inspect without changing anything
 ```
 
-The provider extension selects a **verified-free** model automatically. It
-refuses a model whose price the catalog does not publish unless
-`CMD_ALLOW_PAID=1` is set, and never falls back to a paid model silently.
+The provider extension selects a **verified-free** model automatically, preferring
+`stealth/glyph-cluster:free` (Glyph Cluster) and falling back to the first
+verified-free entry when the catalog stops pricing it free or drops it. `CMD_MODEL`
+or `--model` overrides the choice. It refuses a model whose price the catalog does
+not publish unless `CMD_ALLOW_PAID=1` is set, and never falls back to a paid model
+silently.
 
 ## What is implemented
 
@@ -595,9 +598,10 @@ newest output.
 ## Repository layout
 
 ```text
-crates/harness-api/                        public contract
+crates/harness-api/                        public contract (+ the pure pieces providers share)
 crates/harness-core/                       runtime + extension host
-extensions/command-code-provider-no-official/   provider extension
+crates/provider-protocols/                 shared transport: SSE, retry, errors, usage shapes
+extensions/command-code-provider-no-official/   provider extension: catalog, routes, encoders/decoders
 extensions/guardrails/                     security extension (policy, `bash` tool, modes, analyzer, sandbox)
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary

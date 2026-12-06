@@ -14,11 +14,8 @@
 
 pub mod catalog;
 pub mod config;
-pub mod error;
-pub mod partial;
 pub mod protocol;
 pub mod provider;
-pub mod usage;
 
 use std::sync::Arc;
 

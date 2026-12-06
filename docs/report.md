@@ -25,14 +25,14 @@ there rather than softened.
 ### Workspace
 
 ```text
-crates/harness-api/                             2.8k LOC   public contract, no I/O
-crates/harness-core/                            7.4k LOC   runtime, extension host, tests
-extensions/command-code-provider-no-official/   6.0k LOC   provider extension, tests
-extensions/guardrails/                          8.0k LOC   security extension: policy, bash tool, analyzer, launcher, tests
-extensions/agent-tui/                           6.0k LOC   frontend, designs, layout, tests
-app/own-harness/                                0.3k LOC   composition binary
-docs/ + scripts/                                2.9k lines architecture, mapping, gates, E2E
-                                                21,936 lines of Rust (tests included)
+crates/harness-api/                             10.4k LOC  public contract, no I/O
+crates/harness-core/                            20.2k LOC  runtime, extension host, tests
+crates/provider-protocols/                      1.2k LOC   shared transport: SSE, retry, errors, usage, tests
+extensions/command-code-provider-no-official/   4.9k LOC   provider extension: catalog, routes, encoders/decoders, tests
+extensions/guardrails/                          8.3k LOC   security extension: policy, bash tool, analyzer, launcher, tests
+extensions/agent-tui/                           13.5k LOC  frontend, designs, layout, tests
+app/own-harness/                                3.4k LOC   composition binary
+                                                61.8k lines of Rust (tests included)
 ```
 
 ### Implemented features
@@ -236,14 +236,15 @@ docs/ + scripts/                                2.9k lines architecture, mapping
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   746 passed, 0 failed
+cargo test --workspace                                   786 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 62, `harness-core` 238, `command-code-provider-no-official`
-90 (59 unit + 30 HTTP integration + 1 live), `guardrails` 117 (107 unit + 2 launcher unit +
-8 real-Landlock integration), `agent-tui` 200, `own-harness` 39 (29 + 10 end-to-end
+binary): `harness-api` 71, `harness-core` 243, `provider-protocols` 27 (18 unit +
+9 transport over wiremock), `command-code-provider-no-official` 73 (42 unit + 30
+HTTP integration + 1 live), `guardrails` 117 (107 unit + 2 launcher unit + 8
+real-Landlock integration), `agent-tui` 216, `own-harness` 39 (29 + 10 end-to-end
 through the real runtime and the `bash` tool registered by guardrails).
 
 ### Sessions and the selector
@@ -318,7 +319,7 @@ no unsafe code                      clean
 
 ```text
 cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
-cargo test -p harness-api --lib                        52 passed, including the interaction contract
+cargo test -p harness-api --lib                        71 passed, including the interaction contract
 cargo test -p agent-tui                                200 passed (queue, block layout, keys, selector)
 ```
 
@@ -534,9 +535,12 @@ All checks passed.
 
 ### Session rows and today's quota
 
-The suite pins `stealth/glyph-cluster:free`: the catalog marks two models free,
-but `recursive/flint-v1.0:free` is no longer usable for the account, so the first
-free entry is the wrong pick. The launch line now reads
+The default is `stealth/glyph-cluster:free` (`PREFERRED_MODEL`): the catalog marks
+two models free, but `recursive/flint-v1.0:free` is no longer usable for the
+account, so picking the first free entry was the wrong rule. Selection now prefers
+the named model while the catalog classifies it free and otherwise falls back to
+the first verified-free entry, so a repriced or dropped default costs nothing at
+startup. The launch line reads
 `Selected model: command-code/stealth/glyph-cluster:free`, which is also what
 `--model` takes — `--list-models` prints the provider-scoped id for that reason.
 

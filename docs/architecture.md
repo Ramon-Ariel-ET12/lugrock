@@ -4,9 +4,10 @@
 
 | Crate | Role | May depend on |
 |---|---|---|
-| `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
+| `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. Also the pure pieces every provider shares (`PartialResponse`, `parse_tool_arguments`, `merged_sections`). No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
+| `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
-| `command-code-provider-no-official` | A provider extension: catalog discovery, three wire formats, SSE, usage, ZDR, free-model cost safety. | `harness-api`, reqwest, eventsource-stream, bytes, serde, serde_json, thiserror, tokio, tokio-util, tracing |
+| `command-code-provider-no-official` | A provider extension: catalog discovery, model → route selection, the three wire formats' encoders and decoders, ZDR, the body limit, free-model cost safety and its preferred default model. | `harness-api`, `provider-protocols`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
 | `own-harness` | Composition layer: wires the harness and the extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
@@ -17,8 +18,12 @@ enforced mechanically by `scripts/check.sh`:
 
 ```text
 harness-core                        no reqwest eventsource-stream ratatui crossterm
-                                    command-code-provider-no-official agent-tui
+                                    provider-protocols command-code-provider-no-official
+                                    agent-tui guardrails
 harness-api                         no harness-core reqwest ratatui crossterm
+                                    provider-protocols
+provider-protocols                  no harness-core ratatui crossterm
+                                    command-code-provider-no-official agent-tui guardrails
 agent-tui                           no harness-core reqwest command-code-provider-no-official
 command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
 guardrails                          no harness-core reqwest ratatui crossterm
@@ -26,6 +31,28 @@ guardrails                          no harness-core reqwest ratatui crossterm
 no extension names in crates/       clean
 extensions never reference harness-core  clean
 ```
+
+### Where protocol code lives
+
+Three layers, and each one has a rule:
+
+| Layer | Holds | Must not |
+|---|---|---|
+| `harness-api` | pure transformations over contract types: block assembly (`PartialResponse`), argument salvage, the system-section merge rule, one wording for an unterminated stream | gain I/O or `reqwest` |
+| `provider-protocols` | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort | gain `harness-core`, an extension, a UI, or any vendor fact |
+| the provider extension | vendor facts only: endpoints, auth, catalog, route choice, cost policy, ZDR, body limit, quirks, its preferred default model | grow back a second copy of the layer above |
+
+Vendor policy never moves down. A provider that owns one status passes its own
+classifier into `open_sse_with`, and one that needs its own wording for a 413
+spells it out in its own crate; the shared table keeps the generic mapping and the
+retry decision, so a vendor rule cannot make the transport retry what it must not.
+A second provider on an existing protocol therefore reuses the transport, the
+error table and the usage mapping, and writes only its encoders/decoders — which
+are the part a profile cannot generalise without inventing vendor facts.
+
+The three adapters (`protocol/chat.rs`, `responses.rs`, `messages.rs`) remain in
+the provider until a second provider needs them; extracting them is a separate,
+visible step rather than a speculative abstraction.
 
 ### Why there is no `harness-extension-api` crate
 

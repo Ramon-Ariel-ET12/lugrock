@@ -9,14 +9,13 @@ use std::collections::VecDeque;
 
 use futures::StreamExt;
 use harness_api::{
-    AssistantMessage, CompletionRequest, Content, Message, ProviderEvent, ProviderStream,
-    StopReason,
+    AssistantMessage, CompletionRequest, Content, Message, PartialResponse, ProviderEvent,
+    ProviderStream, StopReason,
 };
 use serde_json::{Value, json};
 
 use super::{SseEvent, SseStream, field_str, field_u64};
-use crate::partial::PartialResponse;
-use crate::usage::ChatUsage;
+use provider_protocols::ChatUsage;
 
 /// Builds the request body.
 #[must_use]
@@ -24,7 +23,7 @@ pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut messages = Vec::new();
     // Sections are merged across the transcript (last wins), then attached to
     // the first system message so the prompt carries one copy of each.
-    let mut sections = super::merged_sections(&request.messages);
+    let mut sections = harness_api::merged_sections(&request.messages);
     for message in &request.messages {
         match message {
             Message::System(system) => {
@@ -186,7 +185,7 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
                     if state.terminal {
                         state.complete();
                     } else {
-                        state.fail("the stream ended before a terminal event");
+                        state.fail_unterminated();
                     }
                 }
             }
@@ -305,6 +304,11 @@ impl ChatDecoder {
         let event = self.partial.fail(message);
         self.pending.push_back(event);
         self.finished = true;
+    }
+
+    /// Reports a stream that stopped without a terminal event.
+    fn fail_unterminated(&mut self) {
+        self.fail(harness_api::NOT_TERMINATED);
     }
 }
 

@@ -121,6 +121,45 @@ Rules that matter:
 The Command Code extension is a full worked example, including three wire
 formats and SSE decoding (`extensions/command-code-provider-no-official/src`).
 
+### What you do not have to write
+
+Two shared layers keep a provider to its own facts.
+
+**`harness-api`** — pure pieces over the contract types:
+
+```rust
+use harness_api::{PartialResponse, NOT_TERMINATED, merged_sections, parse_tool_arguments};
+
+let (mut partial, start) = PartialResponse::start(message);   // ProviderEvent::Start
+partial.thinking("…");      // opens/accumulates a block, returns BlockStart/BlockDelta
+partial.text("…");
+partial.tool_arguments(&id, &name, "{"a":");
+partial.tool_call_end(&id, &name);                            // parses + salvages arguments
+partial.close();            // BlockEnd for the open text/thinking block
+partial.finish(usage, StopReason::Stop, raw_reason);          // ProviderEvent::Done
+partial.finish_unterminated();                                // Error with NOT_TERMINATED
+let sections = merged_sections(&request.messages);             // section rule, applied once
+```
+
+**`provider-protocols`** — the transport:
+
+```rust
+use provider_protocols::{open_sse_with, SseEvent, field_str, ChatUsage, classify_with};
+
+let events = open_sse_with(|| client.post(url).json(&body), &cancel, my_classifier).await?;
+// retry/backoff/Retry-After, cancellation during connect, and the status table
+// are already applied; `my_classifier` only refines a status the vendor owns.
+```
+
+`classify_with(status, body, my_rule)` runs the vendor rule first and the shared
+table second, so a gateway-specific refusal code is stated where it belongs.
+Usage comes from `ChatUsage`/`ResponsesUsage`/`AnthropicUsage`, each with a
+`normalize`/`merge_into` that keeps an unreported field `None` rather than zero.
+
+The Command Code crate is the worked example: its `protocol/` modules are only
+request bodies, stream decoders and the gateway's quirks; the transport, error
+table and usage mapping come from the shared crate.
+
 ### Model catalogs
 
 The core is the single source of truth for model metadata. It loads every

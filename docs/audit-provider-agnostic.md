@@ -537,7 +537,16 @@ audit's most important positive finding, and it is why the list starts at P1.
 
 ### P1 — before the next provider is written
 
-**R1. Extract a shared protocol layer.**
+> **Status (implemented).** R1 landed in two steps: `PartialResponse`,
+> `parse_tool_arguments`, `merged_sections` and `NOT_TERMINATED` moved to
+> `harness-api`; SSE, retry, the error table, the three usage shapes, the JSON
+> field readers and the reasoning-effort helper moved to the new
+> `crates/provider-protocols`. The provider crate dropped from 5.9k to 4.9k lines
+> and from 14 dependencies to 10. The three adapters stay in the vendor crate
+> until a second provider needs them (phase C below), which is the step that makes
+> `VendorProfile` meaningful rather than speculative.
+>
+> **R1. Extract a shared protocol layer.**
 *Problem:* every new adapter re-implements SSE, retry, error classification,
 message encoding and block accumulation (F1, F2, F3).
 *Evidence:* `partial.rs`, `protocol/mod.rs`, `error.rs`, three `body()` functions;

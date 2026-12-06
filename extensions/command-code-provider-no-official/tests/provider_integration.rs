@@ -38,6 +38,14 @@ fn catalog_body() -> Value {
                 "supported_endpoints": ["/chat/completions", "/responses"]
             },
             {
+                "id": "stealth/glyph-cluster:free",
+                "object": "model",
+                "name": "Glyph Cluster",
+                "created": 2,
+                "context_length": 256_000,
+                "supported_endpoints": ["/chat/completions"]
+            },
+            {
                 "id": "claude-test",
                 "object": "model",
                 "name": "Claude Test",
@@ -178,14 +186,19 @@ async fn catalog_discovery_selects_the_free_model() {
     let server = gateway().await;
     let provider = provider(&server).await;
     let models = provider.catalog();
-    assert_eq!(models.len(), 3, "the routeless model is dropped");
+    assert_eq!(models.len(), 4, "the routeless model is dropped");
     let names = models
         .iter()
         .map(|model| model.id.model.as_str())
         .collect::<Vec<_>>();
     assert_eq!(
         names,
-        vec!["recursive/flint-v1.0:free", "claude-test", "gpt-test"]
+        vec![
+            "recursive/flint-v1.0:free",
+            "stealth/glyph-cluster:free",
+            "claude-test",
+            "gpt-test"
+        ]
     );
     let flint = &models[0];
     assert_eq!(flint.context_window, 262_144);
@@ -193,18 +206,18 @@ async fn catalog_discovery_selects_the_free_model() {
     assert_eq!(flint.api_format, ApiFormat::OpenAiChatCompletions);
     assert_eq!(
         provider.selected_model().map(|id| id.model.clone()),
-        Some("recursive/flint-v1.0:free".to_string()),
-        "automatic selection only ever picks a verified-free model"
+        Some("stealth/glyph-cluster:free".to_string()),
+        "the preferred free model wins over an earlier free one"
     );
 
-    let claude = &models[1];
+    let claude = &models[2];
     assert_eq!(claude.api_format, ApiFormat::AnthropicMessages);
     assert_eq!(
         claude.cost_class,
         CostClass::Unknown,
         "unpriced is not free"
     );
-    let gpt = &models[2];
+    let gpt = &models[3];
     assert_eq!(gpt.api_format, ApiFormat::OpenAiResponses);
 }
 
@@ -673,7 +686,7 @@ async fn extension_initialization_registers_the_provider() {
         assert_eq!(providers[0].metadata().display_name, "Command Code");
         assert_eq!(
             providers[0].default_model().map(|id| id.model),
-            Some("recursive/flint-v1.0:free".to_string())
+            Some("stealth/glyph-cluster:free".to_string())
         );
         assert_eq!(
             providers[0].credits_capability(),

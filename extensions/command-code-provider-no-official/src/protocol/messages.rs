@@ -9,21 +9,21 @@ use std::collections::VecDeque;
 
 use futures::StreamExt;
 use harness_api::{
-    AssistantMessage, CompletionRequest, Content, Message, ModelCapability, ProviderEvent,
-    ProviderStream, StopReason, Support, Usage,
+    AssistantMessage, CompletionRequest, Content, Message, ModelCapability, PartialResponse,
+    ProviderEvent, ProviderStream, StopReason, Support, Usage,
 };
 use serde_json::{Value, json};
 
 use super::{SseEvent, SseStream, field_str};
-use crate::partial::PartialResponse;
-use crate::usage::AnthropicUsage;
+
+use provider_protocols::AnthropicUsage;
 
 /// Builds the request body.
 #[must_use]
 pub fn body(request: &CompletionRequest, stream: bool) -> Value {
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
-    let mut sections = super::merged_sections(&request.messages);
+    let mut sections = harness_api::merged_sections(&request.messages);
 
     for message in &request.messages {
         match message {
@@ -255,7 +255,7 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
                     if state.terminal {
                         state.complete();
                     } else {
-                        state.fail("the stream ended before a terminal event");
+                        state.fail(harness_api::NOT_TERMINATED);
                     }
                 }
             }

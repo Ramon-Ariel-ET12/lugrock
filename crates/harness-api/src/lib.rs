@@ -31,6 +31,7 @@ mod policy;
 mod provider;
 mod session;
 mod skills;
+mod stream;
 mod thinking;
 mod tools;
 mod usage;
@@ -79,6 +80,7 @@ pub use marketplace::{
 };
 pub use message::{
     AssistantMessage, Message, StopReason, SystemMessage, ToolResultMessage, UserMessage,
+    merged_sections,
 };
 pub use model::{
     ApiFormat, Modality, ModelCapabilities, ModelCapability, ModelId, ModelInfo, Support,
@@ -101,6 +103,7 @@ pub use skills::{
     SkillError, SkillEvent, SkillEventKind, SkillMetadata, SkillName, SkillProvider, SkillResource,
     SkillResources, SkillRoot, SkillSource, SkillState, parse_skill_command,
 };
+pub use stream::{NOT_TERMINATED, PartialResponse, parse_tool_arguments};
 pub use thinking::ThinkingLevel;
 pub use tools::{
     QueueMode, Tool, ToolCallContext, ToolDeclaration, ToolDescriptor, ToolExecutionMode,

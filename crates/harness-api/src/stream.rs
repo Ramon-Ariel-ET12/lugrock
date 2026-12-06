@@ -1,12 +1,32 @@
 //! Incremental assembly of the partial assistant message a provider streams.
+//!
+//! Every provider turns its own wire format into [`crate::ProviderEvent`]s, but
+//! the block bookkeeping around those events is the same for all of them: open a
+//! block when the kind changes, accumulate deltas, close it with its
+//! authoritative content, and salvage tool arguments that do not parse. That
+//! work is protocol-independent, so it lives in the contract rather than in each
+//! provider crate.
+//!
+//! [`PartialResponse`] is the accumulator. [`parse_tool_arguments`] is the
+//! salvage rule it applies, exported for a decoder that assembles arguments
+//! itself.
 
 use std::sync::Arc;
 
-use harness_api::{
-    AssistantMessage, BlockKind, Content, ProviderEvent, StopReason, TextContent, ThinkingContent,
-    ToolCall, Usage,
-};
 use serde_json::{Value, json};
+
+use crate::content::{BlockKind, Content, TextContent, ThinkingContent, ToolCall};
+use crate::message::{AssistantMessage, StopReason};
+use crate::provider::ProviderEvent;
+use crate::usage::Usage;
+
+/// The error text used when a provider stream stops without a terminal event.
+///
+/// A response is only complete when the wire said so (a `[DONE]` sentinel, a
+/// finish reason, `message_stop`). Both the provider decoders and the runtime's
+/// own settlement path report the same sentence, so a truncated stream reads the
+/// same however it was noticed.
+pub const NOT_TERMINATED: &str = "provider stream ended without a terminal event";
 
 /// Accumulates a response and emits the normalised block events.
 ///
@@ -50,7 +70,7 @@ impl PartialResponse {
         self.message.usage
     }
 
-    /// Replaces the accumulated usage, keeping the larger total.
+    /// Replaces the accumulated usage.
     pub fn set_usage(&mut self, usage: Usage) {
         self.message.usage = usage;
     }
@@ -143,7 +163,7 @@ impl PartialResponse {
         let Some(open) = self.open.take() else {
             return events;
         };
-        let (arguments, arguments_error) = parse_arguments(&open.buffer);
+        let (arguments, arguments_error) = parse_tool_arguments(&open.buffer);
         let tool_call = ToolCall {
             id: if id.is_empty() {
                 format!("call_{}", open.index)
@@ -179,7 +199,7 @@ impl PartialResponse {
     ) -> Vec<ProviderEvent> {
         let mut events = self.close_block();
         let index = u32::try_from(self.message.content.len()).unwrap_or(u32::MAX);
-        let (arguments, arguments_error) = parse_arguments(raw_arguments);
+        let (arguments, arguments_error) = parse_tool_arguments(raw_arguments);
         let tool_call = ToolCall {
             id: if id.is_empty() {
                 format!("call_{index}")
@@ -247,6 +267,12 @@ impl PartialResponse {
         }
     }
 
+    /// Finishes the response as a stream that never terminated.
+    #[must_use]
+    pub fn finish_unterminated(self) -> ProviderEvent {
+        self.finish_error(NOT_TERMINATED, false)
+    }
+
     /// The response so far, by value.
     #[must_use]
     pub fn into_message(self) -> AssistantMessage {
@@ -312,8 +338,13 @@ impl PartialResponse {
 }
 
 /// Parses accumulated argument JSON, mirroring Pi's salvage behaviour.
+///
+/// An empty fragment is an empty object. A payload that is valid JSON but not an
+/// object, or that does not parse at all, becomes `{}` with the reason in the
+/// error slot, so a malformed call is reported to the model instead of being
+/// dropped or retried.
 #[must_use]
-pub fn parse_arguments(raw: &str) -> (Value, Option<String>) {
+pub fn parse_tool_arguments(raw: &str) -> (Value, Option<String>) {
     if raw.trim().is_empty() {
         return (json!({}), None);
     }
@@ -335,12 +366,14 @@ pub fn parse_arguments(raw: &str) -> (Value, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{ApiFormat, ProviderId, ThinkingLevel};
+    use crate::ids::ProviderId;
+    use crate::model::ApiFormat;
+    use crate::thinking::ThinkingLevel;
 
     fn response() -> (PartialResponse, ProviderEvent) {
         PartialResponse::start(AssistantMessage::pending(
             ApiFormat::OpenAiChatCompletions,
-            ProviderId::new("command-code"),
+            ProviderId::new("test-provider"),
             "test",
             ThinkingLevel::Off,
         ))
@@ -426,5 +459,29 @@ mod tests {
             }
             other => panic!("expected done, got {other}"),
         }
+    }
+
+    #[test]
+    fn an_unterminated_stream_keeps_what_was_streamed() {
+        let (mut partial, _) = response();
+        partial.text("half an answer");
+        match partial.finish_unterminated() {
+            ProviderEvent::Error { message } => {
+                assert_eq!(message.text_content(), "half an answer");
+                assert_eq!(message.stop_reason, StopReason::Error);
+                assert_eq!(message.error_message.as_deref(), Some(NOT_TERMINATED));
+            }
+            other => panic!("expected an error, got {other}"),
+        }
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_are_refused() {
+        let (arguments, error) = parse_tool_arguments("[1, 2]");
+        assert_eq!(arguments, json!({}));
+        assert!(error.expect("refused").contains("JSON object"));
+        let (arguments, error) = parse_tool_arguments("   ");
+        assert_eq!(arguments, json!({}));
+        assert!(error.is_none());
     }
 }
