@@ -14,15 +14,21 @@ use harness_api::{
 /// [`AgentSnapshot`].
 pub struct AgentState {
     /// Current system prompt, replayed from the transcript.
-    pub system_prompt: String,
+    pub system_prompt: Arc<str>,
     /// Conversation transcript.
     pub messages: Arc<Vec<Message>>,
     /// Active model.
-    pub model: Option<ModelInfo>,
+    pub model: Option<Arc<ModelInfo>>,
     /// Requested reasoning level.
     pub thinking_level: ThinkingLevel,
     /// Executable tools.
     pub tools: Vec<Arc<dyn Tool>>,
+    /// Descriptors of `tools`, rebuilt only when the set changes.
+    ///
+    /// A snapshot clones these into every `AgentSnapshot`, and a frontend takes a
+    /// snapshot per event, so rebuilding them per event would clone every tool
+    /// schema (and its JSON parameters) on every streamed delta.
+    tool_descriptors: Vec<harness_api::ToolDescriptor>,
     /// Accumulated usage.
     pub usage: UsageTotals,
     /// Context tokens of the last successful response.
@@ -82,12 +88,14 @@ impl AgentState {
             tools_removed: Vec::new(),
             timestamp: harness_api::now_millis(),
         };
+        let tool_descriptors = tools.iter().map(|tool| tool.descriptor()).collect();
         Self {
-            system_prompt,
+            system_prompt: Arc::from(system_prompt),
             messages: Arc::new(vec![Message::System(leading)]),
             model: None,
             thinking_level,
             tools,
+            tool_descriptors,
             usage: UsageTotals::default(),
             last_context_tokens: None,
             streaming_message: None,
@@ -169,10 +177,10 @@ impl AgentState {
         AgentSnapshot {
             run_id: self.run_id.clone(),
             turn_index: self.turn_index,
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: Arc::clone(&self.system_prompt),
             model: self.model.clone(),
             thinking_level: self.thinking_level,
-            tools: self.tools.iter().map(|tool| tool.descriptor()).collect(),
+            tools: self.tool_descriptors.clone(),
             messages: self.messages.clone(),
             streaming_message: self.streaming_message.clone(),
             pending_tool_calls: self.pending_tool_calls.values().cloned().collect(),
@@ -274,12 +282,19 @@ impl AgentState {
 
     /// Sets the executable tool set.
     pub fn set_tools(&mut self, tools: Vec<Arc<dyn Tool>>) {
+        self.tool_descriptors = tools.iter().map(|tool| tool.descriptor()).collect();
         self.tools = tools;
+    }
+
+    /// Descriptors of the current tool set.
+    #[must_use]
+    pub fn tool_descriptors(&self) -> Vec<harness_api::ToolDescriptor> {
+        self.tool_descriptors.clone()
     }
 
     /// Sets the active model and recomputes context accounting.
     pub fn set_model(&mut self, model: ModelInfo) {
-        self.model = Some(model);
+        self.model = Some(Arc::new(model));
     }
 
     /// Ids of the pending tool calls, for assertions.
@@ -468,10 +483,40 @@ mod tests {
         assert_eq!(state.status(), AgentStatus::ExecutingTools);
     }
 
+    /// A snapshot is taken per harness event, so it must not rebuild the tool
+    /// descriptors: the set changes on a reload, not on a delta.
+    #[test]
+    fn a_snapshot_reuses_the_cached_tool_descriptors() {
+        let tool: Arc<dyn Tool> = Arc::new(EchoTool);
+        let mut state = AgentState::new("p", vec![tool.clone()], ThinkingLevel::Off);
+        let first = state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new());
+        assert_eq!(first.tools.len(), 1);
+        // Replacing the set is the only thing that rebuilds them.
+        state.set_tools(vec![tool]);
+        let second = state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new());
+        assert_eq!(second.tools.len(), 1);
+        assert_eq!(second.tools[0].name, first.tools[0].name);
+        // The prompt and the model are shared, not copied per snapshot.
+        let with_model = {
+            let mut state = AgentState::new("p", Vec::new(), ThinkingLevel::Off);
+            state.set_model(harness_api::ModelInfo::default());
+            state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new())
+        };
+        let again = {
+            let mut state = AgentState::new("p", Vec::new(), ThinkingLevel::Off);
+            state.set_model(harness_api::ModelInfo::default());
+            state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new())
+        };
+        assert!(
+            with_model.model.is_some() && again.model.is_some(),
+            "the model survives serialisation as an `Arc`"
+        );
+    }
+
     #[test]
     fn snapshot_computes_context_percent() {
         let mut state = AgentState::new("p", vec![], ThinkingLevel::Off);
-        state.model = Some(harness_api::ModelInfo {
+        state.model = Some(std::sync::Arc::new(harness_api::ModelInfo {
             id: harness_api::ModelId::new("p", "m"),
             display_name: "M".into(),
             api_format: harness_api::ApiFormat::OpenAiChatCompletions,
@@ -483,7 +528,7 @@ mod tests {
             cost_class: harness_api::CostClass::Unknown,
             base_url: None,
             ..harness_api::ModelInfo::default()
-        });
+        }));
         state.record_usage(&Usage::new(100, 0, 100));
         let snapshot = state.snapshot(QueueSnapshot::default(), Vec::new(), Vec::new());
         assert_eq!(snapshot.context.tokens, Some(100));

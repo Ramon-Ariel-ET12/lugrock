@@ -1246,7 +1246,7 @@ impl Agent {
         let mut run = RunState {
             run_id: run_id.clone(),
             cancel: cancel.clone(),
-            model,
+            model: (*model).clone(),
             turn_index: 1,
             max_output_tokens: self.settings.max_output_tokens,
         };

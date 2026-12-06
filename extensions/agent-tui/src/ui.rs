@@ -1452,7 +1452,7 @@ mod tests {
     #[test]
     fn the_identity_line_reads_model_then_provider_then_effort() {
         let mut snapshot = harness_api::AgentSnapshot::empty();
-        snapshot.model = Some(model("Glyph Cluster"));
+        snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         snapshot.thinking_level = harness_api::ThinkingLevel::Medium;
         let app = footer_app(snapshot);
         let first = footer_text(&app).remove(0);
@@ -1462,7 +1462,7 @@ mod tests {
         );
 
         let mut off = harness_api::AgentSnapshot::empty();
-        off.model = Some(model("Glyph Cluster"));
+        off.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         let app = footer_app(off);
         let first = footer_text(&app).remove(0);
         assert!(
@@ -1474,7 +1474,7 @@ mod tests {
     #[test]
     fn the_prompt_rule_is_captioned_when_the_input_is_not_boxed() {
         let mut snapshot = harness_api::AgentSnapshot::empty();
-        snapshot.model = Some(model("Glyph Cluster"));
+        snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         let app = footer_app(snapshot);
         let look = Look::new(&app);
         let line = prompt_edge(40, false, &app, &look);
@@ -1509,7 +1509,7 @@ mod tests {
     #[test]
     fn counters_are_compact_and_land_beside_the_metrics() {
         let mut snapshot = harness_api::AgentSnapshot::empty();
-        snapshot.model = Some(model("Glyph Cluster"));
+        snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         snapshot.usage = harness_api::UsageTotals {
             input: 12_345,
             output: 4_500,

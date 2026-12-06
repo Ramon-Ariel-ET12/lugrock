@@ -4,7 +4,7 @@ mod support;
 
 use harness_api::FrontendApi;
 use harness_api::{AgentStatus, Message};
-use harness_core::{DEFAULT_SYSTEM_PROMPT, Harness, HarnessConfig};
+use harness_core::{Harness, HarnessConfig};
 
 use support::{MockProviderExtension, TestTool, TurnScript, simple_call, start};
 
@@ -20,7 +20,10 @@ async fn harness_builds_and_runs_with_zero_extensions() {
     assert!(snapshot.model.is_none(), "no provider ⇒ no model");
     assert!(snapshot.tools.is_empty());
     assert!(snapshot.extensions.is_empty());
-    assert_eq!(snapshot.system_prompt, DEFAULT_SYSTEM_PROMPT);
+    assert_eq!(
+        snapshot.system_prompt,
+        std::sync::Arc::from(harness_core::DEFAULT_SYSTEM_PROMPT)
+    );
     assert_eq!(
         snapshot.messages.len(),
         1,
@@ -47,7 +50,7 @@ async fn initial_state_seeds_prompt_tools_and_default_model() {
     .await;
 
     let snapshot = ready.harness.snapshot();
-    assert_eq!(snapshot.system_prompt, "be terse");
+    assert_eq!(snapshot.system_prompt, std::sync::Arc::from("be terse"));
     assert_eq!(snapshot.tools.len(), 1);
     assert_eq!(snapshot.tools[0].name, "echo");
     assert_eq!(snapshot.thinking_level, harness_api::ThinkingLevel::Low);
@@ -92,7 +95,7 @@ async fn model_selection_goes_through_the_registry() {
             .harness
             .snapshot()
             .model
-            .map(|model| model.id.model)
+            .map(|model| model.id.model.clone())
             .as_deref(),
         Some("priced")
     );

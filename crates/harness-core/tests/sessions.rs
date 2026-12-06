@@ -429,7 +429,7 @@ async fn resuming_restores_the_model_and_the_reasoning_level() {
         .expect("resume");
     let snapshot = harness.handle.snapshot();
     assert_eq!(
-        snapshot.model.map(|model| model.id),
+        snapshot.model.map(|model| model.id.clone()),
         Some(ModelId::new("mock", "priced")),
         "the session's model comes back"
     );

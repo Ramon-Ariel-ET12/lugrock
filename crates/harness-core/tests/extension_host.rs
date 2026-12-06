@@ -166,7 +166,8 @@ impl Frontend for RecordingFrontend {
         _cancel: CancellationToken,
     ) -> Result<(), FrontendError> {
         self.ran.store(true, Ordering::SeqCst);
-        *self.saw_model.lock().unwrap() = api.snapshot().model.map(|model| model.display_name);
+        *self.saw_model.lock().unwrap() =
+            api.snapshot().model.map(|model| model.display_name.clone());
         *self.saw_state.lock().unwrap() = api.extension_states().first().map(|state| state.stage);
         let run = api.prompt("from the frontend".to_string()).await?;
         api.wait_for_idle().await;

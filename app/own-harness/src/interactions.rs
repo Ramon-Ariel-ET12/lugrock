@@ -57,7 +57,7 @@ impl Command for ModelCommand {
                 sections.push(SelectSection::new(provider, model.id.provider.to_string()));
             }
         }
-        let current = api.snapshot().model.map(|model| model.id);
+        let current = api.snapshot().model.map(|model| model.id.clone());
         let options = models
             .iter()
             .map(|model| {

@@ -288,7 +288,7 @@ mod tests {
             AgentSnapshot {
                 run_id: None,
                 turn_index: 0,
-                system_prompt: String::new(),
+                system_prompt: std::sync::Arc::from(""),
                 model: None,
                 thinking_level: ThinkingLevel::Off,
                 tools: Vec::new(),

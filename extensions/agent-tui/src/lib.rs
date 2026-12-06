@@ -1204,7 +1204,7 @@ mod tests {
                 extensions: snapshot.extensions.clone(),
                 models: vec![model_info("stealth/glyph-cluster:free".into())],
                 tools: snapshot.tools.clone(),
-                model: snapshot.model,
+                model: snapshot.model.map(|model| (*model).clone()),
                 duration_ms: 42,
             })
         }
@@ -1260,7 +1260,9 @@ mod tests {
     fn snapshot_with(model: bool) -> AgentSnapshot {
         let mut snapshot = AgentSnapshot::empty();
         if model {
-            snapshot.model = Some(model_info("stealth/glyph-cluster:free".into()));
+            snapshot.model = Some(std::sync::Arc::new(model_info(
+                "stealth/glyph-cluster:free".into(),
+            )));
         }
         snapshot
     }

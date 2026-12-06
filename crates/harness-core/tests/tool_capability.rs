@@ -194,7 +194,7 @@ async fn the_leading_prompt_names_the_available_tools() {
     assert!(section.contains("instead of guessing"));
     assert_eq!(
         snapshot.system_prompt,
-        harness_core::DEFAULT_SYSTEM_PROMPT,
+        std::sync::Arc::<str>::from(harness_core::DEFAULT_SYSTEM_PROMPT),
         "the user's prompt is untouched; the guidance is a named section"
     );
 }

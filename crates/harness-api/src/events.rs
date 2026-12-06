@@ -92,9 +92,15 @@ pub struct AgentSnapshot {
     /// Turn index within the active run, 1-based.
     pub turn_index: u32,
     /// Current system prompt, replayed from the transcript's system messages.
-    pub system_prompt: String,
+    ///
+    /// Shared rather than cloned: a frontend takes a snapshot per event, and the
+    /// prompt can be a hundred kilobytes.
+    pub system_prompt: Arc<str>,
     /// Active model.
-    pub model: Option<ModelInfo>,
+    ///
+    /// Shared for the same reason as `system_prompt`: a model descriptor is not
+    /// mutated by a snapshot, so cloning it per event is wasted work.
+    pub model: Option<Arc<ModelInfo>>,
     /// Requested reasoning level.
     pub thinking_level: ThinkingLevel,
     /// Executable tools.
@@ -134,7 +140,7 @@ impl AgentSnapshot {
         Self {
             run_id: None,
             turn_index: 0,
-            system_prompt: String::new(),
+            system_prompt: Arc::from(""),
             model: None,
             thinking_level: ThinkingLevel::Off,
             tools: Vec::new(),
