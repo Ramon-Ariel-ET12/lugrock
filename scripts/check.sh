@@ -67,8 +67,10 @@ if wanted boundaries; then
     # ones `cargo tree` hides by default: dev- and build-dependencies, target
     # specific tables, and optional dependencies that a feature could enable.
     tree_of_all() { # crate
+        # No `"$@"` here: it would be forwarded to `cargo tree` as a filter, and a
+        # crate name is not a filter. Each invocation names its own flags.
         {
-            cargo tree -p "$1" --prefix none -e normal,build,dev "$@" 2>/dev/null
+            cargo tree -p "$1" --prefix none -e normal,build,dev 2>/dev/null
             cargo tree -p "$1" --prefix none -e normal,build,dev --all-features 2>/dev/null
             cargo tree -p "$1" --prefix none -e normal,build,dev --target all 2>/dev/null
         } | sed 's/ (\*)//' | awk '{print $1}' | sort -u
