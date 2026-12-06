@@ -93,6 +93,9 @@ pub enum FooterRow {
 /// Draws the whole interface.
 pub fn draw(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
+    // Captions that must fit the window (the session name on the prompt's edge)
+    // read the width from here rather than taking it as an argument.
+    app.width = usize::from(area.width);
     // Rebuilding every line on every draw is the interface's dominant cost on a
     // long session: the loop draws on each streamed delta and five times a second
     // while idle. The cache is refreshed in one place, before anything borrows the
@@ -188,10 +191,34 @@ fn status_caption(app: &AppState) -> (String, Role) {
     )
 }
 
-/// The session's name, shown at the right end of the prompt's edge. It is the
-/// runtime's answer, so a `/resume` renames it without the interface tracking it.
+/// The session's name, shown at the right end of the prompt's edge.
+///
+/// A name, never an id: `session-1a2b3c` is where the transcript is stored, not
+/// something to look at. A session the model has not named yet shows its title
+/// (the first thing said in it), and a session with neither shows nothing — the
+/// edge is chrome, and an unnamed conversation does not need to announce itself.
+///
+/// The runtime is the only writer, so naming the session from either side (the
+/// `session_name` tool, `/rename`) renames the edge without the interface
+/// tracking which happened.
 fn session_caption(app: &AppState) -> Option<String> {
-    app.api.as_ref().and_then(|api| api.0.session_id())
+    let name = app.session_name.as_deref()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    // The caption sits in the top border of the prompt box; a name wider than a
+    // third of the window would push the status out of it.
+    let budget = 48.min(app.width.max(24) / 3);
+    Some(take_chars(name, budget))
+}
+
+/// `text` cut to `max` characters, with `…` when it was cut.
+fn take_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 /// The line above the prompt, carrying the captions of the whole input block:

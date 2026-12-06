@@ -1111,8 +1111,8 @@ fi
 note "Starting a new session with /clear"
 type_text "/clear"
 press_enter
-if wait_for "new session session-" 20; then
-    pass "Clear starts a new session" "$(screen | grep -m1 -oE 'new session session-[0-9a-f]+')"
+if wait_for "started \`session-" 20; then
+    pass "Clear starts a new session" "$(screen | grep -m1 -oE 'started .session-[0-9a-f]+')"
 else
     fail "Clear starts a new session" "/clear did not report a new session"
     fail_screen

@@ -26,6 +26,7 @@ pub fn builtin_commands() -> Vec<Arc<dyn Command>> {
         Arc::new(CompactCommand),
         Arc::new(ContextCommand),
         Arc::new(ClearCommand),
+        Arc::new(RenameCommand),
         Arc::new(QuitCommand),
     ]
 }
@@ -482,14 +483,48 @@ impl Command for ClearCommand {
 
     async fn execute(&self, context: CommandContext) -> CommandOutcome {
         match context.api.new_session().await {
+            // The new session has no name, so its id is the only thing to report;
+            // the model names it on the first reply.
             Ok(summary) => CommandOutcome::notice(format!(
-                "new session {} — the previous one is stored; /resume lists it",
+                "started `{}` — the previous session is stored; /resume lists it",
                 summary.id()
             )),
             Err(error) => CommandOutcome {
                 error: Some(format!("cannot start a new session: {error}")),
                 ..CommandOutcome::default()
             },
+        }
+    }
+}
+
+/// `/rename` — name the current session by hand.
+pub struct RenameCommand;
+
+#[async_trait]
+impl Command for RenameCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("rename", "name the current session")
+            .with_usage("/rename [words…]")
+            .with_argument_hint("the new name; omit to see it, or pass `` to clear it")
+            .with_details(&[
+                "The model names a session itself, early in the conversation; this renames it after that.",
+                "The name lives in the session's metadata, so /resume shows it without loading a transcript.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let name = context.args.raw().trim().to_string();
+        if name.is_empty() {
+            return match context.api.command_session_name() {
+                Some(label) => CommandOutcome::notice(format!("this session is called `{label}`")),
+                None => CommandOutcome::notice(
+                    "this session has no name yet — `/rename <words>` to set one",
+                ),
+            };
+        }
+        match context.api.rename_session(&name).await {
+            Ok(summary) => CommandOutcome::notice(format!("renamed to `{}`", summary.label())),
+            Err(error) => CommandOutcome::error(format!("cannot rename the session: {error}")),
         }
     }
 }

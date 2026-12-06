@@ -223,8 +223,14 @@ async fn a_harness_without_tools_has_no_tools_section() {
     );
     assert_eq!(
         sections.len(),
-        1,
-        "the runtime still names the workspace: {sections:?}"
+        2,
+        "the runtime still names the workspace and the session: {sections:?}"
+    );
+    assert!(
+        sections
+            .iter()
+            .any(|(name, _)| name.as_str() == "workspace"),
+        "the workspace section stays: {sections:?}"
     );
 }
 

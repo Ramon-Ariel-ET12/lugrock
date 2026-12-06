@@ -281,7 +281,21 @@ impl HarnessBuilder {
             bus.clone(),
         );
         skills.discover().await;
-        let tools = harness_tools(&self.config.tools, &extensions.tools(), &skills);
+        // The session-name tool is part of the runtime, not an extension: only the
+        // runtime can record a name. Without a session store there is nothing to
+        // name, and a tool that always fails is worse than no tool at all.
+        let session_dir = self
+            .config
+            .session_dir
+            .clone()
+            .map(crate::session::SessionStore::new);
+        let namer: Option<Arc<dyn crate::session_name::SessionNamer>> = session_dir
+            .clone()
+            .map(|store| Arc::new(StoreSessionNamer::new(store, session_id.clone())) as Arc<_>);
+        let mut tools = harness_tools(&self.config.tools, &extensions.tools(), &skills);
+        if let Some(namer) = namer.clone() {
+            tools.push(Arc::new(crate::session_name::SessionNameTool::new(namer)));
+        }
 
         let mut state = AgentState::new(
             self.config.system_prompt.clone(),
@@ -300,6 +314,7 @@ impl HarnessBuilder {
             state.set_prompt_section(SKILLS_SECTION, section);
         }
         state.set_prompt_section(WORKSPACE_SECTION, workspace_section(&context));
+        state.set_prompt_section(SESSION_SECTION, crate::session_name::session_name_section());
         let policy = PolicyGate::new(
             extensions.registrar().policies(),
             context.clone(),
@@ -333,8 +348,8 @@ impl HarnessBuilder {
             self.config.compaction.clone(),
         );
         agent.set_skill_runtime(skills.clone());
-        if let Some(root) = self.config.session_dir.clone() {
-            let store = crate::session::SessionStore::new(root.clone());
+        if let Some(store) = session_dir.clone() {
+            let root = store.root().to_path_buf();
             match store.load(&session_id) {
                 Ok(Some(file)) => {
                     let restored = agent.restore_session(&file);
@@ -460,6 +475,46 @@ pub const SKILLS_SECTION: &str = "skills";
 /// Name of the prompt section that names the workspace and scratch directory.
 pub const WORKSPACE_SECTION: &str = "workspace";
 
+/// Name of the prompt section that tells the model to name the session.
+pub const SESSION_SECTION: &str = "session";
+
+/// The `session_name` tool's view of the session store.
+///
+/// The tool is built before the `Agent` exists (the tool set is part of the
+/// state the agent is created with), so it works against the store and the id
+/// directly rather than through the runtime that will own them.
+struct StoreSessionNamer {
+    store: crate::session::SessionStore,
+    session_id: String,
+}
+
+impl StoreSessionNamer {
+    fn new(store: crate::session::SessionStore, session_id: String) -> Self {
+        Self { store, session_id }
+    }
+}
+
+impl crate::session_name::SessionNamer for StoreSessionNamer {
+    fn name(&self) -> Option<String> {
+        let name = self.store.meta(&self.session_id).ok().flatten()?.name;
+        let name = name.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn rename(&self, name: &str) -> Result<String, String> {
+        // A name set before the first turn has to create the slot: the save that
+        // turn performs would otherwise start from a record without it.
+        if self.store.meta(&self.session_id).ok().flatten().is_none() {
+            let workspace = std::env::current_dir().unwrap_or_default();
+            self.store.create(&self.session_id, workspace)?;
+            crate::session::claim(&self.store, &self.session_id)?;
+        }
+        let meta = self.store.rename(&self.session_id, name)?;
+        tracing::info!(session = %self.session_id, name = %meta.name, "session named");
+        Ok(meta.name)
+    }
+}
+
 /// What the model is told about where it may work.
 fn workspace_section(context: &ExecutionContext) -> String {
     format!(
@@ -529,6 +584,40 @@ impl Inner {
                 Vec::new()
             }
         }
+    }
+
+    /// The name recorded for the session in force, when one was set.
+    fn session_name(&self) -> Option<String> {
+        let store = self.store.clone()?;
+        let id = self.session_id();
+        let name = store.meta(&id).ok().flatten()?.name;
+        let name = name.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Names the session in force, or clears the name with a blank string.
+    fn rename_session(&self, name: &str) -> Result<SessionSummary, HarnessError> {
+        let store = self.store.clone().ok_or_else(|| {
+            HarnessError::Message(
+                "this harness keeps no sessions: start it with a session directory".to_string(),
+            )
+        })?;
+        let id = self.session_id();
+        // A session is named from the moment it is named, not from its first
+        // answer: creating the slot here means a name set before the first turn
+        // survives the save that turn performs.
+        if store.meta(&id).ok().flatten().is_none() {
+            store
+                .create(&id, self.workspace_dir())
+                .map_err(HarnessError::Message)?;
+            if let Err(error) = crate::session::claim(&store, &id) {
+                tracing::warn!(%error, session = %id, "the session could not be claimed");
+            }
+        }
+        let meta = store.rename(&id, name).map_err(HarnessError::Message)?;
+        tracing::info!(session = %id, name = %meta.name, "session named");
+        let in_use = crate::session::is_active(&meta);
+        Ok(SessionSummary::new(meta, in_use))
     }
 }
 
@@ -700,6 +789,7 @@ fn new_session(inner: &Arc<Inner>) -> Result<SessionSummary, HarnessError> {
         let meta = harness_api::SessionMeta {
             version: harness_api::SESSION_META_VERSION,
             id: id.clone(),
+            name: String::new(),
             title: String::new(),
             workspace: workspace.clone(),
             created_at: now,
@@ -1571,8 +1661,19 @@ impl harness_api::CommandApi for AgentHandle {
         FrontendApi::compact(self, focus).await
     }
 
+    fn command_session_name(&self) -> Option<String> {
+        self.inner.session_name()
+    }
+
     async fn new_session(&self) -> Result<harness_api::SessionSummary, HarnessError> {
         FrontendApi::new_session(self).await
+    }
+
+    async fn rename_session(
+        &self,
+        name: &str,
+    ) -> Result<harness_api::SessionSummary, HarnessError> {
+        FrontendApi::rename_session(self, name).await
     }
 
     async fn reload_extensions(&self) -> Result<harness_api::ReloadReport, HarnessError> {
@@ -1800,6 +1901,14 @@ impl FrontendApi for AgentHandle {
 
     fn session_id(&self) -> Option<String> {
         Some(self.inner.session_id())
+    }
+
+    fn session_name(&self) -> Option<String> {
+        self.inner.session_name()
+    }
+
+    async fn rename_session(&self, name: &str) -> Result<SessionSummary, HarnessError> {
+        self.inner.rename_session(name)
     }
 
     async fn new_session(&self) -> Result<SessionSummary, HarnessError> {

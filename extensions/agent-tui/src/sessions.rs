@@ -130,12 +130,9 @@ pub fn build(
 
 /// One row for a persisted session, disabled when it cannot be resumed.
 fn row(session: &SessionSummary, current: Option<&str>) -> InteractionOption {
-    let title = session.meta.title.trim();
-    let label = if title.is_empty() {
-        session.id().to_string()
-    } else {
-        truncate(title, TITLE_CHARS)
-    };
+    // The label is what the session is called: its name, else the first line of
+    // the conversation. The id is in the description, where a directory belongs.
+    let label = truncate(session.label(), TITLE_CHARS);
     let mut description = format!(
         "{} · {}",
         session.meta.workspace.display(),
@@ -262,6 +259,7 @@ mod tests {
         SessionMeta {
             version: 1,
             id: id.into(),
+            name: String::new(),
             title: title.into(),
             workspace: PathBuf::from(workspace),
             created_at: updated_at,

@@ -131,7 +131,7 @@ async fn an_empty_section_map_leaves_the_prompt_alone() {
     assert!(
         leading
             .keys()
-            .all(|name| matches!(name.as_str(), "tools" | "workspace")),
+            .all(|name| matches!(name.as_str(), "tools" | "workspace" | "session")),
         "only the runtime's own sections: {leading:?}"
     );
     assert!(

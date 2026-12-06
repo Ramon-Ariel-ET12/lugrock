@@ -18,7 +18,7 @@ use harness_api::{
 use harness_core::HarnessConfig;
 use harness_core::session::SessionStore;
 use serde_json::json;
-use support::{TurnScript, start};
+use support::{TurnScript, start, start_default};
 
 /// A tool whose result is the working directory the runtime handed it.
 struct WhereTool;
@@ -832,6 +832,143 @@ async fn resuming_retargets_the_prompt_section_provider_at_the_new_workspace() {
         "the section was refreshed from the new workspace: {:?}",
         system.sections
     );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The model names its own session through the runtime's tool, and the name is
+/// what every reader sees: the summary, the listing, and the frontend API.
+#[tokio::test]
+async fn the_session_name_tool_names_the_session_the_model_is_in() {
+    let root = temp_root("name-tool");
+    let store = SessionStore::new(&root);
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: harness_core::SESSION_NAME_TOOL_NAME.to_string(),
+        arguments: json!({ "name": "resume picker session ids" }),
+        arguments_error: None,
+    };
+    let harness = start(
+        vec![TurnScript::tools(vec![call]), TurnScript::text(&["named"])],
+        {
+            let root = root.clone();
+            move |config: &mut HarnessConfig| {
+                config.session_dir = Some(root.clone());
+                config.session_id = Some("named".into());
+                config.compaction.enabled = false;
+            }
+        },
+    )
+    .await;
+    assert!(
+        harness
+            .handle
+            .snapshot()
+            .tools
+            .iter()
+            .any(|tool| tool.name == harness_core::SESSION_NAME_TOOL_NAME),
+        "a harness with a session store offers the tool"
+    );
+    assert_eq!(harness.handle.session_name(), None, "nothing named yet");
+
+    harness.prompt("what is this project about").await;
+    harness.finish().await;
+
+    assert_eq!(
+        harness.handle.session_name().as_deref(),
+        Some("resume picker session ids"),
+        "the tool renamed the session in force"
+    );
+    let sessions = harness.handle.sessions();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].label(), "resume picker session ids");
+    assert_eq!(
+        sessions[0].meta.title, "what is this project about",
+        "the first question is still the title"
+    );
+    assert_eq!(
+        store.meta("named").expect("meta").expect("exists").name,
+        "resume picker session ids"
+    );
+
+    // The user's own route to the same record.
+    harness
+        .handle
+        .rename_session("renamed by hand")
+        .await
+        .expect("rename");
+    assert_eq!(
+        harness.handle.session_name().as_deref(),
+        Some("renamed by hand")
+    );
+    let tool_result = harness
+        .handle
+        .snapshot()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::ToolResult(result) if result.tool_name == "session_name" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("the tool answered the model");
+    assert!(!tool_result.is_error, "{tool_result:?}");
+    assert!(
+        tool_result
+            .content
+            .iter()
+            .filter_map(Content::as_text)
+            .any(|text| text.contains("resume picker session ids")),
+        "the model is told what the session is called"
+    );
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Without a session store there is nowhere to record a name, so the tool is not
+/// offered at all: a tool that always fails is worse than no tool.
+#[tokio::test]
+async fn a_harness_without_a_store_offers_no_naming_tool() {
+    let harness = start_default(vec![TurnScript::text(&["hi"])]).await;
+    assert!(
+        !harness
+            .handle
+            .snapshot()
+            .tools
+            .iter()
+            .any(|tool| tool.name == harness_core::SESSION_NAME_TOOL_NAME),
+        "no store, no name, no tool"
+    );
+    assert!(harness.handle.session_name().is_none());
+    assert!(harness.handle.rename_session("x").await.is_err());
+    harness.harness.shutdown().await;
+}
+
+/// A name set before the first turn survives the save that turn performs.
+#[tokio::test]
+async fn a_name_set_before_the_first_turn_is_not_lost_by_the_first_save() {
+    let root = temp_root("early-name");
+    let store = SessionStore::new(&root);
+    let harness = start(vec![TurnScript::text(&["the answer"])], {
+        let root = root.clone();
+        move |config: &mut HarnessConfig| {
+            config.session_dir = Some(root.clone());
+            config.session_id = Some("early".into());
+            config.compaction.enabled = false;
+        }
+    })
+    .await;
+    harness
+        .handle
+        .rename_session("named before it started")
+        .await
+        .expect("rename creates the slot");
+    harness.prompt("first question").await;
+    harness.finish().await;
+    let meta = store.meta("early").expect("meta").expect("exists");
+    assert_eq!(meta.name, "named before it started");
+    assert_eq!(meta.title, "first question");
     harness.harness.shutdown().await;
     std::fs::remove_dir_all(&root).ok();
 }

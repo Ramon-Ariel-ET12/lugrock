@@ -168,12 +168,18 @@ app/own-harness/                                 3.6k LOC   composition binary
 * Prompt line: Enter submits (steer while running), Esc/Ctrl+C aborts, Ctrl+Q
   quits, full cursor editing, input accepted while streaming.
 * Status and metrics: the run's status and age on the prompt's own edge beside
-  the session name; a footer line with model, provider and reasoning effort, then
+  the session's **name** — never its id, and nothing at all until the model (or
+  `/rename`) names it; a footer line with model, provider and reasoning effort, then
   the counters (`↑`, `↓`, cache, total) beside the reported metrics (context
   used/window/percent, cost, credits), each compact and each omitted when the
   provider never reported it; queue occupancy, extension failures and transient
   command errors append rows only when they happen.
-* Slash commands: `/clear` (a new session, the current one stored), `/reload`
+* Notices expire: a line a command reports (`/reload` finished, a session was
+  started) is an acknowledgment, not conversation, so it leaves the transcript
+  after ten seconds instead of accumulating under the conversation.
+* Slash commands: `/clear` (a new session, the current one stored), `/rename`
+  (name the session, the same record the model's `session_name` tool writes),
+  `/reload`
   (re-run the extension lifecycle and report what
   changed), `/help`, `/quit`; unknown commands are rejected locally and never sent
   to the model.

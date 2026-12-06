@@ -100,7 +100,8 @@ pub use provider::{
     ProviderStream,
 };
 pub use session::{
-    ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, SessionSummary, title_of,
+    ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, SessionSummary, clamp_title,
+    title_of,
 };
 pub use skills::{
     DEFAULT_MAX_INSTRUCTIONS, InlineSkill, MAX_SKILL_NAME, SKILL_COMMAND_PREFIX, SKILL_FILE,

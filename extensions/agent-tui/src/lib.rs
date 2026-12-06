@@ -126,6 +126,7 @@ impl AgentTui {
         app.command_sink = Some(command_tx);
         app.api = Some(ApiHandle::from(api.clone()));
         app.session = api.session_id();
+        app.session_name = api.session_name();
         let mut subscription = api.subscribe_with_replay();
         let mut input = crossterm::event::EventStream::new();
         let mut ticker = tokio::time::interval(self.config.tick);
@@ -258,6 +259,7 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
     app.interactions.sync(api.pending_interactions());
     app.mode = api.active_mode();
     app.session = api.session_id();
+    app.session_name = api.session_name();
     app
 }
 
@@ -267,8 +269,14 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
 /// command's report) must notice a session switch the same way.
 fn sync(app: &mut AppState, api: &dyn FrontendApi) {
     app.adopt_session(api.session_id());
+    // The name is the runtime's answer, read like the session id is: the model's
+    // `session_name` call and `/rename` both land here without the interface
+    // knowing which one happened.
+    app.session_name = api.session_name();
     app.refresh(api.snapshot());
     app.provider_note = provider_note(api);
+    app.expire_notices();
+    app.expire_error();
 }
 
 /// What to say when a provider is registered but serves no model.
@@ -815,6 +823,7 @@ mod tests {
         respond_error: Mutex<Option<harness_api::HarnessError>>,
         sessions: Mutex<Vec<harness_api::SessionSummary>>,
         session_id: Mutex<Option<String>>,
+        session_name: Mutex<Option<String>>,
         resume_calls: Mutex<Vec<String>>,
         resume_error: Mutex<Option<harness_api::HarnessError>>,
         modes: Mutex<Vec<harness_api::ModeInfo>>,
@@ -846,6 +855,7 @@ mod tests {
                 respond_error: Mutex::new(None),
                 sessions: Mutex::new(Vec::new()),
                 session_id: Mutex::new(Some("current".into())),
+                session_name: Mutex::new(Some("current".into())),
                 resume_calls: Mutex::new(Vec::new()),
                 resume_error: Mutex::new(None),
                 modes: Mutex::new(Vec::new()),
@@ -1139,6 +1149,35 @@ mod tests {
 
         fn session_id(&self) -> Option<String> {
             self.session_id.lock().unwrap().clone()
+        }
+
+        fn session_name(&self) -> Option<String> {
+            self.session_name.lock().unwrap().clone()
+        }
+
+        async fn rename_session(
+            &self,
+            name: &str,
+        ) -> Result<harness_api::SessionSummary, harness_api::HarnessError> {
+            *self.session_name.lock().unwrap() = Some(name.to_string());
+            let meta = self.sessions.lock().unwrap().first().map_or_else(
+                || harness_api::SessionMeta {
+                    version: 1,
+                    id: "current".into(),
+                    name: String::new(),
+                    title: String::new(),
+                    workspace: std::env::current_dir().unwrap_or_default(),
+                    created_at: 0,
+                    updated_at: 0,
+                    model: None,
+                    messages: 1,
+                    active: None,
+                },
+                |session| session.meta.clone(),
+            );
+            let mut meta = meta;
+            meta.name = name.to_string();
+            Ok(harness_api::SessionSummary::new(meta, true))
         }
 
         async fn resume_session(
@@ -1609,6 +1648,7 @@ mod tests {
             harness_api::SessionMeta {
                 version: 1,
                 id: id.into(),
+                name: String::new(),
                 title: title.into(),
                 workspace: std::path::PathBuf::from(workspace),
                 created_at: updated_at,
@@ -3794,6 +3834,50 @@ mod tests {
             "the runtime's absence is reported: {:?}",
             app.error
         );
+    }
+
+    #[tokio::test]
+    async fn the_prompt_edge_shows_a_name_never_a_session_id() {
+        // An unnamed session shows nothing: an id is a directory, not a name.
+        let runtime = MockRuntime::new(snapshot_with(true));
+        *runtime.session_name.lock().unwrap() = None;
+        let mut app = bootstrap(runtime.as_ref());
+        let plain = render_ascii(&mut app, 100, 30);
+        let edge = plain
+            .lines()
+            .find(|row| row.contains(" Idle "))
+            .expect("the status rides the prompt edge");
+        assert!(
+            !edge.contains("session-"),
+            "an unnamed session puts no id on the edge: {edge:?}"
+        );
+
+        // A name the runtime reports is what the edge shows.
+        *runtime.session_name.lock().unwrap() = Some("resume picker session ids".into());
+        app.session_name = runtime.session_name();
+        let named = render_ascii(&mut app, 100, 30);
+        let edge = named
+            .lines()
+            .find(|row| row.contains(" Idle "))
+            .expect("the status rides the prompt edge");
+        assert!(
+            edge.contains("resume picker session ids"),
+            "the name ends the edge: {edge:?}"
+        );
+        assert!(
+            !edge.contains("session-"),
+            "and the id stays out of it: {edge:?}"
+        );
+
+        // A name wider than the edge is cut, not allowed to push the status out.
+        *runtime.session_name.lock().unwrap() = Some("a name that is far too long to fit".into());
+        app.session_name = runtime.session_name();
+        let narrow = render_ascii(&mut app, 40, 20);
+        let edge = narrow
+            .lines()
+            .find(|row| row.contains("Idle"))
+            .expect("the status survives");
+        assert!(edge.contains('…'), "an overlong name is cut: {edge:?}");
     }
 
     #[tokio::test]

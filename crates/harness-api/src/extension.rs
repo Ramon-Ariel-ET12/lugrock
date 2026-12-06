@@ -793,6 +793,27 @@ pub trait FrontendApi: crate::interaction::InteractionHost + CommandApi {
         None
     }
 
+    /// The name of the session this runtime currently holds, when one was set.
+    ///
+    /// A name is a decision somebody made; a session that nobody named answers
+    /// `None`, and an interface shows the transcript's title instead of an id.
+    fn session_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Names the current session, or clears the name with a blank string.
+    ///
+    /// The name is recorded in the session's metadata, so `/resume` shows it
+    /// without loading a transcript.
+    async fn rename_session(
+        &self,
+        _name: &str,
+    ) -> Result<crate::session::SessionSummary, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot rename a session".to_string(),
+        ))
+    }
+
     /// Resumes a persisted session in place.
     ///
     /// The runtime keeps the same process: it loads the transcript, moves the
@@ -935,10 +956,25 @@ pub trait CommandApi {
         ))
     }
 
+    /// The name of the session in force, when one was set.
+    fn command_session_name(&self) -> Option<String> {
+        None
+    }
+
     /// Starts a fresh session in the same workspace (`/clear`).
     async fn new_session(&self) -> Result<crate::session::SessionSummary, HarnessError> {
         Err(HarnessError::Message(
             "this frontend cannot start a new session".to_string(),
+        ))
+    }
+
+    /// Names the current session, or clears the name with a blank string.
+    async fn rename_session(
+        &self,
+        _name: &str,
+    ) -> Result<crate::session::SessionSummary, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot rename a session".to_string(),
         ))
     }
 

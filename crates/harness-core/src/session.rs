@@ -44,6 +44,9 @@ pub struct SessionFile {
     pub version: u32,
     /// Session id.
     pub id: String,
+    /// Name the agent or the user gave the session, when one was given.
+    #[serde(default)]
+    pub name: String,
     /// Short title: the first user message, single line, clamped.
     #[serde(default)]
     pub title: String,
@@ -82,6 +85,7 @@ impl SessionFile {
         Self {
             version: SESSION_FILE_VERSION,
             id: id.into(),
+            name: String::new(),
             title,
             workspace: PathBuf::new(),
             created_at: 0,
@@ -99,6 +103,7 @@ impl SessionFile {
         SessionMeta {
             version: SESSION_META_VERSION,
             id: self.id.clone(),
+            name: self.name.clone(),
             title: if self.title.is_empty() {
                 title_of(&self.messages)
             } else {
@@ -174,6 +179,11 @@ impl SessionStore {
             if meta.workspace.as_os_str().is_empty() {
                 meta.workspace = existing.workspace;
             }
+            // A save that carries no name is not a rename back to nothing: the
+            // caller writing the transcript has no opinion about the name.
+            if meta.name.is_empty() {
+                meta.name = existing.name;
+            }
             meta.active = existing.active;
         }
         if meta.created_at == 0 {
@@ -188,6 +198,24 @@ impl SessionStore {
     /// Reads one session's metadata.
     pub fn meta(&self, id: &str) -> Result<Option<SessionMeta>, String> {
         Self::read_json::<SessionMeta>(&self.dir(id).join(META_FILE), "metadata")
+    }
+
+    /// Renames one session, transcript untouched.
+    ///
+    /// The name lives in `meta.json` only, so renaming a session costs one small
+    /// write instead of rewriting a transcript that can be megabytes. A blank
+    /// name clears it: the session then shows its title again.
+    pub fn rename(&self, id: &str, name: &str) -> Result<SessionMeta, String> {
+        let mut meta = self
+            .meta(id)?
+            .ok_or_else(|| format!("no session `{id}` in {}", self.root.display()))?;
+        meta.name = harness_api::clamp_title(name.trim());
+        meta.updated_at = harness_api::now_millis();
+        write_atomic(
+            &self.dir(id).join(META_FILE),
+            &serde_json::to_vec(&meta).map_err(|error| error.to_string())?,
+        )?;
+        Ok(meta)
     }
 
     /// Every session, newest activity first.
@@ -491,6 +519,49 @@ mod tests {
         assert_eq!(meta.title, "fix the parser");
         assert_eq!(meta.messages, 2);
         assert_eq!(meta.workspace, PathBuf::from("/tmp/project"));
+    }
+
+    #[test]
+    fn a_name_is_renamed_without_rewriting_the_transcript() {
+        let store = store("rename");
+        let file = SessionFile::new("s1", vec![user("fix the parser")], None, None, None);
+        store.save(&file).expect("save");
+        let transcript = std::fs::read(store.dir("s1").join(SESSION_FILE)).expect("read");
+
+        let meta = store.rename("s1", "  resume picker  ").expect("rename");
+        assert_eq!(meta.name, "resume picker", "the name is trimmed");
+        assert_eq!(meta.title, "fix the parser", "the title is untouched");
+        assert_eq!(
+            std::fs::read(store.dir("s1").join(SESSION_FILE)).expect("read"),
+            transcript,
+            "renaming a session never rewrites its transcript"
+        );
+        assert_eq!(
+            store.meta("s1").expect("meta").expect("exists").name,
+            "resume picker"
+        );
+
+        // A transcript save that carries no name keeps the one on record: the
+        // writer of a turn has no opinion about what the session is called.
+        store.save(&file).expect("save again");
+        assert_eq!(
+            store.meta("s1").expect("meta").expect("exists").name,
+            "resume picker"
+        );
+
+        // A blank name clears it, so the session shows its title again.
+        let meta = store.rename("s1", "  ").expect("clear");
+        assert!(meta.name.is_empty());
+        assert!(store.rename("missing", "x").is_err());
+    }
+
+    #[test]
+    fn a_name_is_clamped_like_a_title() {
+        let store = store("rename-clamp");
+        store.create("s1", PathBuf::from("/tmp")).expect("create");
+        let meta = store.rename("s1", &"word ".repeat(40)).expect("rename");
+        assert!(meta.name.ends_with('…'), "{}", meta.name);
+        assert!(meta.name.chars().count() <= MAX_TITLE_CHARS + 1);
     }
 
     #[test]

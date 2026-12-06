@@ -223,6 +223,15 @@ impl Completion {
 /// longer summarizes instead of dumping.
 pub const MAX_NOTICES: usize = 24;
 
+/// How long a notice stays on screen before it expires.
+///
+/// A notice is an acknowledgment, not conversation: without an expiry the
+/// transcript accumulates one line per command and the conversation underneath
+/// them never gets the space back. Ten seconds is long enough to read a row or
+/// two and short enough that the next prompt is not pushed around by a `/reload`
+/// from five minutes ago.
+pub const DEFAULT_NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Lines one mouse-wheel notch moves, matching what terminals usually scroll.
 pub const WHEEL_LINES: usize = 3;
 
@@ -464,6 +473,24 @@ pub struct AppState {
     /// Kept so a switch (`/clear`, `/resume`, Ctrl+S) is noticed once, when it
     /// happens, instead of being inferred from a transcript that shrank.
     pub session: Option<String>,
+    /// The name the runtime reports for that session, when it has one.
+    ///
+    /// A name, not an id: the edge shows this or nothing. Read from the runtime
+    /// on every sync, so `/rename` and the model's own `session_name` call both
+    /// reach it without the interface knowing which one happened.
+    pub session_name: Option<String>,
+    /// How long a notice stays on screen.
+    ///
+    /// A notice reports a past event (`/reload` finished, a session was
+    /// started). It is not conversation, so it must not accumulate: after this
+    /// long it is gone, and the transcript is what is left.
+    pub notice_ttl: std::time::Duration,
+    /// When each notice was recorded, so it can expire on its own.
+    notice_ages: Vec<Instant>,
+    /// When the current error was recorded, so it can expire too.
+    error_since: Option<Instant>,
+    /// Width of the last drawn frame, for captions that must fit the window.
+    pub width: usize,
 }
 
 impl AppState {
@@ -547,6 +574,11 @@ impl AppState {
             transcript: TranscriptCache::default(),
             last_press: None,
             session: None,
+            session_name: None,
+            notice_ttl: DEFAULT_NOTICE_TTL,
+            notice_ages: Vec::new(),
+            error_since: None,
+            width: 80,
         };
         // A resumed session starts with the prompts it already sent.
         state.seed_history(&state.snapshot.clone());
@@ -639,8 +671,10 @@ impl AppState {
         self.history_draft.clear();
         self.history_seen = 0;
         self.notices.clear();
+        self.notice_ages.clear();
         self.notice_revision = self.notice_revision.wrapping_add(1);
         self.error = None;
+        self.error_since = None;
         self.scroll_back = 0;
         self.completion = None;
     }
@@ -713,6 +747,9 @@ impl AppState {
     /// Records a rejected command.
     pub fn record_error(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
+        // A failure is not an acknowledgment and does not expire with the
+        // notices: it stays until the next command replaces it.
+        self.error_since = Some(Instant::now());
         self.scroll_back = 0;
     }
 
@@ -720,13 +757,55 @@ impl AppState {
     pub fn record_notice(&mut self, notice: impl Into<String>) {
         self.error = None;
         self.notices.push(notice.into());
+        self.notice_ages.push(Instant::now());
         self.notice_revision = self.notice_revision.wrapping_add(1);
         // Keep the transcript readable without cutting a listing in half:
         // `/skills` alone can produce a dozen lines.
         if self.notices.len() > MAX_NOTICES {
             self.notices.remove(0);
+            self.notice_ages.remove(0);
         }
         self.scroll_back = 0;
+    }
+
+    /// Drops the notices that have outlived [`AppState::notice_ttl`].
+    ///
+    /// Called on every tick, so a notice disappears on its own instead of
+    /// waiting for the next command to push it. The run's elapsed counter is the
+    /// clock: a frontend with no run also has no ticks of its own, which is
+    /// exactly when nothing is being acknowledged.
+    pub fn expire_notices(&mut self) {
+        if self.notices.is_empty() {
+            return;
+        }
+        let ttl = self.notice_ttl;
+        let before = self.notices.len();
+        let mut kept = Vec::with_capacity(before);
+        let mut kept_ages = Vec::with_capacity(before);
+        for (notice, age) in self.notices.drain(..).zip(self.notice_ages.drain(..)) {
+            // Wall clock, not the run's elapsed counter: naming a session happens
+            // during a run, and the counter does not move with the answer.
+            if age.elapsed() < ttl {
+                kept.push(notice);
+                kept_ages.push(age);
+            }
+        }
+        self.notices = kept;
+        self.notice_ages = kept_ages;
+        if self.notices.len() != before {
+            self.notice_revision = self.notice_revision.wrapping_add(1);
+        }
+    }
+
+    /// Drops the recorded error once it has been on screen for the notice window.
+    pub fn expire_error(&mut self) {
+        let Some(since) = self.error_since else {
+            return;
+        };
+        if since.elapsed() >= self.notice_ttl {
+            self.error = None;
+            self.error_since = None;
+        }
     }
 
     /// Records several informational lines, keeping the newest ones.
@@ -1540,6 +1619,62 @@ mod tests {
         }
         assert_eq!(app.notices.len(), MAX_NOTICES);
         assert_eq!(app.notices.last().map(String::as_str), Some("notice 39"));
+    }
+
+    #[test]
+    fn a_notice_expires_on_its_own_and_a_failure_keeps_its_own_clock() {
+        let mut app = state();
+        // A zero window makes the expiry deterministic without sleeping: the
+        // clock is the interface's, and nothing about it is wall-clock dependent
+        // beyond "it moves".
+        app.notice_ttl = std::time::Duration::ZERO;
+        app.record_notice("started `session-c1e02`");
+        app.record_error("broken");
+        assert_eq!(app.notices.len(), 1);
+        assert!(app.error.is_some());
+
+        app.expire_notices();
+        assert!(
+            app.notices.is_empty(),
+            "an acknowledgment is not conversation: it goes away"
+        );
+        // The error shares the window, so it goes with it.
+        app.expire_error();
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn a_notice_inside_its_window_stays() {
+        let mut app = state();
+        app.notice_ttl = std::time::Duration::from_secs(60);
+        app.record_notice("started `session-c1e02`");
+        app.expire_notices();
+        assert_eq!(app.notices, vec!["started `session-c1e02`"]);
+    }
+
+    #[test]
+    fn a_notice_ages_out_one_line_at_a_time() {
+        let mut app = state();
+        app.notice_ttl = std::time::Duration::from_millis(30);
+        app.record_notice("old");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        app.record_notice("new");
+        app.expire_notices();
+        assert_eq!(app.notices, vec!["new"], "the older line went, not both");
+    }
+
+    #[test]
+    fn a_session_switch_drops_the_notice_ages_with_the_notices() {
+        let mut app = state();
+        app.record_notice("old session's line");
+        app.adopt_session(Some("session-1a2b".into()));
+        assert!(app.notices.is_empty());
+        // A record after the switch is not compared against the old ages: the
+        // vectors stay the same length, or the zip would misalign them.
+        app.record_notice("new session's line");
+        app.notice_ttl = std::time::Duration::ZERO;
+        app.expire_notices();
+        assert!(app.notices.is_empty());
     }
 
     #[test]

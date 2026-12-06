@@ -13,7 +13,7 @@ turns persistence off). Each session gets a directory named after its id:
 
 ```text
 <sessions dir>/<id>/session.json   full transcript, compaction checkpoint, model
-<sessions dir>/<id>/meta.json      small record: title, workspace, times, count, holder
+<sessions dir>/<id>/meta.json      small record: name, title, workspace, times, count, holder
 ```
 
 - `session.json` is written atomically (temporary file, fsync, rename): a crash
@@ -27,6 +27,36 @@ turns persistence off). Each session gets a directory named after its id:
 A session is written at the end of its first turn: an empty harness does not
 create a row. The title is the first user message, one line, at most 80
 characters.
+
+### A session's name is not its id
+
+The id (`session-<8 hex>`) is where the transcript is stored, and it is what
+providers receive. It is never shown: nobody looks for a conversation called
+`session-2082207c`.
+
+What a session is *called* is a separate record in `meta.json`:
+
+| Field | What it is | Who writes it |
+|---|---|---|
+| `name` | the session's name, three to six words | the `session_name` tool, or `/rename` |
+| `title` | the first user message, one line, clamped to 80 characters | the runtime, on every save |
+| `id` | the directory name, and the provider cache key | the runtime, once |
+
+`SessionSummary::label()` is the rule every reader uses: the **name**, else the
+**title**, else the **id**. The prompt edge, the selector rows and
+`--list-sessions` all go through it, so an unnamed session shows what was asked
+rather than where it is kept.
+
+The name is set by the model, early: the `session_name` tool carries a prompt
+section that tells it to name the work once the subject is clear, in three to
+six lowercase words, and to leave an existing name alone. The tool exists only
+when the harness has a session store — a tool that always fails is worse than no
+tool — and it works against the store directly, so it can name a session created
+before the first turn (the save that turn performs keeps the name, because a save
+carrying no name never clears one).
+
+`/rename <words>` sets the same field by hand, and `/rename` alone reports it.
+Renaming rewrites `meta.json` only: a name never costs a transcript write.
 
 ### Concurrent use
 
@@ -80,15 +110,24 @@ still gets it:
   the compaction checkpoint dropped, both queues cleared, the error and the
   stream state reset. The model, the reasoning level, the mode, the tools and the
   workspace stay — they describe the environment, not the turn;
-* the interface follows: the prompt edge names the new session, the prompt
-  history is emptied with it (it belongs to the session that sent it), notices of
-  the previous session are dropped, and the transcript falls back to the landing
-  panel;
+* the interface follows: the prompt edge drops the old name, the prompt history
+  is emptied with it (it belongs to the session that sent it), notices of the
+  previous session are dropped, and the transcript falls back to the landing
+  panel. The new session has no name yet — the model names it on its first
+  reply;
 * `/resume` (or `Ctrl+S`) still lists the session that was left, and resuming it
   brings its transcript and its own history back.
 
 It is refused while a run is active (`AlreadyRunning`): a session is never reset
 under a turn that is still writing to it.
+
+## Renaming: `/rename`
+
+`/rename <words>` names the session in force, `/rename` with no argument reports
+the name, and a blank name clears it so the title shows again. The command asks
+the runtime (`CommandApi::rename_session`), which writes `meta.json` — the same
+record the model's tool writes, so both routes end in the same place and neither
+needs the other to know it exists.
 
 ## What a session remembers
 
@@ -186,7 +225,8 @@ workspace no longer exists is disabled with that reason.
 ## Limits
 
 - The list shows the newest 200 sessions; there is no pagination.
-- A session's title is its first user message; there is no rename.
+- A session's title is its first user message and is never edited; the name is
+  the field to change, and `/rename` changes it.
 - The session's scratch directory (the `0700` temporary workspace tools are told
   about) belongs to the *process*, not the session: resuming another workspace
   keeps the scratch directory the process started with. Scratch files are not

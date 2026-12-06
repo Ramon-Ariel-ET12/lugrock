@@ -18,6 +18,7 @@ mod policy;
 mod queue;
 mod registry;
 pub mod session;
+pub mod session_name;
 pub mod skills;
 mod state;
 mod tools;
@@ -42,6 +43,7 @@ pub use session::{
     SessionFile, SessionStore, claim as claim_session, held_by_another, is_active,
     release as release_session,
 };
+pub use session_name::{SESSION_NAME_TOOL_NAME, SessionNameTool, SessionNamer};
 pub use skills::{
     ChainedBeforeToolCall, SKILL_TOOL_NAME, SkillCaller, SkillConfig, SkillRuntime, SkillTool,
     SkillToolGuard,

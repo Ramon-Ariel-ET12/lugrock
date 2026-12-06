@@ -52,6 +52,70 @@ async fn a_command_runs_with_the_narrow_command_surface() {
     }
 }
 
+/// `/rename` reports, sets and clears the session's name through the same record
+/// the model's tool writes.
+#[tokio::test]
+async fn rename_reports_sets_and_clears_the_session_name() {
+    let root = std::env::temp_dir().join(format!(
+        "harness-rename-command-{}",
+        harness_api::now_millis()
+    ));
+    let root_for_config = root.clone();
+    let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
+    let harness = Harness::builder(HarnessConfig {
+        session_dir: Some(root_for_config),
+        session_id: Some("rename-me".into()),
+        ..HarnessConfig::default()
+    })
+    .extension(MockProviderExtension::new(provider))
+    .build()
+    .await
+    .expect("harness builds");
+
+    // Nothing named yet: the command says so instead of reporting an id.
+    let outcome = harness
+        .handle()
+        .run_command("rename", "")
+        .await
+        .expect("runs");
+    let text = outcome.notices.join("\n");
+    assert!(text.contains("no name yet"), "{text}");
+
+    let outcome = harness
+        .handle()
+        .run_command("rename", "session naming")
+        .await
+        .expect("runs");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let text = outcome.notices.join("\n");
+    assert!(text.contains("session naming"), "{text}");
+    assert_eq!(
+        harness.handle().session_name().as_deref(),
+        Some("session naming")
+    );
+
+    // Reported back, then cleared with a blank name (the alias is the same one).
+    let outcome = harness
+        .handle()
+        .run_command("rename", "")
+        .await
+        .expect("runs");
+    assert!(
+        outcome.notices.join("\n").contains("session naming"),
+        "{:?}",
+        outcome.notices
+    );
+    harness
+        .handle()
+        .rename_session("")
+        .await
+        .expect("clear the name");
+    assert_eq!(harness.handle().session_name(), None);
+
+    harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[tokio::test]
 async fn the_harness_registers_its_commands_for_every_frontend() {
     let (harness, _) = harness().await;
@@ -60,7 +124,7 @@ async fn the_harness_registers_its_commands_for_every_frontend() {
     assert_eq!(
         registered,
         vec![
-            "clear", "compact", "context", "quit", "reload", "skills", "tools"
+            "clear", "compact", "context", "quit", "reload", "rename", "skills", "tools"
         ]
     );
 
