@@ -263,7 +263,7 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   828 passed, 0 failed
+cargo test --workspace                                   829 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
@@ -272,7 +272,7 @@ binary): `harness-api` 72, `harness-core` 251 (59 unit + 192 integration),
 `provider-protocols` 32 (22 unit + 10 transport over wiremock),
 `command-code-provider-no-official` 79 (43 unit + 5 cross-protocol equivalence +
 30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 230, `own-harness` 43 (30 + 3 environment
+real-Landlock integration), `agent-tui` 231, `own-harness` 43 (30 + 3 environment
 source + 10 end-to-end through the real runtime and the `bash` tool registered by
 guardrails).
 
@@ -280,7 +280,7 @@ guardrails).
 
 ```text
 cargo test -p harness-core --test sessions             19 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                230 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
+cargo test -p agent-tui                                231 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
 ./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 
@@ -349,7 +349,7 @@ no unsafe code                      clean
 ```text
 cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
 cargo test -p harness-api --lib                        72 passed, including the interaction contract
-cargo test -p agent-tui                                230 passed (queue, block layout, keys, selector)
+cargo test -p agent-tui                                231 passed (queue, block layout, keys, selector)
 ```
 
 An interaction is a request the *runtime* makes and *a frontend* answers: one

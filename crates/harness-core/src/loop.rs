@@ -70,6 +70,8 @@ struct RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        // This runs on the unwind path too, so `finish_run` must never panic:
+        // its `save_session` failure is logged, not unwrapped.
         self.agent.finish_run();
     }
 }

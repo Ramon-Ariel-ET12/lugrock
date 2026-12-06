@@ -849,14 +849,17 @@ impl AppState {
             Action::Escape => {
                 if self.is_running() {
                     Outcome::Abort
+                } else if self.completion.is_some() {
+                    // Closing a menu is not a first press of the chord: otherwise
+                    // one Esc to dismiss the list and a second to open the picker
+                    // would be the pair, and the user never asked for sessions.
+                    self.completion = None;
+                    self.last_press = None;
+                    Outcome::None
                 } else if self.repeated(Press::Escape) {
                     Outcome::OpenSessions
                 } else {
-                    if self.completion.is_some() {
-                        self.completion = None;
-                    } else {
-                        self.record_notice("press Esc again to open the session picker");
-                    }
+                    self.record_notice("press Esc again to open the session picker");
                     Outcome::None
                 }
             }
@@ -1342,6 +1345,24 @@ mod tests {
             app.apply(&Action::Escape),
             Outcome::None,
             "a press after the window is a first press again"
+        );
+    }
+
+    /// Closing an open menu with Esc must not arm the chord: the next Esc is a
+    /// first press, not the second half of "open sessions".
+    #[test]
+    fn escape_closing_a_menu_does_not_arm_the_picker() {
+        let mut app = idle_app();
+        app.commands = vec![harness_api::CommandDescriptor::new("help", "help")];
+        app.input.set("/he");
+        app.refresh_completion();
+        assert!(app.completion.is_some(), "a menu is open");
+        assert_eq!(app.apply(&Action::Escape), Outcome::None);
+        assert!(app.completion.is_none(), "the menu closed");
+        assert_eq!(
+            app.apply(&Action::Escape),
+            Outcome::None,
+            "the next Esc is a first press, not the pair"
         );
     }
 
