@@ -70,6 +70,8 @@ pub struct TurnScript {
     pub hang: bool,
     /// Wait for cancellation before returning a stream, like a slow connect.
     pub slow_connect: bool,
+    /// Panic inside `stream()`, standing in for a bug in an extension's provider.
+    pub panic: bool,
 }
 
 impl Default for TurnScript {
@@ -83,6 +85,7 @@ impl Default for TurnScript {
             fail_with: None,
             hang: false,
             slow_connect: false,
+            panic: false,
         }
     }
 }
@@ -141,6 +144,15 @@ impl TurnScript {
     pub fn hanging() -> Self {
         Self {
             hang: true,
+            ..Self::default()
+        }
+    }
+
+    /// A provider that panics while the run is live.
+    #[must_use]
+    pub fn panicking() -> Self {
+        Self {
+            panic: true,
             ..Self::default()
         }
     }
@@ -270,6 +282,7 @@ impl Provider for MockProvider {
     ) -> Result<ProviderStream, ProviderError> {
         self.scripts_lock_requests().push(request.clone());
         let script = self.next_script();
+        assert!(!script.panic, "the scripted provider panicked on purpose");
         if script.slow_connect {
             cancel.cancelled().await;
             return Err(ProviderError::Cancelled);

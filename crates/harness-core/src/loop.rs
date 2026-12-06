@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use futures::FutureExt as _;
+
 use harness_api::{
     AgentEvent, AgentHooks, AgentSnapshot, AssistantMessage, CompactionCheckpoint,
     CompactionConfig, CompactionError, CompactionOutcome, CompactionReason, CompactionState,
@@ -18,7 +20,6 @@ use harness_api::{
     TurnContext, TurnDecision, estimate_tokens, is_context_overflow_text,
 };
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::event_bus::EventBus;
@@ -39,8 +40,6 @@ pub struct RuntimeSettings {
     pub tool_execution: harness_api::ToolExecutionMode,
     /// Output token cap sent to providers.
     pub max_output_tokens: Option<u32>,
-    /// Session id forwarded to providers for cache-aware backends.
-    pub session_id: Option<String>,
     /// Capacity of one subscriber's event channel.
     pub event_capacity: usize,
     /// Capacity of the replay journal.
@@ -52,7 +51,6 @@ impl Default for RuntimeSettings {
         Self {
             tool_execution: harness_api::ToolExecutionMode::Parallel,
             max_output_tokens: None,
-            session_id: None,
             event_capacity: 256,
             journal_capacity: 4096,
         }
@@ -63,7 +61,17 @@ impl Default for RuntimeSettings {
 struct ActiveRun {
     id: RunId,
     cancel: CancellationToken,
-    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Releases a run when its task ends, however it ends.
+struct RunGuard {
+    agent: Arc<Agent>,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.agent.finish_run();
+    }
 }
 
 impl std::fmt::Debug for ActiveRun {
@@ -145,6 +153,7 @@ impl Agent {
         extensions: Arc<ExtensionHost>,
         hooks: AgentHooks,
         settings: RuntimeSettings,
+        session_id: Option<String>,
         steering_mode: QueueMode,
         follow_up_mode: QueueMode,
         compaction: CompactionConfig,
@@ -155,7 +164,7 @@ impl Agent {
             bus,
             registry,
             hooks,
-            session_id: Mutex::new(settings.session_id.clone()),
+            session_id: Mutex::new(session_id),
             settings,
             steering: Mutex::new(PendingQueue::new(steering_mode)),
             follow_up: Mutex::new(PendingQueue::new(follow_up_mode)),
@@ -505,16 +514,17 @@ impl Agent {
 
         // Persist first: a compaction that cannot be written must not report
         // success, and the in-memory context stays on its previous checkpoint.
-        if let Some(store) = self
+        // The store is cloned out so no session guard spans the write, and the
+        // file carries the session in force — a compaction after `/new` or a
+        // resume must never write the transcript into the session just left.
+        let store = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
+            .clone();
+        if let Some(store) = store {
             let file = crate::session::SessionFile::new(
-                self.settings
-                    .session_id
-                    .clone()
+                self.current_session_id()
                     .unwrap_or_else(|| "session".to_string()),
                 (*messages).clone(),
                 Some(checkpoint.clone()),
@@ -1086,23 +1096,18 @@ impl Agent {
         let active = Arc::new(ActiveRun {
             id: run_id.clone(),
             cancel: cancel.clone(),
-            handle: Mutex::new(None),
         });
         *self
             .active
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active);
 
         let agent = Arc::clone(self);
         let task_id = run_id.clone();
         let task_cancel = cancel.clone();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             agent.run_lifecycle(messages, task_id, task_cancel).await;
         });
-        *active
-            .handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         Ok(run_id)
     }
 
@@ -1112,11 +1117,31 @@ impl Agent {
         run_id: RunId,
         cancel: CancellationToken,
     ) {
-        let result = self.run_messages(messages, &run_id, &cancel).await;
-        if let Err(error) = result {
-            self.handle_run_failure(&error, &run_id, &cancel).await;
+        // A panic anywhere in the loop must not leave the runtime believing a run
+        // is still live: the guard clears the active run, the streaming flag and
+        // the idle signal on every path, unwind included.
+        let _guard = RunGuard {
+            agent: Arc::clone(&self),
+        };
+        let result = std::panic::AssertUnwindSafe(self.run_messages(messages, &run_id, &cancel))
+            .catch_unwind()
+            .await;
+        match result {
+            // The loop reports its own failures through the run's end reason;
+            // `run_messages` only returns `Err` for a run that could not start.
+            Ok(Ok(_end)) => {}
+            Ok(Err(error)) => self.handle_run_failure(&error, &run_id, &cancel).await,
+            Err(panic) => {
+                let detail = crate::tools::panic_message(panic.as_ref());
+                tracing::error!(
+                    run = %run_id,
+                    panic = %detail,
+                    "the agent loop panicked; releasing the run"
+                );
+                let error = HarnessError::Message(format!("the agent loop panicked: {detail}"));
+                self.handle_run_failure(&error, &run_id, &cancel).await;
+            }
         }
-        self.finish_run();
     }
 
     fn finish_run(&self) {

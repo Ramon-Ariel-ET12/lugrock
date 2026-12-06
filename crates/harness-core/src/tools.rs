@@ -486,7 +486,8 @@ pub fn tool_result_message(finalized: &FinalizedToolCall) -> ToolResultMessage {
     }
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+/// Human-readable text of a caught panic, for a result the caller can report.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {

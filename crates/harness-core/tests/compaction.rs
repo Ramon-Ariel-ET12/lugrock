@@ -612,6 +612,85 @@ async fn a_checkpoint_is_persisted_and_restored() {
 }
 
 #[tokio::test]
+async fn a_compaction_after_a_new_session_writes_the_new_session() {
+    let dir = std::env::temp_dir().join(format!(
+        "harness-compaction-switch-{}-{}",
+        std::process::id(),
+        harness_api::now_millis()
+    ));
+    let scripts = vec![
+        TurnScript::text(&["first answer"]),
+        summary_script(),
+        TurnScript::text(&["second answer"]),
+        summary_script(),
+    ];
+    let harness = start_tiny(scripts, {
+        let dir = dir.clone();
+        move |config: &mut harness_core::HarnessConfig| {
+            config.compaction = manual_only();
+            config.session_dir = Some(dir.clone());
+            config.session_id = Some("original".to_string());
+        }
+    })
+    .await;
+    harness.prompt("first question").await;
+    harness.finish().await;
+    harness.handle.compact(None).await.expect("compacts");
+    harness.handle.save_session().await.expect("saves");
+    let store = harness_core::SessionStore::new(dir.clone());
+    let before = store.load("original").expect("loads").expect("exists");
+    let original_messages = before.messages.len();
+    let original_summary = before
+        .compaction
+        .as_ref()
+        .map(|checkpoint| checkpoint.summary.clone());
+
+    // Switching sessions must move where a compaction writes too: it is the same
+    // transcript store, and writing the new conversation into the old file is
+    // silent corruption of a session the user expects to resume.
+    let summary = harness.handle.new_session().await.expect("new session");
+    let fresh = summary.id().to_string();
+    assert_ne!(fresh, "original");
+    harness.prompt("second question").await;
+    harness.finish().await;
+    harness.handle.compact(None).await.expect("compacts");
+    harness.handle.save_session().await.expect("saves");
+
+    // Leaving a session rewrites its file (a new `updated_at`), so the assertion
+    // is on the content: the transcript and checkpoint are the ones it had, and
+    // the second compaction did not land there.
+    let after = store.load("original").expect("loads").expect("exists");
+    assert_eq!(
+        after.messages.len(),
+        original_messages,
+        "the session left behind keeps its own transcript"
+    );
+    assert_eq!(
+        after
+            .compaction
+            .as_ref()
+            .map(|checkpoint| checkpoint.summary.clone()),
+        original_summary,
+        "a compaction after a session switch must not touch the previous file"
+    );
+    assert!(
+        store
+            .dir("original")
+            .join("session.json")
+            .metadata()
+            .is_ok(),
+        "the file is still there"
+    );
+    let current = store.load(&fresh).expect("loads").expect("exists");
+    assert!(
+        current.compaction.is_some(),
+        "the new session carries its own checkpoint"
+    );
+    harness.harness.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_checkpoint_from_a_shorter_transcript_is_dropped_on_restore() {
     let dir = std::env::temp_dir().join(format!(
         "harness-compaction-stale-{}-{}",

@@ -200,11 +200,22 @@ impl HarnessBuilder {
             registrar.register_builtin_command(command.clone());
         }
         let cancel = CancellationToken::new();
+        // The session id is resolved once, here, and every later reader uses it:
+        // the execution context, the interaction hub, the store and the agent all
+        // name the same session. Deriving it twice let a fresh run log and claim
+        // an id while writing its transcript under another.
+        let session_id = self.config.session_id.clone().unwrap_or_else(|| {
+            format!(
+                "session-{}-{}",
+                std::process::id(),
+                harness_api::now_millis()
+            )
+        });
         // The interaction hub exists before any extension starts: a hook or a
         // command can ask for input as soon as it runs, and a frontend registered
         // later still finds the request waiting.
         let interactions = Arc::new(InteractionHub::new(
-            self.config.session_id.clone(),
+            Some(session_id.clone()),
             bus.clone(),
             cancel.clone(),
         ));
@@ -220,7 +231,6 @@ impl HarnessBuilder {
         let settings = RuntimeSettings {
             tool_execution: self.config.tool_execution,
             max_output_tokens: self.config.max_output_tokens,
-            session_id: self.config.session_id.clone(),
             event_capacity: self.config.event_capacity,
             journal_capacity: self.config.journal_capacity,
         };
@@ -239,13 +249,6 @@ impl HarnessBuilder {
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())),
         );
-        let session_id = self.config.session_id.clone().unwrap_or_else(|| {
-            format!(
-                "session-{}-{}",
-                std::process::id(),
-                harness_api::now_millis()
-            )
-        });
         let temp_root = self
             .config
             .temp_root
@@ -319,6 +322,7 @@ impl HarnessBuilder {
             extensions.clone(),
             hooks,
             settings,
+            Some(session_id.clone()),
             self.config.steering_mode,
             self.config.follow_up_mode,
             self.config.compaction.clone(),
@@ -326,11 +330,6 @@ impl HarnessBuilder {
         agent.set_skill_runtime(skills.clone());
         if let Some(root) = self.config.session_dir.clone() {
             let store = crate::session::SessionStore::new(root.clone());
-            let session_id = self
-                .config
-                .session_id
-                .clone()
-                .unwrap_or_else(|| "session".to_string());
             match store.load(&session_id) {
                 Ok(Some(file)) => {
                     let restored = agent.restore_session(&file);
