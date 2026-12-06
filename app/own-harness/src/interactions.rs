@@ -12,14 +12,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_api::{
     Command, CommandContext, CommandDescriptor, CommandOutcome, InteractionOption,
-    InteractionOrigin, InteractionOutcome, InteractionRequest, ModelId, NotesSpec, SelectSection,
-    SelectSpec, ThinkingLevel,
+    InteractionOrigin, InteractionOutcome, InteractionRequest, ModelId, NotesSpec, ProviderId,
+    SelectSection, SelectSpec, ThinkingLevel,
 };
 
 /// Every command this module contributes, in `/help` order.
 #[must_use]
 pub fn commands() -> Vec<Arc<dyn Command>> {
-    vec![Arc::new(ModelCommand), Arc::new(ModeCommand)]
+    vec![
+        Arc::new(ModelCommand),
+        Arc::new(ModeCommand),
+        Arc::new(LoginCommand),
+        Arc::new(LogoutCommand),
+    ]
 }
 
 /// `/model` — pick from the live catalog through the interaction API.
@@ -251,6 +256,177 @@ impl Command for ModeCommand {
     }
 }
 
+/// `/login` — choose a provider, choose a method, let the provider run it.
+///
+/// The command owns no provider knowledge: it lists the registered providers,
+/// asks the chosen one which methods it has, and hands the flow over. The
+/// runtime does the rest — routing the dialogs, verifying and storing the
+/// credential, and refreshing the catalog — so a second provider needs no change
+/// here.
+pub struct LoginCommand;
+
+#[async_trait]
+impl Command for LoginCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("login", "sign in to a model provider")
+            .with_argument_hint("")
+            .with_details(&[
+                "Opens a single-choice interaction over the registered providers.",
+                "The provider then runs its own flow: an API key, a browser sign-in, or a CLI that is already logged in.",
+                "The credential is stored in the configuration directory and reused on the next start.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let Some(api) = context.frontend.as_ref() else {
+            return CommandOutcome::error("this command needs the frontend interface");
+        };
+        let providers = api.providers();
+        if providers.is_empty() {
+            return CommandOutcome::error("no provider is registered");
+        }
+        let mut options = Vec::new();
+        for provider in &providers {
+            let methods = api.auth_methods(&provider.id);
+            if methods.is_empty() {
+                continue;
+            }
+            let kinds = methods
+                .iter()
+                .map(|method| method.kind.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            options.push(
+                InteractionOption::new(provider.id.to_string(), provider.display_name.clone())
+                    .described(kinds),
+            );
+        }
+        if options.is_empty() {
+            return CommandOutcome::error(
+                "no provider offers a login; set the credential in the environment instead",
+            );
+        }
+        // The provider is always chosen, even when there is only one: the
+        // picker is where the user sees what is available, and it reads the same
+        // whether this build ships one provider or five.
+        let provider = {
+            let request = InteractionRequest::select_one(
+                InteractionOrigin::new("/login"),
+                "Sign in to a provider",
+                SelectSpec::one(options),
+            )
+            .with_description("Which provider do you want to sign in to?");
+            let outcome = match api
+                .request_interaction(request, context.cancel.clone())
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return CommandOutcome::error(format!("/login: {error}")),
+            };
+            let Some(selected) = outcome.selected() else {
+                return cancelled(&outcome);
+            };
+            ProviderId::new(selected.to_string())
+        };
+
+        // The provider decides what its methods are called and what they do; this
+        // only lays them out. A method that is the only one is not worth a
+        // question, so it runs directly.
+        let methods = api.auth_methods(&provider);
+        let method = if methods.len() == 1 {
+            methods[0].id.clone()
+        } else {
+            let options = methods
+                .iter()
+                .map(|method| {
+                    InteractionOption::new(method.id.clone(), method.label.clone())
+                        .described(method.description.clone().unwrap_or_default())
+                })
+                .collect::<Vec<_>>();
+            let request = InteractionRequest::select_one(
+                InteractionOrigin::new("/login"),
+                format!("Sign in to {provider}"),
+                SelectSpec::one(options),
+            )
+            .with_description("How do you want to sign in?");
+            let outcome = match api
+                .request_interaction(request, context.cancel.clone())
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => return CommandOutcome::error(format!("/login: {error}")),
+            };
+            let Some(selected) = outcome.selected() else {
+                return cancelled(&outcome);
+            };
+            selected.to_string()
+        };
+
+        match api.log_in(&provider, &method).await {
+            Ok(report) => {
+                let model = api
+                    .command_snapshot()
+                    .model
+                    .map(|model| format!(" · model {}", model.display_name));
+                CommandOutcome::notice(format!("{}{}", report.summary, model.unwrap_or_default()))
+            }
+            Err(error) => CommandOutcome::error(format!("/login: {error}")),
+        }
+    }
+}
+
+/// `/logout` — forget a stored credential so the next start signs in again.
+pub struct LogoutCommand;
+
+#[async_trait]
+impl Command for LogoutCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("logout", "forget a provider credential")
+            .with_argument_hint("")
+            .with_details(&[
+                "Removes the credential `/login` stored for one provider.",
+                "A credential that comes from the environment is unaffected: this only clears the file.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let Some(api) = context.frontend.as_ref() else {
+            return CommandOutcome::error("this command needs the frontend interface");
+        };
+        let providers = api.providers();
+        if providers.is_empty() {
+            return CommandOutcome::error("no provider is registered");
+        }
+        let options = providers
+            .iter()
+            .map(|provider| {
+                InteractionOption::new(provider.id.to_string(), provider.display_name.clone())
+            })
+            .collect::<Vec<_>>();
+        let request = InteractionRequest::select_one(
+            InteractionOrigin::new("/logout"),
+            "Sign out of a provider",
+            SelectSpec::one(options),
+        )
+        .with_description("The stored credential is deleted; the environment is untouched.");
+        let outcome = match api
+            .request_interaction(request, context.cancel.clone())
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => return CommandOutcome::error(format!("/logout: {error}")),
+        };
+        let Some(selected) = outcome.selected() else {
+            return cancelled(&outcome);
+        };
+        let provider = ProviderId::new(selected.to_string());
+        match api.log_out(&provider).await {
+            Ok(()) => CommandOutcome::notice(format!("signed out of {provider}")),
+            Err(error) => CommandOutcome::error(format!("/logout: {error}")),
+        }
+    }
+}
+
 fn cancelled(outcome: &InteractionOutcome) -> CommandOutcome {
     match outcome.cancellation() {
         Some(reason) => CommandOutcome::notice(format!("interaction cancelled ({reason})")),
@@ -299,19 +475,45 @@ mod tests {
             .iter()
             .map(|command| command.descriptor())
             .collect::<Vec<_>>();
-        assert_eq!(descriptors.len(), 2);
-        assert_eq!(descriptors[0].name, "model");
-        assert_eq!(descriptors[1].name, "mode");
+        let names = descriptors
+            .iter()
+            .map(|descriptor| descriptor.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["model", "mode", "login", "logout"]);
         for descriptor in &descriptors {
             assert!(
-                descriptor
-                    .details
-                    .iter()
-                    .any(|line| line.contains("single-choice") || line.contains("Shift+Tab")),
-                "`/{}` explains itself: {:?}",
+                !descriptor.summary.is_empty(),
+                "`/{}` has a description",
+                descriptor.name
+            );
+            assert!(
+                !descriptor.details.is_empty(),
+                "`/{}` explains itself in /help: {:?}",
                 descriptor.name,
                 descriptor.details
             );
+        }
+        // Provider knowledge stays out of this layer: the login command names no
+        // vendor and no variable, because the provider supplies both.
+        let login = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == "login")
+            .expect("login");
+        let text = format!(
+            "{}\n{}\n{}",
+            login.summary,
+            login.details.join("\n"),
+            login.argument_hint.clone().unwrap_or_default()
+        )
+        .to_lowercase();
+        for vendor in [
+            "command code",
+            "commandcode",
+            "cmd_api_key",
+            "anthropic",
+            "openai",
+        ] {
+            assert!(!text.contains(vendor), "`/login` mentions {vendor}: {text}");
         }
     }
 

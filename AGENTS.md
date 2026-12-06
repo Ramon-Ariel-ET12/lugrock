@@ -38,6 +38,12 @@ install, inspect, then `/skills remove`.
   `register_frontend`, `register_tool`, `register_capability`), never by editing
   the loop.
 - Unavailable is not zero: cost, credits and cache-write usage are `Option`s.
+- A credential is not a startup requirement: a provider without one must still
+  **initialize** and report itself through `readiness()`. Refusing to build leaves
+  the user with no interface in which to run `/login`. `/login` names no
+  provider: it lists the registered ones, asks for their `auth_methods()`, and the
+  provider runs the flow. A secret never reaches the transcript and is never
+  printed (`Credential` has a redacted `Debug`).
 - A protocol decoder implements `provider-protocols::wire::Format` and calls
   `wire::drive`; it does not write the frame loop. A new protocol adds its
   vocabulary and its request body, and `tests/equivalence.rs` asserts it decodes
@@ -68,5 +74,6 @@ asserts on dumped screens, and kills only its own session.
 
 ## Docs
 
-Keep `README.md` and `docs/` (architecture, extensions, testing, limitations,
-report, pi-mapping) in step with the code: counts, tables and the E2E row list.
+Keep `README.md` and `docs/` (architecture, extensions, credentials, testing,
+limitations, report, pi-mapping) in step with the code: counts, tables and the
+E2E row list.

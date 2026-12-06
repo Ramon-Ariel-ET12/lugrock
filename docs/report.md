@@ -255,6 +255,8 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 | Maintainability | Boxes, rules and popup sizes were built four ways; three key tables; two advertised bindings did nothing | `layout::FrameGlyphs`/`box_row`/`popup_size`; one `KEY_TABLE`; `Esc`×2 and `Ctrl+C`×2 implemented, `Alt+C` via OSC 52 |
 | Gates | The boundary check missed dev-deps, target tables, `--all-features`, table-form manifests and case; `harness-api` inherited `tokio`'s `rt-multi-thread`/`process`/`signal` | the gate covers all of it and asserts `harness-api` enables `sync` only |
 | Tests | The Landlock suite skipped silently; the retry tests slept 4 s; four failure paths untested | `GUARDRAILS_REQUIRE_LANDLOCK=1`, a paused clock, and `tests/failure_paths.rs` |
+| Usability | The binary refused to start without `CMD_API_KEY`, so there was no interface in which to sign in | a credential is a sign-in state: the provider registers itself as unavailable, and `/login` supplies it |
+| Usability | The provider hard-coded one credential source (two env vars) | env → stored credential → the official CLI's auth file, with `/login`/`/logout` and a `CredentialStore` contract |
 
 ## 2. Verification
 
@@ -263,16 +265,16 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   829 passed, 0 failed
+cargo test --workspace                                   856 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 72, `harness-core` 251 (59 unit + 192 integration),
+binary): `harness-api` 75, `harness-core` 261 (59 unit + 202 integration),
 `provider-protocols` 32 (22 unit + 10 transport over wiremock),
-`command-code-provider-no-official` 79 (43 unit + 5 cross-protocol equivalence +
+`command-code-provider-no-official` 85 (49 unit + 5 cross-protocol equivalence +
 30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 231, `own-harness` 43 (30 + 3 environment
+real-Landlock integration), `agent-tui` 234, `own-harness` 48 (35 + 3 environment
 source + 10 end-to-end through the real runtime and the `bash` tool registered by
 guardrails).
 
@@ -280,7 +282,7 @@ guardrails).
 
 ```text
 cargo test -p harness-core --test sessions             19 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                231 passed (picker chrome, selector rows, Ctrl+S and /resume flow)
+cargo test -p agent-tui                                234 passed (picker chrome, selector rows, Ctrl+S and /resume flow, masked secret fields)
 ./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 

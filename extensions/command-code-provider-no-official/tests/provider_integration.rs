@@ -637,11 +637,14 @@ async fn catalog_failure_fails_initialization_with_an_actionable_message() {
 }
 
 #[tokio::test]
-async fn missing_api_key_is_a_configuration_error() {
+async fn a_missing_api_key_is_a_sign_in_state_not_a_configuration_error() {
+    // The app must come up without a key: refusing to start left the user with
+    // nothing to log in to.
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     map.insert("CMD_ZDR".into(), "1".into());
-    let error = Config::from_lookup(|key| map.get(key).cloned()).expect_err("no key");
-    assert!(error.to_string().contains("CMD_API_KEY"));
+    let config = Config::from_lookup(|key| map.get(key).cloned()).expect("config without a key");
+    assert_eq!(config.api_key, None);
+    assert!(config.zdr, "the rest of the configuration still applies");
 }
 
 #[tokio::test]
@@ -657,7 +660,7 @@ async fn env_lookup_reads_every_documented_variable() {
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .collect();
     let config = Config::from_lookup(|key| map.get(key).cloned()).expect("config");
-    assert_eq!(config.api_key, "k");
+    assert_eq!(config.api_key.as_deref(), Some("k"));
     assert!(config.zdr);
     assert_eq!(config.models_url, "https://example.test/models");
     assert_eq!(config.model.as_deref(), Some("recursive/flint-v1.0:free"));

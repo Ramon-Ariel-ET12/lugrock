@@ -286,4 +286,43 @@ pub trait Provider: Send + Sync {
     fn credits_capability(&self) -> CreditsCapability {
         CreditsCapability::Unavailable
     }
+
+    /// Ways a user can sign this provider in.
+    ///
+    /// Empty (the default) means the provider needs no account, or reads its
+    /// credential from the environment only. A non-empty list is what `/login`
+    /// offers: the runtime asks one method, the provider runs the flow, and the
+    /// resulting [`crate::auth::Credential`] is stored under this provider's id.
+    ///
+    /// Methods carry their own flow, so a browser redirect and a pasted token
+    /// are one code path in the runtime and one shape in an interface.
+    fn auth_methods(&self) -> Vec<crate::auth::AuthMethod> {
+        Vec::new()
+    }
+
+    /// Adopts a credential the store returned at startup.
+    ///
+    /// Called before the first request, and again after a login, so a provider
+    /// can swap its key without a rebuild. The default does nothing: a provider
+    /// that reads the environment has nothing to adopt.
+    fn set_credential(&self, _credential: crate::auth::Credential) {}
+
+    /// Whether this provider can serve requests right now.
+    ///
+    /// `None` means "the provider always answers": it either has a credential or
+    /// does not need one. `Some(reason)` reports a provider that is registered
+    /// but unusable — no key yet, an expired token — so the interface can say so
+    /// and offer `/login` instead of failing a request with a transport error.
+    fn readiness(&self) -> Option<String> {
+        None
+    }
+
+    /// Checks a credential before the runtime stores it.
+    ///
+    /// A login that produces a bad key should say so while the user is still in
+    /// the flow, not on the next request. `Err` is shown verbatim, so it must be
+    /// a sentence and must not contain the secret.
+    async fn verify_credential(&self, _credential: &crate::auth::Credential) -> Result<(), String> {
+        Ok(())
+    }
 }

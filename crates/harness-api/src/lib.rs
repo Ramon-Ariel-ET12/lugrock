@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod auth;
 mod catalog;
 mod commands;
 mod compaction;
@@ -36,6 +37,10 @@ mod thinking;
 mod tools;
 mod usage;
 
+pub use auth::{
+    AuthError, AuthFuture, AuthInteraction, AuthMethod, AuthMethodKind, Credential,
+    CredentialStore, LoginReport, supported_interaction_kinds,
+};
 pub use catalog::{
     CatalogRefreshReport, CatalogStatus, ModelCatalog, ModelCatalogQuery, ProviderCatalog,
     ProviderRefresh,

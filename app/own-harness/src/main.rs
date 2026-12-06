@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod credentials;
 mod designs;
 mod instructions;
 mod interactions;
@@ -18,7 +19,7 @@ use clap::Parser;
 use harness_api::{FrontendApi, ModelId, ThinkingLevel};
 use harness_core::{Harness, HarnessBuilder, HarnessConfig};
 
-/// Terminal agent harness with the Command Code provider and TUI extensions.
+/// Terminal agent harness: composes the provider, TUI and guardrails extensions.
 #[derive(Debug, Parser)]
 #[command(name = "own-harness", version, about)]
 // The flags are independent switches a CLI is expected to have; a state machine
@@ -316,16 +317,36 @@ async fn main() -> Result<()> {
         "context compaction"
     );
     let guardrails = guardrails_extension(&args, &working_dir, &config_dir);
-    let harness = compose(config, icons, design, instruction_names, guardrails)
-        .await
-        .context("the harness could not start")?;
+    let credentials = Arc::new(credentials::FileCredentialStore::open(&config_dir));
+    tracing::debug!(path = %credentials.path().display(), "provider credentials");
+    let harness = compose(
+        config,
+        icons,
+        design,
+        instruction_names,
+        guardrails,
+        credentials,
+    )
+    .await
+    .context("the harness could not start")?;
 
     if args.list_models {
         return list_models(&harness).await;
     }
-    select_model(&harness, args.model.as_deref()).await?;
+    // A pinned model is validated at once, but "no model yet" is not an error
+    // before the interface runs: signing in with `/login` is what produces the
+    // first one, and the interface has to open for that to be possible.
+    if let Some(requested) = args.model.as_deref() {
+        select_model(&harness, Some(requested)).await?;
+    }
 
     if args.no_tui {
+        if harness.snapshot().model.is_none() {
+            bail!(
+                "no model is selected: no provider offers one. \
+                 Run the interface and use /login to sign in, then /model to choose."
+            );
+        }
         let prompt = match args.prompt {
             Some(prompt) => prompt,
             None => read_stdin_prompt()?,
@@ -344,6 +365,7 @@ async fn compose(
     design: Option<Arc<dyn agent_tui::design::Design>>,
     instructions: Vec<String>,
     guardrails: Arc<guardrails::GuardrailsExtension>,
+    credentials: Arc<dyn harness_api::CredentialStore>,
 ) -> Result<Harness> {
     // Every tool result passes through redaction when the policy enables it: a
     // secret the static analysis did not predict still must not reach the model.
@@ -351,20 +373,24 @@ async fn compose(
     // This binary ships a security policy, so a policy that failed to load must
     // refuse tool calls instead of leaving the harness unguarded.
     config.require_tool_policy = true;
+    // Credentials survive a restart, and a login at run time lands here.
+    config.credential_store = Some(credentials);
     let builder: HarnessBuilder = Harness::builder(config);
 
-    // The provider extension reads its own environment (CMD_API_KEY, CMD_ZDR,
-    // CMD_MODELS_URL, CMD_MODEL and the paid-model opt-in).
+    // This is the composition layer: it is the one place that names the
+    // provider extension it ships. What it must not do is assume that extension
+    // is usable — a provider that cannot configure itself is a note, not a
+    // reason to refuse to open the interface, because `/login` and `/model` are
+    // the user's way to find out what is available and to fix it.
     let provider = match command_code_provider_no_official::CommandCodeExtension::from_env() {
-        Ok(extension) => extension,
+        Ok(extension) => Some(extension),
         Err(error) => {
-            // A provider that cannot be configured is still an extension failure:
-            // the harness must come up and report it instead of exiting silently.
-            tracing::error!(%error, "Command Code provider is not configured");
-            bail!(
-                "Command Code provider is not configured: {error}. \
-                 Set CMD_API_KEY (and optional CMD_MODEL/CMD_ZDR) or skip it."
+            tracing::error!(%error, "the provider extension is not configured");
+            eprintln!(
+                "a provider extension did not configure itself ({error}); \
+                 the interface still opens"
             );
+            None
         }
     };
 
@@ -377,8 +403,11 @@ async fn compose(
         ..agent_tui::TuiConfig::default()
     });
     let guardrails_policy = guardrails.clone();
+    let builder = match provider {
+        Some(provider) => builder.extension(provider),
+        None => builder,
+    };
     let harness = builder
-        .extension(provider)
         .extension(guardrails)
         .extension(frontend)
         .build()
@@ -435,7 +464,10 @@ fn guardrails_extension(
 async fn list_models(harness: &Harness) -> Result<()> {
     let mut models = harness.models().await;
     if models.is_empty() {
-        bail!("no provider registered a model");
+        bail!(
+            "no provider offers a model. \
+             Open the interface and run /login to sign in to one."
+        );
     }
     models.sort_by_key(|model| model.id.to_string());
     // The full provider-scoped id, because that is exactly what `--model` takes
@@ -465,8 +497,8 @@ async fn select_model(harness: &Harness, requested: Option<&str>) -> Result<()> 
     let Some(requested) = requested else {
         if harness.snapshot().model.is_none() {
             bail!(
-                "no model is selected: the provider registered none. \
-                 Check CMD_MODEL or the catalog."
+                "no model is selected: no provider offers one. \
+                 Open the interface and run /login to sign in, then /model to choose."
             );
         }
         return Ok(());

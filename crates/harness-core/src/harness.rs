@@ -88,6 +88,10 @@ pub struct HarnessConfig {
     /// Context compaction behaviour. Defaults to automatic compaction at 85% of
     /// the model's input limit.
     pub compaction: harness_api::CompactionConfig,
+    /// Where provider credentials are kept, when the composition layer has a
+    /// store. A provider that needs an account is unusable until `/login`
+    /// succeeds, and the store is what survives a restart.
+    pub credential_store: Option<Arc<dyn harness_api::CredentialStore>>,
     /// Directory sessions are persisted in. `None` keeps a run in memory only.
     ///
     /// The layout is `<dir>/<session id>/{session.json,meta.json}`; see
@@ -139,6 +143,7 @@ impl Default for HarnessConfig {
             commands: Vec::new(),
             extension_configs: BTreeMap::new(),
             compaction: harness_api::CompactionConfig::default(),
+            credential_store: None,
             session_dir: None,
             event_capacity: 256,
             journal_capacity: 4096,
@@ -382,6 +387,13 @@ impl HarnessBuilder {
         }
         agent.set_policy(policy);
 
+        // A stored credential is adopted before the catalog is fetched: a
+        // provider that was signed in on an earlier run must not answer its
+        // first request anonymously.
+        if let Some(credentials) = self.config.credential_store.clone() {
+            adopt_stored_credentials(&registry, &credentials).await;
+        }
+
         // Load every provider's catalog before the frontend sees it: a first
         // snapshot without models is indistinguishable from a provider that
         // offers none. Failures are per-provider and never block the build.
@@ -421,6 +433,7 @@ impl HarnessBuilder {
                 .session_dir
                 .clone()
                 .map(crate::session::SessionStore::new),
+            credentials: self.config.credential_store.clone(),
             workspace: Arc::new(workspace),
             require_tool_policy: self.config.require_tool_policy,
             commands,
@@ -723,6 +736,8 @@ struct Inner {
     context: RwLock<ExecutionContext>,
     /// Persisted sessions, when the composition layer configured a directory.
     store: Option<crate::session::SessionStore>,
+    /// Provider credentials, when the composition layer configured a store.
+    credentials: Option<Arc<dyn harness_api::CredentialStore>>,
     /// Keeps the session workspace alive for the harness's lifetime; its `Drop`
     /// removes the directory.
     workspace: Arc<SessionWorkspace>,
@@ -1174,6 +1189,185 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     Ok(report)
 }
 
+/// Gives every registered provider the credential the store holds for it.
+///
+/// Run before the first catalog fetch and again after a login, so a provider
+/// never answers anonymously out of an ordering accident.
+async fn adopt_stored_credentials(
+    registry: &Arc<ProviderRegistry>,
+    store: &Arc<dyn harness_api::CredentialStore>,
+) {
+    for metadata in registry.metadata() {
+        let Some(credential) = store.read(&metadata.id).await else {
+            continue;
+        };
+        let Some(provider) = registry.provider(metadata.id.as_str()) else {
+            continue;
+        };
+        tracing::debug!(provider = %metadata.id, "adopting the stored credential");
+        provider.set_credential(credential);
+    }
+}
+
+/// `/login`: runs one of a provider's methods and stores the result.
+///
+/// The flow belongs to the provider — it asks the questions, opens whatever it
+/// opens, and verifies what it got. The runtime only routes the interaction to
+/// an attached frontend, stores the credential and re-resolves the catalog, so
+/// the provider is usable in the same run it was signed in.
+async fn log_in(
+    inner: &Arc<Inner>,
+    provider_id: &harness_api::ProviderId,
+    method_id: &str,
+) -> Result<harness_api::LoginReport, HarnessError> {
+    let Some(provider) = inner.registry.provider(provider_id.as_str()) else {
+        return Err(HarnessError::NoProvider(provider_id.to_string()));
+    };
+    let store = inner.credentials.clone().ok_or_else(|| {
+        HarnessError::Message(
+            "no credential store is configured, so a login could not be saved".to_string(),
+        )
+    })?;
+    let methods = provider.auth_methods();
+    if methods.is_empty() {
+        return Err(HarnessError::Message(format!(
+            "{provider_id} declares no login method; it takes its credential from the environment"
+        )));
+    }
+    let method = methods
+        .into_iter()
+        .find(|method| method.id == method_id)
+        .ok_or_else(|| {
+            HarnessError::Message(format!("{provider_id} has no login method `{method_id}`"))
+        })?;
+    if inner.agent.is_running() {
+        return Err(HarnessError::AlreadyRunning);
+    }
+    // A login runs while the interface idles, but its own dialogs must be
+    // retired if the process shuts down mid-flow.
+    let cancel = inner.cancel.clone();
+    let support = inner.interaction_support();
+    let interaction = AuthRouter {
+        inner: Arc::downgrade(inner),
+        support,
+        cancel: cancel.clone(),
+    };
+    let credential = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(HarnessError::Message("the login was cancelled".to_string()));
+        }
+        result = (method.login)(Arc::new(interaction)) => result?,
+    };
+    if credential.provider != *provider_id {
+        return Err(HarnessError::Message(format!(
+            "the `{method_id}` flow returned a credential for `{}`, not `{provider_id}`",
+            credential.provider
+        )));
+    }
+    if let Err(reason) = provider.verify_credential(&credential).await {
+        return Err(HarnessError::Message(reason));
+    }
+    store
+        .write(credential.clone())
+        .await
+        .map_err(HarnessError::Message)?;
+    provider.set_credential(credential.clone());
+
+    // The credential usually unlocks the catalog. A refresh failure is not a
+    // login failure: the status panel shows it, and the next refresh retries.
+    if let Err(error) = inner.registry.refresh(Some(provider_id.as_str())).await {
+        tracing::warn!(provider = %provider_id, %error, "catalog refresh after login failed");
+    }
+    if inner.agent.snapshot().model.is_none()
+        && let Some(model) = inner.registry.default_model().await
+    {
+        inner.agent.set_model(model);
+    }
+    refresh_credits(inner).await;
+
+    let summary = match credential.label.as_deref() {
+        Some(label) => format!(
+            "signed in to {} ({label})",
+            provider.metadata().display_name
+        ),
+        None => format!("signed in to {}", provider.metadata().display_name),
+    };
+    tracing::info!(
+        provider = %provider_id,
+        method = %method_id,
+        "provider signed in"
+    );
+    Ok(harness_api::LoginReport {
+        provider: provider_id.clone(),
+        method: method_id.to_string(),
+        summary,
+    })
+}
+
+/// `/logout`: forgets a provider's stored credential.
+async fn log_out(
+    inner: &Arc<Inner>,
+    provider_id: &harness_api::ProviderId,
+) -> Result<(), HarnessError> {
+    let Some(store) = inner.credentials.clone() else {
+        return Err(HarnessError::Message(
+            "no credential store is configured".to_string(),
+        ));
+    };
+    if inner.registry.provider(provider_id.as_str()).is_none() {
+        return Err(HarnessError::NoProvider(provider_id.to_string()));
+    }
+    store
+        .delete(provider_id)
+        .await
+        .map_err(HarnessError::Message)?;
+    tracing::info!(provider = %provider_id, "provider signed out");
+    Ok(())
+}
+
+/// The interaction surface an auth flow receives.
+///
+/// It asks through the same hub a tool uses, so one frontend, one queue and one
+/// cancellation path cover pickers, prompts and login dialogs alike.
+struct AuthRouter {
+    inner: std::sync::Weak<Inner>,
+    support: InteractionSupport,
+    cancel: CancellationToken,
+}
+
+impl std::fmt::Debug for AuthRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRouter")
+            .field("attached", &self.inner.strong_count())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl harness_api::AuthInteraction for AuthRouter {
+    async fn ask(&self, request: InteractionRequest) -> Result<InteractionOutcome, HarnessError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(HarnessError::Interaction(
+                harness_api::InteractionError::NoFrontend {
+                    kind: request.kind(),
+                },
+            ));
+        };
+        inner
+            .interactions
+            .request(request, &self.support, &self.cancel)
+            .await
+    }
+
+    fn progress(&self, message: &str) {
+        // A login step is progress, not transcript: it is logged, and the
+        // interface shows its own dialog. Publishing it as a message would put
+        // "open this URL" in the conversation the model then reads.
+        tracing::info!(target: "harness::auth", "{message}");
+    }
+}
+
 async fn set_model(inner: &Arc<Inner>, id: ModelId) -> Result<ModelInfo, HarnessError> {
     let Some((_, model)) = inner.registry.find_model(&id).await else {
         return Err(HarnessError::UnknownModel(id));
@@ -1427,6 +1621,26 @@ impl harness_api::CommandApi for AgentHandle {
         scope: harness_api::InstallScope,
     ) -> Result<harness_api::RemoveReport, HarnessError> {
         FrontendApi::remove_skill(self, name, scope).await
+    }
+
+    fn auth_methods(&self, provider: &harness_api::ProviderId) -> Vec<harness_api::AuthMethod> {
+        self.inner
+            .registry
+            .provider(provider.as_str())
+            .map(|provider| provider.auth_methods())
+            .unwrap_or_default()
+    }
+
+    async fn log_in(
+        &self,
+        provider: &harness_api::ProviderId,
+        method: &str,
+    ) -> Result<harness_api::LoginReport, HarnessError> {
+        log_in(&self.inner, provider, method).await
+    }
+
+    async fn log_out(&self, provider: &harness_api::ProviderId) -> Result<(), HarnessError> {
+        log_out(&self.inner, provider).await
     }
 }
 

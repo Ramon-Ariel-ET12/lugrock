@@ -1,6 +1,6 @@
 # Testing
 
-829 tests, no API key required. Live validation is separate and explicit.
+856 tests, no API key required. Live validation is separate and explicit.
 
 Per-file counts are deliberately absent: they drift within a release and cost
 more to maintain than they inform. The totals per crate are measured with
@@ -161,9 +161,10 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/policy.rs` | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, a required policy refuses a call, and the session workspace: private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
 | `tests/policy_gateway.rs` | through the public API: an allow runs a tool once, a deny never executes and names its rule, an ask runs only after an approval, a session approval reaches the policy as such, a rejection and a dismissal are both refusals with different text, no interface fails closed, the sandbox spec reaches the tool, every call of a parallel batch is evaluated, an unknown tool is reported without consulting the policy, a required-but-missing policy refuses, and a run with no tool call never reaches the policy |
 | `tests/extension_host.rs` | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
+| `tests/credentials.rs` | a login runs the provider's flow, stores the result and hands it to the live provider; a rejected credential is not stored; an unknown method and a provider with no methods are refused with a usable message; a failing flow keeps the provider's own error; a stored credential is adopted before the first request; `/logout` forgets it; a missing store, a missing frontend and an empty transcript are each reported rather than guessed at |
 | `tests/zero_extensions.rs` | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` — composition (43)
+### `own-harness` — composition (48)
 
 | File | What it proves |
 |---|---|
@@ -171,12 +172,14 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/marketplace.rs` | `skills find` output is parsed into results (identifier, install count suffix, installs count, homepage), human lines produce nothing, the repository listing is parsed into name/description, the project install directory follows the CLI layout, a missing CLI is reported as `MissingTool` |
 | `src/skills.rs` | the ancestors of the working directory are searched project-first while the user and system roots come last, explicit `--skills-dir` entries win and duplicates are searched once |
 | `src/instructions.rs` | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
+| `src/credentials.rs` | a written credential round-trips through the file, deleting leaves the file readable and empty, the file is `0600` inside a `0700` directory, a corrupt file reads as empty and can be replaced, and `Debug` never prints a secret |
+| `src/interactions.rs` | `/model`, `/mode`, `/login` and `/logout` are registered in that order, every descriptor explains itself, and `/login` names no vendor and no environment variable |
 
 ### `command-code-provider-no-official`
 
 | File | What it proves |
 |---|---|
-| `src/*` unit tests (42) | catalog parsing and routing (Claude-only, chat+messages, gpt responses, responses-only, unknown/no route), free classification requiring input and output zero, model selection matrix including the preferred default and its fallback when it is missing or repriced, capability metadata stays `Unknown` when absent, published metadata and unknown fields preserved, request encoding per protocol, thinking shapes (adaptive vs budget, room for the answer), empty system messages dropped, SSE decoding per protocol, terminal-event requirement |
+| `src/*` unit tests (49) | the extension offers a browser flow and a pasted key (browser first), an unconfigured provider reports `/login` instead of failing, adopting a credential replaces the key and forgets the old catalog (an empty one is ignored), the CLI auth file is read in the shapes it is written in, catalog parsing and routing (Claude-only, chat+messages, gpt responses, responses-only, unknown/no route), free classification requiring input and output zero, model selection matrix including the preferred default and its fallback when it is missing or repriced, capability metadata stays `Unknown` when absent, published metadata and unknown fields preserved, request encoding per protocol, thinking shapes (adaptive vs budget, room for the answer), empty system messages dropped, SSE decoding per protocol, terminal-event requirement |
 | `tests/live.rs` | opt-in live test: a no-op unless `CMD_LIVE_TEST=1` and a key are set; loads the real catalog, asserts every model is routable, streams a verified-free model, and reports an exhausted free quota as a skip |
 | `tests/provider_integration.rs` | catalog fetch over HTTP, the live shape, rich metadata mapping, the preferred default model winning over an earlier free entry, refresh replacing the catalog and keeping it on failure, cached discovery not re-fetching, chat/responses/messages streams end to end against `wiremock`, auth and Anthropic headers, ZDR header, ZDR 422, 401/403/400 classification, wrong-route and unknown-model refusal, paid-model refusal, a 413-sized body refused before sending, 429 retried then succeeding, 400 not retried, Responses reasoning item not duplicating a function call, `response.incomplete` → Length, a stream without a terminal event becoming an error, cancellation during connect, catalog failure, configuration parsing, provider registration through the extension contract |
 

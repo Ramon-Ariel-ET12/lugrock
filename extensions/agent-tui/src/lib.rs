@@ -254,6 +254,7 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
         .into_iter()
         .map(|provider| (provider.id.to_string(), provider.display_name))
         .collect();
+    app.provider_note = provider_note(api);
     app.interactions.sync(api.pending_interactions());
     app.mode = api.active_mode();
     app.session = api.session_id();
@@ -267,6 +268,34 @@ pub fn bootstrap_at(api: &dyn FrontendApi, root: std::path::PathBuf) -> AppState
 fn sync(app: &mut AppState, api: &dyn FrontendApi) {
     app.adopt_session(api.session_id());
     app.refresh(api.snapshot());
+    app.provider_note = provider_note(api);
+}
+
+/// What to say when a provider is registered but serves no model.
+///
+/// The catalog status carries the provider's own explanation — "not signed in",
+/// an outage — so the interface repeats it instead of guessing or claiming there
+/// is no provider at all.
+fn provider_note(api: &dyn FrontendApi) -> Option<String> {
+    let catalog = api.model_catalog();
+    if catalog.providers.is_empty() {
+        return None;
+    }
+    if catalog
+        .providers
+        .iter()
+        .any(|entry| !entry.models.is_empty())
+    {
+        return None;
+    }
+    let error = catalog
+        .providers
+        .iter()
+        .find_map(|entry| entry.error.clone());
+    Some(match error {
+        Some(error) => format!("unavailable: {error}"),
+        None => "not signed in — /login".to_string(),
+    })
 }
 
 /// Applies one harness event to the interface state.

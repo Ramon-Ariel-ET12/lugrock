@@ -25,6 +25,7 @@ with the README's overview; come here for the reasoning behind a decision.
 
 | Document | Answers |
 |---|---|
+| [credentials.md](credentials.md) | Where does a provider credential come from, what does `/login` do, and what is stored where? |
 | [guardrails.md](guardrails.md) | What are the modes, the rules, the Bash analysis, the sensitive floor, the child environment and the kernel boundary — and which of them can a workspace weaken? |
 | [testing.md](testing.md) | Which gate does what, where does a new test go, and how is the end-to-end run performed? |
 

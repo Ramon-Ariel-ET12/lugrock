@@ -580,6 +580,12 @@ pub struct TextSpec {
     pub required: bool,
     /// Refuse a longer value when set.
     pub max_chars: Option<usize>,
+    /// Conceal the value on screen (a token, a password).
+    ///
+    /// The answer is still the real text; only the rendering changes, so a
+    /// frontend that cannot conceal must refuse rather than echo a secret.
+    #[serde(default)]
+    pub secret: bool,
 }
 
 impl TextSpec {
@@ -593,7 +599,15 @@ impl TextSpec {
             default: None,
             required: true,
             max_chars: None,
+            secret: false,
         }
+    }
+
+    /// Conceals the value on screen.
+    #[must_use]
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
     }
 
     /// Allows an empty value.

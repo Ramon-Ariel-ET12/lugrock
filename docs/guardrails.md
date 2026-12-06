@@ -276,6 +276,12 @@ Three layers:
 2. **Content sniffing** for a file that is about to be read: the first 16 KiB are
    checked for a private-key header or a high-confidence token shape, so a secret
    stored under an innocent name is still refused.
+   The harness's own credential store is named `credentials.json` for exactly
+   this reason: `/login` writes it behind `0600` permissions, and layer 1 is what
+   stops a tool call from reading it back into the transcript. The vendor CLI's
+   `~/.commandcode/auth.json` is outside that floor — a shell can read it — which
+   is why the harness prefers its own store once `/login` has been used.
+
 3. **Output redaction** after the tool ran (`redact: true`): private-key blocks,
    token shapes and `password=…`-style assignments are replaced with
    `[redacted: …]` and the model sees a line saying values were removed.

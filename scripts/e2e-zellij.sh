@@ -286,6 +286,11 @@ if ! ( cd "$ROOT" && "$BIN" --list-models >"$WORK/models.txt" 2>"$WORK/models.er
     skip "Selection search filters" "blocked"
     skip "Selection search leaves the model alone" "blocked"
     skip "Single selection answered" "blocked"
+    skip "Login picker" "blocked"
+    skip "Login lists the provider" "blocked"
+    skip "Login methods" "blocked"
+    skip "Login methods listed" "blocked"
+    skip "Login dismissed" "blocked"
     skip "Skills listed" "blocked"
     skip "Skill activation" "blocked"
     skip "Skill tool invocation" "blocked"
@@ -326,6 +331,24 @@ FREE_NAME="${FREE_NAME:-${CMD_MODEL%%:*}}"
 FREE_CONTEXT="$(awk -v id="$FREE_MODEL" 'NR>1 && $1==id' "$WORK/models.txt" | cut -c77-85 | tr -d ' ,')"
 FREE_CONTEXT="${FREE_CONTEXT:-0}"
 pass "Free model verified" "$FREE_MODEL (catalog marks it free)"
+
+# The binary must open without a credential. A missing key is a sign-in state,
+# not a reason to refuse to run, so this run must name `/login` and must not
+# report a provider as misconfigured.
+NO_KEY_LOG="$WORK/no-key.log"
+if ( cd "$ROOT" && env -u CMD_API_KEY -u COMMAND_CODE_API_KEY -u COMMAND_CODE_AUTH_FILE \
+        timeout 90 "$BIN" --no-tui --no-session-store --prompt "hi" >"$NO_KEY_LOG" 2>&1 ); then
+    fail "Starts without a credential" "the run unexpectedly succeeded"
+else
+    if grep -q "no provider is not configured\|is not configured" "$NO_KEY_LOG"; then
+        fail "Starts without a credential" "the provider was reported as misconfigured"
+    elif grep -q "/login" "$NO_KEY_LOG"; then
+        pass "Starts without a credential" "reports how to sign in instead of refusing to start"
+    else
+        fail "Starts without a credential" "no sign-in guidance in the output"
+        sed -n '1,5p' "$NO_KEY_LOG"
+    fi
+fi
 
 # --------------------------------------------------------------- the session
 
@@ -659,6 +682,48 @@ if wait_for "model set to" 20; then
     pass "Single selection answered" "$(screen | grep -m1 -o 'model set to[^│]*' | cut -c1-72)"
 else
     fail "Single selection answered" "the answer never reached /model"
+    fail_screen
+fi
+
+note "Signing in from the interface"
+# `/login` is provider-agnostic: the picker lists what is registered, and the
+# chosen provider offers its own methods. Command Code ships a browser flow and a
+# pasted key, so both must be visible here.
+type_text "/login"
+press_enter
+if wait_for "Sign in to a provider" 20; then
+    pass "Login picker" "the provider picker opened"
+else
+    fail "Login picker" "/login did not open the provider picker"
+    fail_screen
+fi
+if screen | grep -qF "Command Code"; then
+    pass "Login lists the provider" "the registered provider is offered"
+else
+    fail "Login lists the provider" "no provider row"
+    fail_screen
+fi
+press_enter
+if wait_for "How do you want to sign in" 20; then
+    pass "Login methods" "the provider offered its methods"
+else
+    fail "Login methods" "the method picker did not open"
+    fail_screen
+fi
+if screen | grep -qF "Sign in with a browser" && screen | grep -qF "Sign in with an API key"; then
+    pass "Login methods listed" "browser and pasted key are both offered"
+else
+    fail "Login methods listed" "an expected method is missing"
+    fail_screen
+fi
+send_key "Esc"
+sleep 1
+send_key "Esc"
+sleep 1
+if screen | grep -qF " Idle "; then
+    pass "Login dismissed" "escaping the login left the interface idle"
+else
+    fail "Login dismissed" "the interface did not return to idle"
     fail_screen
 fi
 

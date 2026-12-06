@@ -249,7 +249,15 @@ a tool decision:
 ```bash
 /model                     # single choice over the provider catalogs; type to search
 /mode                      # single choice over the modes (plan, auto, …)
+/login                     # provider picker, then that provider's own sign-in methods
+/logout                    # forget the credential /login stored
 ```
+
+`/login` knows no provider of its own: it lists what is registered, asks the
+chosen provider for its methods, and hands over. A provider that needs a
+credential says so in its method list instead of the binary refusing to start —
+the interface always opens, and its status line reads
+`Command Code (not signed in — /login)` until you sign in.
 
 The mode is shown in the footer and **`Shift+Tab`** cycles it, so the security
 profile is one keystroke away without opening anything. `/model` asks for the
@@ -426,7 +434,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 829 tests, no API key needed
+cargo test --workspace           # 856 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -435,12 +443,16 @@ Pushing runs the same gates on GitHub Actions (`.github/workflows/ci.yml`), one
 job per step, plus the session-selector end-to-end in a real terminal. The live
 provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY` secret.
 
-Live use needs a Command Code key in the environment or in the user's
+Live use needs a credential, and the interface opens without one: no key is not a
+startup error, it is the state `/login` fixes. `/login` asks which provider
+(read from the extensions, not from this binary), then which of that provider's
+methods to use — a browser sign-in or a pasted API key for Command Code — and
+stores the result in `<config dir>/credentials.json` (owner-only, `0600`).
+`/logout` forgets it.
+
+A credential can also come from the environment or from the user's
 `<config dir>/.env` (`$HARNESS_CONFIG_DIR`, else `$XDG_CONFIG_HOME/own-harness`,
-else `~/.config/own-harness`). A `.env` in the working directory is **never** read:
-it arrives with the checkout, and it could redirect the config directory, the
-sandbox launcher or the shell. Load another file on purpose with `--dotenv PATH`,
-or read none with `--no-dotenv`.
+else `~/.config/own-harness`), which still wins over the stored one:
 
 ```env
 CMD_API_KEY=...
@@ -451,6 +463,17 @@ CMD_API_KEY=...
 # CMD_MODELS_URL=https://api.commandcode.ai/provider/v1/models
 # CMD_ALLOW_PAID=1
 ```
+
+A `.env` in the working directory is **never** read: it arrives with the checkout,
+and it could redirect the config directory, the sandbox launcher or the shell.
+Load another file on purpose with `--dotenv PATH`, or read none with
+`--no-dotenv`.
+
+The browser method runs the vendor CLI's own sign-in (`cmd login`) and reads the
+key it leaves in `~/.commandcode/auth.json`; if the CLI is not installed the
+interface says so and the pasted key still works. A key already sitting in that
+file is used at startup, so a machine where the CLI is logged in needs no login
+here at all.
 
 ```bash
 ./target/debug/own-harness --list-models           # catalog, with the cost class per model

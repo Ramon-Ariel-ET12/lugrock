@@ -73,9 +73,34 @@ impl HarnessExtension for CommandCodeExtension {
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
-        let provider = CommandCodeProvider::load(self.config.clone()).await?;
+        // The credential can come from the environment, from the official CLI's
+        // auth file, or from `/login` later in the run. None of them is required
+        // to initialize: a provider that cannot start is unusable, and this one
+        // is exactly what the user needs to sign in with.
+        let mut config = self.config.clone();
+        let mut source = config.key().map(|_| "environment");
+        if config.key().is_none()
+            && let Some(secret) = config::cli_credential()
+        {
+            config.api_key = Some(secret);
+            source = Some("the Command Code CLI auth file");
+        }
+        let provider = match CommandCodeProvider::load(config.clone()).await {
+            Ok(provider) => provider,
+            // Without a key this is the "sign in first" state, not a failure: the
+            // extension must stay active so `/login` has a provider to reach.
+            Err(error) if config.key().is_none() => {
+                tracing::warn!(%error, "the Command Code catalog is unavailable");
+                CommandCodeProvider::unavailable(config, error.to_string())
+            }
+            // With a key present a failure is a real one (a bad key, an unknown
+            // pinned model, an outage) and must be visible as an extension error.
+            Err(error) => return Err(error),
+        };
         tracing::info!(
             models = provider.catalog().len(),
+            signed_in = provider.is_signed_in(),
+            credential = source.unwrap_or("none; run /login"),
             selected = provider
                 .selected_model()
                 .map_or("none".to_string(), |model| model.model.clone()),
@@ -105,5 +130,109 @@ mod tests {
             "Command Code models through the provider API, with free-model cost safety"
         );
         let _: ExtensionManifest = manifest;
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use harness_api::{AuthMethodKind, Provider};
+
+    fn provider(config: Config) -> Arc<CommandCodeProvider> {
+        Arc::new(CommandCodeProvider::new(config, &[], None))
+    }
+
+    #[test]
+    fn the_extension_offers_a_browser_flow_and_a_pasted_key() {
+        let provider = provider(Config::new("key", "https://api.example"));
+        let methods = provider.auth_methods();
+        let ids = methods
+            .iter()
+            .map(|method| method.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["oauth", "api-key"], "browser first, then paste");
+        assert_eq!(methods[0].kind, AuthMethodKind::Browser);
+        assert_eq!(methods[1].kind, AuthMethodKind::ApiKey);
+        for method in &methods {
+            assert!(!method.label.is_empty());
+            assert!(
+                method.description.is_some(),
+                "{} explains itself",
+                method.id
+            );
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_provider_says_it_needs_a_login_instead_of_failing() {
+        let mut config = Config::new("unused", "https://api.example");
+        config.api_key = None;
+        let provider = provider(config);
+        assert!(!provider.is_signed_in());
+        let readiness = provider.readiness().expect("a reason");
+        assert!(readiness.contains("/login"), "got: {readiness}");
+    }
+
+    #[test]
+    fn a_signed_in_provider_has_nothing_to_report() {
+        let provider = provider(Config::new("key", "https://api.example"));
+        assert!(provider.is_signed_in());
+        assert_eq!(provider.readiness(), None);
+    }
+
+    #[test]
+    fn adopting_a_credential_replaces_the_key_and_forgets_the_old_catalog() {
+        let mut config = Config::new("first", "https://api.example");
+        config.api_key = None;
+        let provider = provider(config);
+        assert!(!provider.is_signed_in());
+        provider.set_credential(harness_api::Credential::new(
+            harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+            "api-key",
+            "second",
+        ));
+        assert_eq!(provider.key().as_deref(), Some("second"));
+        assert!(provider.readiness().is_none());
+    }
+
+    #[test]
+    fn an_empty_credential_is_ignored_rather_than_adopted() {
+        let provider = provider(Config::new("key", "https://api.example"));
+        provider.set_credential(harness_api::Credential::new(
+            harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+            "api-key",
+            "   ",
+        ));
+        assert_eq!(provider.key().as_deref(), Some("key"));
+    }
+
+    #[test]
+    fn the_cli_auth_file_is_read_in_the_shapes_it_is_written_in() {
+        let dir = std::env::temp_dir().join(format!(
+            "command-code-auth-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("auth.json");
+        for (body, expected) in [
+            (r#"{"apiKey":"a"}"#, Some("a")),
+            (r#"{"api_key":"b"}"#, Some("b")),
+            (r#"{"key":"c"}"#, Some("c")),
+            (r#"{"token":"d"}"#, Some("d")),
+            (r#""bare""#, Some("bare")),
+            (r#"{"apiKey":""}"#, None),
+            (r#"{"other":"x"}"#, None),
+            (r#"{"apiKey":42}"#, None),
+            ("not json", None),
+        ] {
+            std::fs::write(&path, body).expect("write");
+            assert_eq!(
+                crate::config::cli_credential_at(&path).as_deref(),
+                expected,
+                "for {body}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

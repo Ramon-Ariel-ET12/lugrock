@@ -986,7 +986,7 @@ pub fn transcript_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
 fn banner(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'static>> {
     let snapshot = &app.snapshot;
     let provider = snapshot.model.as_ref().map_or_else(
-        || "no provider".to_string(),
+        || app.provider_summary(),
         |model| app.provider_name(model.id.provider.as_str()),
     );
     let model = snapshot.model.as_ref().map_or_else(
@@ -1060,11 +1060,11 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
 
     section(&mut lines, Icon::Context, "session");
     let provider = snapshot.model.as_ref().map_or_else(
-        || "no provider".to_string(),
+        || app.provider_summary(),
         |model| app.provider_name(model.id.provider.as_str()),
     );
     let model = snapshot.model.as_ref().map_or_else(
-        || "no model registered — see the extension status below".to_string(),
+        || "no model selected — type /login to sign in, then /model".to_string(),
         |model| {
             let cost = match model.cost_class {
                 CostClass::VerifiedFree => "verified free",

@@ -88,6 +88,12 @@ trait Provider: Send + Sync {
         -> Result<ProviderStream, ProviderError>;
     async fn account_credits(&self, cancel: CancellationToken) -> Option<AccountCredits> { None }
     fn credits_capability(&self) -> CreditsCapability { CreditsCapability::Unavailable }
+
+    // Credentials: all optional, all inert by default.
+    fn auth_methods(&self) -> Vec<AuthMethod> { Vec::new() }
+    fn set_credential(&self, credential: Credential) {}
+    fn readiness(&self) -> Option<String> { None }
+    async fn verify_credential(&self, credential: &Credential) -> Result<(), String> { Ok(()) }
 }
 ```
 
@@ -117,6 +123,30 @@ Rules that matter:
   runtime forwards them; it never reconstructs provider output.
 * Model policy belongs here: `default_model()` is how a provider expresses "use
   the verified-free model unless told otherwise".
+
+### Signing in
+
+A provider that needs an account declares `auth_methods()` and runs each flow
+itself. The runtime only routes the dialogs (`AuthInteraction::ask`), verifies
+what came back, stores it and refreshes the catalog — so a browser flow and a
+pasted token are one code path in the core and one shape in an interface.
+
+* `AuthMethodKind` is `ApiKey` (paste one value), `Browser` (approve in a
+  browser; the provider starts whatever it needs) or `External` (the user runs a
+  vendor command; the provider then finds the credential). An interface renders
+  three shapes, never one dialog per vendor.
+* The flow returns a `Credential`, whose `Debug` is redacted. `verify_credential`
+  runs before anything is stored, so a bad key is reported inside the flow.
+* `set_credential` is called at startup for a stored credential and again after a
+  login: a provider swaps its key in place instead of requiring a restart.
+* `readiness()` is how a provider says "registered, not usable yet". The
+  interface shows it, and `/login` is the fix. Initializing without a credential
+  must therefore **succeed** — an extension that fails to initialize has nothing
+  left for `/login` to reach.
+* Where the credential lives is the composition layer's business (`CredentialStore`
+  in `harness-api`); a provider must not read or write the store's file. The
+  Command Code extension additionally reads the vendor CLI's
+  `~/.commandcode/auth.json`, which is a vendor fact, not a store.
 
 The Command Code extension is a full worked example, including three wire
 formats and SSE decoding (`extensions/command-code-provider-no-official/src`).

@@ -409,6 +409,12 @@ pub struct AppState {
     pub instructions: Vec<String>,
     /// Commands the runtime offers, for `/help` and completion.
     pub commands: Vec<harness_api::CommandDescriptor>,
+    /// Why no provider serves a model, when one is registered but unusable.
+    ///
+    /// The landing panel and the status row say this instead of "no provider":
+    /// a registered provider that is waiting for `/login` is a different state
+    /// from a build with no provider at all.
+    pub provider_note: Option<String>,
     /// Provider display names by provider id.
     pub providers: BTreeMap<String, String>,
     /// Interaction requests waiting for an answer, and the one presented.
@@ -523,6 +529,7 @@ impl AppState {
             notice_revision: 0,
             root,
             completion: None,
+            provider_note: None,
             providers: BTreeMap::new(),
             interactions: interaction::Queue::new(),
             history: Vec::new(),
@@ -680,6 +687,22 @@ impl AppState {
 
     /// Provider display name, falling back to the id.
     #[must_use]
+    /// How to name the provider side when no model is selected.
+    pub fn provider_summary(&self) -> String {
+        let names = self
+            .providers
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        match &self.provider_note {
+            Some(note) if !names.is_empty() => format!("{names} ({note})"),
+            Some(note) => note.clone(),
+            None if names.is_empty() => "no provider".to_string(),
+            None => names,
+        }
+    }
+
     pub fn provider_name(&self, provider_id: &str) -> String {
         self.providers
             .get(provider_id)

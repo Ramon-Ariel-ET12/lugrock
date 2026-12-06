@@ -6,9 +6,10 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use harness_api::{
-    AccountCredits, AssistantMessage, CompletionRequest, CostClass, CreditsCapability,
-    ExtensionError, ModelId, ModelInfo, Provider, ProviderError, ProviderMetadata, ProviderStream,
-    Timestamp, now_millis,
+    AccountCredits, AssistantMessage, AuthMethod, AuthMethodKind, CompletionRequest, CostClass,
+    Credential, CreditsCapability, ExtensionError, HarnessError, InteractionRequest, ModelId,
+    ModelInfo, Provider, ProviderError, ProviderMetadata, ProviderStream, TextSpec, Timestamp,
+    now_millis,
 };
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
@@ -35,11 +36,18 @@ struct CatalogState {
     index: BTreeMap<String, CatalogModel>,
     fetched_at: Option<Timestamp>,
     loaded: bool,
+    /// Why the last refresh failed, cleared by a successful one.
+    error: Option<String>,
 }
 
 /// A Command Code provider with a catalog loaded at startup and refreshable.
+///
+/// The key is behind a lock, not in [`Config`]: `/login` replaces it while the
+/// provider is registered, and the next request and the next catalog refresh use
+/// the new one without a rebuild.
 pub struct CommandCodeProvider {
     config: Config,
+    key: RwLock<Option<String>>,
     client: Client,
     catalog_client: Client,
     state: RwLock<CatalogState>,
@@ -68,8 +76,10 @@ impl CommandCodeProvider {
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_default();
+        let key = config.key().map(str::to_string);
         Self {
             config,
+            key: RwLock::new(key),
             client,
             catalog_client: Client::new(),
             state: RwLock::new(state),
@@ -85,8 +95,10 @@ impl CommandCodeProvider {
         state: CatalogState,
         default_model: Option<ModelId>,
     ) -> Self {
+        let key = config.key().map(str::to_string);
         Self {
             config,
+            key: RwLock::new(key),
             client,
             catalog_client,
             state: RwLock::new(state),
@@ -95,11 +107,65 @@ impl CommandCodeProvider {
         }
     }
 
+    /// A provider that starts without a catalog, with the reason it has none.
+    ///
+    /// It is still registered, so the interface can name it, say what is wrong
+    /// and offer `/login`; failing initialization instead would leave nothing to
+    /// sign in to.
+    #[must_use]
+    pub fn unavailable(config: Config, reason: impl Into<String>) -> Self {
+        let provider = Self::new(config, &[], None);
+        provider.write_state().error = Some(reason.into());
+        provider
+    }
+
+    /// The bearer token, when the provider has one.
+    #[must_use]
+    pub fn key(&self) -> Option<String> {
+        self.read_key().clone()
+    }
+
+    /// True when the provider has a key, whether from the environment, the
+    /// official CLI or a login.
+    #[must_use]
+    pub fn is_signed_in(&self) -> bool {
+        self.read_key().is_some()
+    }
+
+    fn read_key(&self) -> std::sync::RwLockReadGuard<'_, Option<String>> {
+        self.key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_key(&self) -> std::sync::RwLockWriteGuard<'_, Option<String>> {
+        self.key
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, CatalogState> {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fetches the catalog with an explicit key, for verifying a login before it
+    /// is stored.
+    async fn verify_with(&self, key: &str, cancel: CancellationToken) -> Result<(), ProviderError> {
+        let mut config = self.config.clone();
+        config.api_key = Some(key.to_string());
+        fetch_catalog(&self.catalog_client, &config, &cancel).await?;
+        Ok(())
+    }
+
     /// Fetches the catalog and validates the configured model.
     ///
     /// Fails with an actionable error when the catalog is unreachable, when the
     /// requested model is unknown, or when it is not verifiably free and the
-    /// caller did not opt in with `CMD_ALLOW_PAID=1`.
+    /// caller did not opt in with `CMD_ALLOW_PAID=1` — but *not* when the key is
+    /// missing: that is a sign-in state, not a configuration error, and
+    /// [`CommandCodeExtension`] turns it into a provider waiting for `/login`.
     pub async fn load(config: Config) -> Result<Self, ExtensionError> {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -109,6 +175,12 @@ impl CommandCodeProvider {
             .timeout(CATALOG_TIMEOUT)
             .build()
             .map_err(|error| ExtensionError::initialize(format!("http client: {error}")))?;
+        if config.key().is_none() {
+            // Without a credential there is nothing to fetch and nothing to
+            // break: the provider registers, reports itself as not signed in,
+            // and `/login` supplies the key.
+            return Ok(Self::new(config, &[], None));
+        }
         let cancel = CancellationToken::new();
         let raw = fetch_catalog(&catalog_client, &config, &cancel)
             .await
@@ -182,13 +254,30 @@ impl CommandCodeProvider {
         cancel: CancellationToken,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
         let _guard = self.refresh_lock.lock().await;
-        let raw = fetch_catalog(&self.catalog_client, &self.config, &cancel).await?;
-        let parsed = parse_catalog(&raw, &self.config.openai_base, &self.config.anthropic_base);
+        let Some(key) = self.key() else {
+            // No key is not an outage: saying so keeps the panel honest and
+            // keeps `/login` the obvious next step.
+            let message = "not signed in: run /login to add a Command Code key".to_string();
+            self.write_state().error = Some(message.clone());
+            return Err(ProviderError::Auth { message });
+        };
+        let mut config = self.config.clone();
+        config.api_key = Some(key);
+        let result = fetch_catalog(&self.catalog_client, &config, &cancel).await;
+        let raw = match result {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.write_state().error = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        let parsed = parse_catalog(&raw, &config.openai_base, &config.anthropic_base);
         log_parse(&parsed);
         if parsed.models.is_empty() {
-            return Err(ProviderError::Protocol(
-                "the Command Code catalog returned no model with a supported endpoint".to_string(),
-            ));
+            let message =
+                "the Command Code catalog returned no model with a supported endpoint".to_string();
+            self.write_state().error = Some(message.clone());
+            return Err(ProviderError::Protocol(message));
         }
         let models = parsed
             .models
@@ -200,6 +289,7 @@ impl CommandCodeProvider {
         state.models.clone_from(&models);
         state.fetched_at = Some(now_millis());
         state.loaded = true;
+        state.error = None;
         Ok(models)
     }
 
@@ -213,11 +303,10 @@ impl CommandCodeProvider {
     }
 
     fn request(&self, route: Route, body: &Value) -> RequestBuilder {
-        let mut builder = self
-            .client
-            .post(self.endpoint(route))
-            .bearer_auth(&self.config.api_key)
-            .json(body);
+        let mut builder = self.client.post(self.endpoint(route)).json(body);
+        if let Some(key) = self.key() {
+            builder = builder.bearer_auth(key);
+        }
         if route == Route::Messages {
             builder = builder.header("anthropic-version", ANTHROPIC_VERSION);
         }
@@ -250,6 +339,7 @@ fn state_from(catalog: &[CatalogModel]) -> CatalogState {
         index: index(catalog),
         fetched_at: Some(now_millis()),
         loaded: true,
+        error: None,
     }
 }
 
@@ -292,7 +382,67 @@ impl Provider for CommandCodeProvider {
     }
 
     fn default_model(&self) -> Option<ModelId> {
-        self.default_model.clone()
+        // Recomputed from the live catalog, not cached: a login replaces the
+        // catalog, and a default that outlived its catalog would name a model the
+        // new account cannot call.
+        let catalog = self
+            .read()
+            .index
+            .values()
+            .cloned()
+            .collect::<Vec<CatalogModel>>();
+        if catalog.is_empty() {
+            return self.default_model.clone();
+        }
+        select_model(
+            &catalog,
+            self.config.model.as_deref(),
+            self.config.allow_paid,
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn auth_methods(&self) -> Vec<AuthMethod> {
+        // Browser first: it is the flow the vendor's own CLI runs, and it costs
+        // the user no copy-paste. The pasted key stays for the case where the
+        // browser cannot reach this machine.
+        vec![oauth_method(), api_key_method()]
+    }
+
+    fn set_credential(&self, credential: Credential) {
+        if credential.secret.trim().is_empty() {
+            return;
+        }
+        *self.write_key() = Some(credential.secret);
+        // The catalog the last key could see is not necessarily what this key
+        // can see, so the next discovery starts from nothing.
+        let mut state = self.write_state();
+        state.loaded = false;
+        state.error = None;
+        state.models.clear();
+        state.index.clear();
+        state.fetched_at = None;
+    }
+
+    fn readiness(&self) -> Option<String> {
+        if !self.is_signed_in() {
+            return Some(
+                "not signed in: run /login, set CMD_API_KEY, or sign in with `cmd login`"
+                    .to_string(),
+            );
+        }
+        let error = self.read().error.clone();
+        error.map(|error| format!("the last catalog refresh failed: {error}"))
+    }
+
+    async fn verify_credential(&self, credential: &Credential) -> Result<(), String> {
+        self.verify_with(&credential.secret, CancellationToken::new())
+            .await
+            .map_err(|error| match error {
+                ProviderError::Auth { message } => format!("the key was rejected: {message}"),
+                other => format!("the key could not be verified: {other}"),
+            })
     }
 
     async fn stream(
@@ -396,7 +546,10 @@ pub async fn fetch_catalog(
     config: &Config,
     cancel: &CancellationToken,
 ) -> Result<RawCatalog, ProviderError> {
-    let request = client.get(&config.models_url).bearer_auth(&config.api_key);
+    let mut request = client.get(&config.models_url);
+    if let Some(key) = config.key() {
+        request = request.bearer_auth(key);
+    }
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -514,6 +667,105 @@ pub fn free_model_ids(catalog: &[CatalogModel]) -> Vec<String> {
 
 /// Shared handle type used by the extension.
 pub type SharedProvider = std::sync::Arc<dyn Provider>;
+
+/// The pasted-key method: one concealed field, verified by the caller.
+fn api_key_method() -> AuthMethod {
+    AuthMethod::new(
+        "api-key",
+        "Sign in with an API key",
+        AuthMethodKind::ApiKey,
+        |interaction| {
+            Box::pin(async move {
+                let spec = TextSpec::new("API key")
+                    .secret()
+                    .with_placeholder("user_…")
+                    .described(
+                        "Paste a key from the Command Code Studio, or the one `cmd login` stored.",
+                    );
+                let request = InteractionRequest::text(
+                    harness_api::InteractionOrigin::new("/login"),
+                    "Command Code API key",
+                    spec,
+                );
+                let outcome = interaction.ask(request).await?;
+                if let Some(answer) = outcome.answer()
+                    && let harness_api::InteractionAnswer::Text { value } = answer
+                    && !value.trim().is_empty()
+                {
+                    return Ok(Credential::new(
+                        harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+                        "api-key",
+                        value.trim(),
+                    )
+                    .labelled("pasted API key"));
+                }
+                Err(HarnessError::Message(
+                    "the login was cancelled before a key was entered".to_string(),
+                ))
+            })
+        },
+    )
+    .described("A key from the Command Code Studio, or the one the official CLI stores.")
+}
+
+/// The browser method.
+///
+/// Command Code's sign-in is a browser authorization that lands as an API key in
+/// the vendor CLI's auth file (the same flow `cmd login` runs). The endpoint is
+/// not public, so this starts the vendor CLI, waits for the file to appear, and
+/// reports progress while the user approves in the browser.
+fn oauth_method() -> AuthMethod {
+    AuthMethod::new(
+        "oauth",
+        "Sign in with a browser",
+        AuthMethodKind::Browser,
+        |interaction| {
+            Box::pin(async move {
+                let path = crate::config::cli_credential_path();
+                let shown = path.as_ref().map_or_else(
+                    || "the Command Code auth file".to_string(),
+                    |path| path.display().to_string(),
+                );
+                // A previous run may have finished the browser step already.
+                if let Some(secret) = crate::config::cli_credential() {
+                    return Ok(oauth_credential(secret));
+                }
+                interaction.progress("opening the Command Code sign-in in your browser");
+                if !crate::config::start_browser_login() {
+                    return Err(HarnessError::Message(
+                        "the Command Code CLI was not found, so the browser sign-in cannot start. \
+                         Install it with `npm i -g command-code`, then try again, or sign in \
+                         with an API key instead."
+                            .to_string(),
+                    ));
+                }
+                // Two minutes is enough to approve in a browser and short enough
+                // that a closed window is reported instead of waiting forever.
+                for _ in 0..crate::config::BROWSER_LOGIN_ATTEMPTS {
+                    tokio::time::sleep(crate::config::BROWSER_LOGIN_INTERVAL).await;
+                    if let Some(secret) = crate::config::cli_credential() {
+                        return Ok(oauth_credential(secret));
+                    }
+                }
+                Err(HarnessError::Message(format!(
+                    "the browser sign-in did not finish within two minutes: no credential \
+                     appeared in {shown}. Finish the approval in the browser, or sign in with \
+                     an API key instead."
+                )))
+            })
+        },
+    )
+    .described("Opens the browser sign-in; the key lands in the CLI's auth file.")
+}
+
+fn oauth_credential(secret: String) -> Credential {
+    Credential::new(
+        harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+        "oauth",
+        secret,
+    )
+    .labelled("Command Code account")
+}
 
 #[cfg(test)]
 mod tests {

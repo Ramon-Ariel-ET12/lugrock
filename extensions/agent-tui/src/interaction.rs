@@ -1002,6 +1002,7 @@ impl OpenInteraction {
                         focused_label,
                         text,
                         dim,
+                        false,
                     );
                     let row = content.len();
                     content.push(line);
@@ -1023,6 +1024,7 @@ impl OpenInteraction {
                     focused_label,
                     text,
                     dim,
+                    spec.secret,
                 );
                 content.push(line);
                 cursor = Some((column, content.len() - 1));
@@ -1053,6 +1055,7 @@ impl OpenInteraction {
                                 focused_label,
                                 text,
                                 dim,
+                                false,
                             );
                             let row = content.len();
                             content.push(line);
@@ -1568,6 +1571,7 @@ fn text_field_row(
     focused_label: Style,
     value_style: Style,
     dim: Style,
+    masked: bool,
 ) -> (Line<'static>, usize) {
     let marker = if focused { "❯ " } else { "  " };
     let optional = if required { "" } else { " (optional)" };
@@ -1578,7 +1582,15 @@ fn text_field_row(
     // Keep the caret visible in columns, not characters: a field holding CJK or
     // an emoji takes two cells per glyph, and the tail window has to account for
     // that or the caret lands past the popup's inner width.
-    let (shown, caret_in_window) = input.visible(room);
+    let (window, caret_in_window) = input.visible(room);
+    // A secret field conceals the value: one bullet per display column keeps the
+    // caret, the wrapping and the popup width exactly where the real text puts
+    // them, so a wide glyph cannot leak the length either.
+    let shown = if masked {
+        "•".repeat(columns(&window))
+    } else {
+        window
+    };
     let mut spans = vec![
         Span::styled(
             marker,
@@ -2601,5 +2613,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_secret_field_conceals_what_was_typed() {
+        let mut open = present(InteractionRequest::text(
+            origin(),
+            "API key",
+            TextSpec::new("API key").secret(),
+        ));
+        type_str(&mut open, "sk-live-secret");
+        let palette = ColorPalette::default_dark();
+        let popup = open.render(Rect::new(0, 0, 80, 20), &palette, IconPack::Ascii);
+        let screen = popup
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert!(
+            !screen.contains("sk-live"),
+            "the key is on screen: {screen}"
+        );
+        assert!(screen.contains('•'), "the field is masked: {screen}");
+    }
+
+    #[test]
+    fn a_secret_field_still_answers_with_the_real_text() {
+        let mut open = present(InteractionRequest::text(
+            origin(),
+            "API key",
+            TextSpec::new("API key").secret(),
+        ));
+        type_str(&mut open, "abc");
+        assert_eq!(
+            press(&mut open, KeyCode::Enter),
+            KeyOutcome::Submit(InteractionAnswer::text("abc"))
+        );
+    }
+
+    #[test]
+    fn an_ordinary_field_is_not_masked() {
+        let mut open = present(InteractionRequest::text(
+            origin(),
+            "value",
+            TextSpec::new("value"),
+        ));
+        type_str(&mut open, "visible");
+        let palette = ColorPalette::default_dark();
+        let popup = open.render(Rect::new(0, 0, 80, 20), &palette, IconPack::Ascii);
+        let screen = popup
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.to_string())
+            .collect::<String>();
+        assert!(screen.contains("visible"), "{screen}");
+        assert!(!screen.contains('•'), "{screen}");
     }
 }

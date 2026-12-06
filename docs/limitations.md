@@ -349,3 +349,15 @@ the template and the focus ask for; a detail nobody wrote down is gone from the
   fails and the previous context stays in force; there is no recursive reduction
   of the summarization input.
 - See [compaction.md](compaction.md) for the full design and the template.
+
+## Credentials
+
+* **No token refresh.** A credential is stored and handed back verbatim, so a
+  provider whose access token expires must refresh it itself (inside
+  `set_credential` or before a request). Command Code's keys do not expire.
+* **One credential per provider.** A second account means signing in again.
+* **The browser flow needs the vendor CLI.** Command Code's authorization
+  endpoint is not public, so `Browser` starts `cmd login` and waits for the file
+  it writes. Without the CLI, the pasted-key method is the only path — and the
+  error names the command to install.
+* **`/login` is one flow at a time** and refuses while a run is active.

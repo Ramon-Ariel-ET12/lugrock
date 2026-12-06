@@ -1002,6 +1002,33 @@ pub trait CommandApi {
     ) -> Result<crate::marketplace::RemoveReport, HarnessError> {
         Err(marketplace_unavailable())
     }
+
+    /// Login methods of `provider`, empty when it declares none.
+    fn auth_methods(&self, _provider: &crate::ids::ProviderId) -> Vec<crate::auth::AuthMethod> {
+        Vec::new()
+    }
+
+    /// Runs one login method and stores the credential it returns.
+    ///
+    /// The whole flow — prompts, browser, verification — belongs to the
+    /// provider; this only routes the interaction, stores the result and
+    /// re-resolves the catalog so the new credential is used immediately.
+    async fn log_in(
+        &self,
+        _provider: &crate::ids::ProviderId,
+        _method: &str,
+    ) -> Result<crate::auth::LoginReport, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot sign a provider in".to_string(),
+        ))
+    }
+
+    /// Forgets the stored credential of `provider`.
+    async fn log_out(&self, _provider: &crate::ids::ProviderId) -> Result<(), HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot sign a provider out".to_string(),
+        ))
+    }
 }
 
 fn marketplace_unavailable() -> HarnessError {
