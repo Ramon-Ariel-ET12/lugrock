@@ -427,14 +427,18 @@ async fn main() -> Result<()> {
     tracing::info!(frontend = ?frontend, "interface selected");
     let harness = compose(
         config,
-        icons,
-        design,
-        instruction_names,
-        guardrails,
-        credentials,
-        frontend.as_deref(),
-        extensions.clone(),
-        &config_dir,
+        Composition {
+            interface: Interface {
+                icons,
+                design,
+                instructions: instruction_names,
+                frontend: frontend.clone(),
+            },
+            guardrails,
+            credentials,
+            extensions: extensions.clone(),
+            config_dir: config_dir.clone(),
+        },
     )
     .await
     .context("the harness could not start")?;
@@ -466,19 +470,44 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Builds a harness with the Provider, tools, Guardrails and Frontend
-/// extensions registered.
-async fn compose(
-    mut config: HarnessConfig,
+/// What the interface is given: the shipped frontend and its presentation.
+struct Interface {
     icons: Option<agent_tui::icons::IconPack>,
     design: Option<Arc<dyn agent_tui::design::Design>>,
     instructions: Vec<String>,
+    frontend: Option<String>,
+}
+
+/// Everything the composition needs that is not the agent's own configuration.
+///
+/// One struct rather than nine parameters: the pieces belong together, and a new
+/// one is a field instead of a positional argument at a call site that is easy to
+/// get wrong.
+struct Composition {
+    interface: Interface,
     guardrails: Arc<guardrails::GuardrailsExtension>,
     credentials: Arc<dyn harness_api::CredentialStore>,
-    frontend: Option<&str>,
     extensions: Option<Arc<harness_extensions::ExtensionRuntime>>,
-    config_dir: &std::path::Path,
-) -> Result<Harness> {
+    config_dir: PathBuf,
+}
+
+/// Builds a harness with the Provider, tools, Guardrails and Frontend
+/// extensions registered.
+async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<Harness> {
+    let Composition {
+        interface,
+        guardrails,
+        credentials,
+        extensions,
+        config_dir,
+    } = composition;
+    let Interface {
+        icons,
+        design,
+        instructions,
+        frontend,
+    } = interface;
+    let config_dir = config_dir.as_path();
     // Every tool result passes through redaction when the policy enables it: a
     // secret the static analysis did not predict still must not reach the model.
     config.hooks.after_tool_call = Some(guardrails.redaction_hook());
@@ -515,7 +544,7 @@ async fn compose(
 
     // The `bash` tool comes from the guardrails extension: the component that
     // decides whether a command may run is the component that runs it.
-    let frontend = frontend.map(|id| {
+    let frontend = frontend.as_deref().map(|id| {
         debug_assert_eq!(id, frontend_id());
         agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
             icons,

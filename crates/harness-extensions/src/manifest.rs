@@ -8,16 +8,16 @@
 //!
 //! ```toml
 //! [extension]
-//! id = "command-code"
-//! name = "Command Code provider"
+//! id = "example"
+//! name = "Example provider"
 //! version = "0.1.0"
-//! description = "Models and streaming for Command Code."
+//! description = "Models and streaming for an example vendor."
 //! api_version = "1"
 //! capabilities = ["provider", "commands"]
 //!
 //! [build]
 //! entry = "Cargo.toml"          # compiled into the cache
-//! # binary = "bin/command-code" # or: run the prebuilt binary as-is
+//! # binary = "bin/example"      # or: run the prebuilt binary as-is
 //! permissions = ["network"]     # a capability the host must grant
 //! ```
 

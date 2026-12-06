@@ -89,10 +89,18 @@ if wanted boundaries; then
     }
 
     assert_absent harness-core reqwest eventsource-stream ratatui crossterm provider-protocols command-code-provider-no-official agent-tui guardrails
+    # The runtime knows nothing about packages: the process host is an adapter
+    # that produces ordinary `Arc<dyn Provider>` values from the outside.
+    assert_absent harness-core harness-extensions harness-extension-protocol
     assert_absent harness-api harness-core reqwest ratatui crossterm provider-protocols
+    assert_absent harness-api harness-extensions harness-extension-protocol
     # The shared protocol layer is a library, not a second runtime: it may speak
     # HTTP, and it may never learn about the core, an extension or a UI.
     assert_absent provider-protocols harness-core ratatui crossterm command-code-provider-no-official agent-tui guardrails
+    # The wire and the host are generic: they speak about capabilities, and they
+    # never learn about the runtime, a UI or a concrete extension.
+    assert_absent harness-extension-protocol harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui guardrails
+    assert_absent harness-extensions harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui guardrails
     assert_absent agent-tui harness-core reqwest command-code-provider-no-official
     assert_absent command-code-provider-no-official harness-core ratatui crossterm agent-tui
     # Guardrails is a policy: it must stay a pure extension. It may use the shell
