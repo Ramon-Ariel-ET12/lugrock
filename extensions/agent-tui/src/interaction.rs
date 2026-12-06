@@ -35,6 +35,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::Input;
 use crate::icons::{Icon, IconPack};
+use crate::keys::Action;
 use crate::layout::columns;
 use crate::palette::{self, ColorPalette};
 
@@ -389,7 +390,7 @@ impl OpenInteraction {
             }
             _ => {}
         }
-        self.edit(key);
+        self.apply_input(&crate::keys::action_for(key, false));
         KeyOutcome::Redraw
     }
 
@@ -620,25 +621,30 @@ impl OpenInteraction {
         KeyOutcome::Redraw
     }
 
-    fn edit(&mut self, key: KeyEvent) {
+    /// Applies a focused text field's editing action.
+    ///
+    /// The key→intent table is `keys::action_for`, the same one the prompt line
+    /// uses: a field must not have its own copy of which key deletes backwards.
+    /// Everything the table returns that is not an edit is ignored here.
+    fn apply_input(&mut self, action: &Action) {
         let limit = self.focused_limit();
         let Some(input) = self.focused_input() else {
             return;
         };
-        match key.code {
-            KeyCode::Char(character) => {
+        match action {
+            Action::Insert(character) => {
                 if limit.is_some_and(|limit| input.text().chars().count() >= limit) {
                     self.error = Some(format!("at most {} characters", limit.unwrap_or(0)));
                     return;
                 }
-                input.insert(character);
+                input.insert(*character);
             }
-            KeyCode::Backspace => input.backspace(),
-            KeyCode::Delete => input.delete(),
-            KeyCode::Left => input.left(),
-            KeyCode::Right => input.right(),
-            KeyCode::Home => input.home(),
-            KeyCode::End => input.end(),
+            Action::Backspace | Action::DeleteWordBack => input.backspace(),
+            Action::Delete | Action::DeleteWordForward => input.delete(),
+            Action::Left => input.left(),
+            Action::Right => input.right(),
+            Action::Home => input.home(),
+            Action::End => input.end(),
             _ => return,
         }
         self.error = None;

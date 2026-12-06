@@ -690,7 +690,7 @@ pub fn footer_rows(app: &AppState) -> Vec<FooterRow> {
     let mut rows = vec![FooterRow::Split {
         left: identity,
         left_role: palette::role::SECONDARY,
-        right: hints(app).to_string(),
+        right: hints(app),
         right_role: palette::role::MUTED,
         right_aligned: true,
     }];
@@ -861,11 +861,11 @@ fn thinking_suffix(level: harness_api::ThinkingLevel) -> String {
     }
 }
 
-fn hints(app: &AppState) -> &'static str {
+fn hints(app: &AppState) -> String {
     if app.is_running() {
-        "⇥ complete · esc interrupt · ctrl+q quit"
+        crate::keys::running_hints()
     } else {
-        "⏎ send · ⇥ complete · ctrl+e newest · ctrl+q quit"
+        crate::keys::short_hints()
     }
 }
 
@@ -1055,10 +1055,7 @@ fn landing_lines(app: &AppState, width: usize, look: &Look<'_>) -> Vec<Line<'sta
     lines.push(Line::from(""));
 
     section(&mut lines, Icon::Keys, "keys");
-    item(
-        &mut lines,
-        "⇥ complete · ⏎ send · esc interrupt · ctrl+u clear · ctrl+e newest · ctrl+q quit",
-    );
+    item(&mut lines, &crate::keys::all_hints());
     lines.push(Line::from(""));
 
     section(&mut lines, Icon::Context, "session");

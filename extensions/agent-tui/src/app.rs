@@ -14,6 +14,18 @@ use crate::interaction;
 use crate::keys::Action;
 use crate::palette::ColorPalette;
 
+/// How close two presses must be to count as "twice in a row".
+pub const DOUBLE_PRESS: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Which key a [`AppState::last_press`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// `Esc`: interrupt, then sessions.
+    Escape,
+    /// `Ctrl+C`: clear, then quit.
+    Interrupt,
+}
+
 use unicode_width::UnicodeWidthChar as _;
 
 /// Editable single-line input.
@@ -233,6 +245,10 @@ pub enum Outcome {
     Abort,
     /// Stop the frontend.
     Quit,
+    /// Open the session picker (the frontend's own, not the runtime's).
+    OpenSessions,
+    /// Put this text on the terminal's clipboard.
+    CopyInput(String),
 }
 
 /// The loop's handle to the runtime, for the work it moves off the render loop.
@@ -418,6 +434,12 @@ pub struct AppState {
     pub quit: bool,
     /// The local picker currently open, when the interface opened one.
     pub local_picker: Option<LocalPicker>,
+    /// When the last `Esc` or `Ctrl+C` was pressed, and which.
+    ///
+    /// The documented behaviour is "pressed twice in a row": one press interrupts
+    /// or clears, two within `DOUBLE_PRESS` open the session picker or quit. The
+    /// window is what makes it a chord rather than a habit.
+    last_press: Option<(Press, Instant)>,
     /// Cached transcript lines, rebuilt only when [`TranscriptKey`] changes.
     pub transcript: TranscriptCache,
     /// The session the runtime reports, as last seen.
@@ -503,6 +525,7 @@ impl AppState {
             quit: false,
             local_picker: None,
             transcript: TranscriptCache::default(),
+            last_press: None,
             session: None,
         };
         // A resumed session starts with the prompts it already sent.
@@ -675,6 +698,21 @@ impl AppState {
         }
     }
 
+    /// True when this press completes a double press of `press`.
+    fn repeated(&mut self, press: Press) -> bool {
+        let now = Instant::now();
+        let repeated = self
+            .last_press
+            .is_some_and(|(last, at)| last == press && now.duration_since(at) <= DOUBLE_PRESS);
+        self.last_press = if repeated {
+            // Consumed: a third press starts a new pair.
+            None
+        } else {
+            Some((press, now))
+        };
+        repeated
+    }
+
     /// Applies an editing or navigation action.
     pub fn apply(&mut self, action: &Action) -> Outcome {
         match action {
@@ -773,20 +811,37 @@ impl AppState {
                 }
                 Outcome::None
             }
-            // The two-press behaviours (`Ctrl+C` again quits, `Esc` again opens
-            // the session picker) are not implemented yet; one press keeps the
-            // previous meaning so interrupt and quit still work.
+            // `Ctrl+C` clears the line, and quits when pressed twice in a row.
             Action::ClearOrQuit => {
-                if self.is_running() {
+                if self.repeated(Press::Interrupt) {
+                    self.quit = true;
+                    Outcome::Quit
+                } else if self.is_running() {
                     Outcome::Abort
+                } else if !self.input.text().is_empty() {
+                    self.input = Input::default();
+                    self.completion = None;
+                    self.record_notice("input cleared — press Ctrl+C again to quit");
+                    Outcome::None
                 } else {
+                    self.quit = true;
                     Outcome::Quit
                 }
             }
+            // `Esc` interrupts a run, and opens the session picker when pressed
+            // twice in a row while idle. The picker itself is the frontend's, so
+            // the decision only reports the intent.
             Action::Escape => {
                 if self.is_running() {
                     Outcome::Abort
+                } else if self.repeated(Press::Escape) {
+                    Outcome::OpenSessions
                 } else {
+                    if self.completion.is_some() {
+                        self.completion = None;
+                    } else {
+                        self.record_notice("press Esc again to open the session picker");
+                    }
                     Outcome::None
                 }
             }
@@ -822,9 +877,17 @@ impl AppState {
                 }
                 Outcome::None
             }
-            // New shortcuts whose features (clipboard, session picker) are not
-            // implemented yet: consume the key instead of inserting a character.
-            Action::CopyInput | Action::OpenSessions | Action::None => Outcome::None,
+            // The line is copied by the frontend, which owns the terminal: the
+            // state reports the request and the loop writes the escape sequence.
+            Action::CopyInput => {
+                if self.input.text().is_empty() {
+                    self.record_error("nothing to copy");
+                    Outcome::None
+                } else {
+                    Outcome::CopyInput(self.input.text())
+                }
+            }
+            Action::OpenSessions | Action::None => Outcome::None,
         }
     }
 
@@ -1210,6 +1273,94 @@ mod tests {
     /// A terminal cell is not a character. The caret and the box have to count
     /// columns, or CJK and emoji put the caret to the left of the caret's text and
     /// overflow the prompt frame.
+    fn idle_app() -> AppState {
+        let mut app = AppState::new(AgentSnapshot::empty());
+        app.tick = 0;
+        app
+    }
+
+    /// `Esc` twice opens the session picker; once, it only says so.
+    #[test]
+    fn escape_twice_asks_for_the_session_picker() {
+        let mut app = idle_app();
+        assert_eq!(app.apply(&Action::Escape), Outcome::None, "one press");
+        assert!(
+            app.notices
+                .iter()
+                .any(|notice| notice.contains("Esc again")),
+            "the interface says what the second press does: {:?}",
+            app.notices
+        );
+        assert_eq!(
+            app.apply(&Action::Escape),
+            Outcome::OpenSessions,
+            "the second press within the window opens the picker"
+        );
+        // A third press starts a new pair.
+        assert_eq!(app.apply(&Action::Escape), Outcome::None);
+    }
+
+    /// `Ctrl+C` clears the line, then quits when pressed twice in a row.
+    #[test]
+    fn ctrl_c_clears_then_quits_on_a_second_press() {
+        let mut app = idle_app();
+        app.input.set("half a prompt");
+        assert_eq!(app.apply(&Action::ClearOrQuit), Outcome::None);
+        assert!(app.input.text().is_empty(), "the line is cleared");
+        assert_eq!(
+            app.apply(&Action::ClearOrQuit),
+            Outcome::Quit,
+            "the second press with an empty line quits"
+        );
+    }
+
+    /// The two presses are a chord, not a habit: after the window it starts over.
+    #[test]
+    fn a_slow_second_press_does_not_count() {
+        let mut app = idle_app();
+        assert_eq!(app.apply(&Action::Escape), Outcome::None);
+        // Backdate the recorded press past the window.
+        app.last_press = Instant::now()
+            .checked_sub(DOUBLE_PRESS * 2)
+            .map(|at| (Press::Escape, at));
+        assert_eq!(
+            app.apply(&Action::Escape),
+            Outcome::None,
+            "a press after the window is a first press again"
+        );
+    }
+
+    /// A second press of a *different* key is not a double press.
+    #[test]
+    fn a_different_key_does_not_pair() {
+        let mut app = idle_app();
+        app.input.set("x");
+        assert_eq!(app.apply(&Action::ClearOrQuit), Outcome::None, "clears");
+        assert_eq!(
+            app.apply(&Action::Escape),
+            Outcome::None,
+            "Esc after Ctrl+C is a first Esc"
+        );
+    }
+
+    #[test]
+    fn alt_c_copies_the_line_and_says_so_when_empty() {
+        let mut app = idle_app();
+        assert_eq!(app.apply(&Action::CopyInput), Outcome::None);
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains("nothing")),
+            "an empty line is reported, not silently ignored: {:?}",
+            app.error
+        );
+        app.input.set("copy me");
+        assert_eq!(
+            app.apply(&Action::CopyInput),
+            Outcome::CopyInput("copy me".to_string())
+        );
+    }
+
     #[test]
     fn the_caret_is_positioned_in_columns_not_characters() {
         let mut input = Input::default();

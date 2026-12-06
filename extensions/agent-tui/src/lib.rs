@@ -377,6 +377,24 @@ pub async fn handle_key(
     match outcome {
         Outcome::None => Ok(false),
         Outcome::Quit => Ok(true),
+        Outcome::CopyInput(text) => {
+            // OSC 52: the terminal copies without the interface knowing which
+            // clipboard tool the desktop has, and it works over ssh.
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout();
+            let encoded = base64(text.as_bytes());
+            write!(stdout, "\x1b]52;c;{encoded}\x07")
+                .and_then(|()| stdout.flush())
+                .map_err(|error| FrontendError::Io(error.to_string()))?;
+            app.record_notice("line copied to the clipboard");
+            Ok(false)
+        }
+        Outcome::OpenSessions => {
+            if !sessions::open(app, api) {
+                app.record_error("a prompt is already open; answer or close it first");
+            }
+            Ok(false)
+        }
         Outcome::Abort => {
             api.abort();
             Ok(false)
@@ -420,6 +438,36 @@ async fn apply_mode(app: &mut AppState, api: &dyn FrontendApi, id: &str) {
         }
         Err(error) => app.record_error(format!("mode: {error}")),
     }
+}
+
+/// Standard base64 (RFC 4648), for the OSC 52 clipboard sequence.
+///
+/// Inline rather than a dependency: the alphabet and three lines of bit shuffling
+/// are the whole algorithm, and the interface needs it once.
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let quad = [
+            b[0] >> 2,
+            (b[0] & 0b11) << 4 | b[1] >> 4,
+            (b[1] & 0b1111) << 2 | b[2] >> 6,
+            b[2] & 0b11_1111,
+        ];
+        for (index, value) in quad.iter().enumerate() {
+            if index < chunk.len() + 1 {
+                out.push(char::from(ALPHABET[*value as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// True for the keys that keep their global meaning while a request is open.

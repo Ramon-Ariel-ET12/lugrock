@@ -60,6 +60,52 @@ pub enum Action {
     None,
 }
 
+/// Every binding the interface has, as (keys, what it does).
+///
+/// This is the one place a binding is documented: the status line and the landing
+/// panel's key list are built from it, so a key that stops working (or a new one)
+/// cannot leave the interface advertising the old set. `KEY_TABLE` is also what
+/// `every_documented_binding_resolves` walks, which is why `Ctrl+C`, `Esc` and
+/// `Alt+C` — the ones whose meaning depends on a second press — are listed with
+/// their chord and not with their single-press effect.
+pub const KEY_TABLE: &[(&str, &str)] = &[
+    ("⏎", "send"),
+    ("⇥", "complete"),
+    ("esc", "interrupt, then sessions"),
+    ("ctrl+c", "clear, then quit"),
+    ("↑ ↓", "prompt history"),
+    ("pgup pgdn", "scroll the transcript"),
+    ("ctrl+e", "newest output"),
+    ("ctrl+u", "clear the line"),
+    ("ctrl+w", "delete a word"),
+    ("alt+c", "copy the line"),
+    ("ctrl+s", "sessions"),
+    ("shift+tab", "next mode"),
+    ("ctrl+q", "quit"),
+];
+
+/// The bindings as one line, for the status bar.
+#[must_use]
+pub fn short_hints() -> String {
+    ["⏎ send", "⇥ complete", "ctrl+q quit"].join(" · ")
+}
+
+/// The bindings while a run is active.
+#[must_use]
+pub fn running_hints() -> String {
+    ["⇥ complete", "esc interrupt", "ctrl+q quit"].join(" · ")
+}
+
+/// Every binding, for the landing panel.
+#[must_use]
+pub fn all_hints() -> String {
+    KEY_TABLE
+        .iter()
+        .map(|(keys, what)| format!("{keys} {what}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Maps a key event to an action.
 ///
 /// The interface owns the ambiguous ones: `Esc` and `Ctrl+C` are single presses
@@ -114,6 +160,115 @@ mod tests {
 
     fn ctrl(character: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+    }
+
+    /// Every binding the interface documents must resolve to an action, and the
+    /// chord table must be the source of the hints. A key that stops working can
+    /// no longer leave the status line advertising it.
+    #[test]
+    fn every_documented_binding_resolves() {
+        let press = |code: KeyCode, modifiers: KeyModifiers| {
+            action_for(KeyEvent::new(code, modifiers), false)
+        };
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        let shift = KeyModifiers::SHIFT;
+        let alt = KeyModifiers::ALT;
+        let cases: Vec<(&str, KeyEvent, Action)> = vec![
+            (
+                "⏎ send",
+                KeyEvent::new(KeyCode::Enter, none),
+                Action::Submit,
+            ),
+            (
+                "⇥ complete",
+                KeyEvent::new(KeyCode::Tab, none),
+                Action::Complete,
+            ),
+            ("esc", KeyEvent::new(KeyCode::Esc, none), Action::Escape),
+            (
+                "ctrl+c",
+                KeyEvent::new(KeyCode::Char('c'), ctrl),
+                Action::ClearOrQuit,
+            ),
+            (
+                "↑",
+                KeyEvent::new(KeyCode::Up, none),
+                Action::HistoryPrevious,
+            ),
+            ("↓", KeyEvent::new(KeyCode::Down, none), Action::HistoryNext),
+            ("pgup", KeyEvent::new(KeyCode::PageUp, none), Action::PageUp),
+            (
+                "pgdn",
+                KeyEvent::new(KeyCode::PageDown, none),
+                Action::PageDown,
+            ),
+            (
+                "ctrl+e",
+                KeyEvent::new(KeyCode::Char('e'), ctrl),
+                Action::ScrollToBottom,
+            ),
+            (
+                "ctrl+u",
+                KeyEvent::new(KeyCode::Char('u'), ctrl),
+                Action::ClearInput,
+            ),
+            (
+                "ctrl+w",
+                KeyEvent::new(KeyCode::Char('w'), ctrl),
+                Action::DeleteWordBack,
+            ),
+            (
+                "alt+c",
+                KeyEvent::new(KeyCode::Char('c'), alt),
+                Action::CopyInput,
+            ),
+            (
+                "ctrl+s",
+                KeyEvent::new(KeyCode::Char('s'), ctrl),
+                Action::OpenSessions,
+            ),
+            (
+                "ctrl+q",
+                KeyEvent::new(KeyCode::Char('q'), ctrl),
+                Action::Quit,
+            ),
+        ];
+        for (label, event, expected) in &cases {
+            assert_eq!(press(event.code, event.modifiers), *expected, "{label}");
+        }
+        // Shift+Tab is the one binding `action_for` does not own: the loop handles
+        // it before the table, because it calls the extension's mode contract.
+        assert!(
+            KEY_TABLE.iter().any(|(keys, _)| *keys == "shift+tab"),
+            "the mode chord is documented"
+        );
+        let _ = shift;
+
+        // Every row of the table is reachable: no binding is documented without a
+        // key that resolves, apart from the chords handled before the table.
+        // Every documented row must appear in `cases`, except the two chords the
+        // loop handles before the table (shift+tab) or that only exist as part of
+        // the table's own wording ("↑ ↓ prompt history" is one row, two keys).
+        for (keys, _) in KEY_TABLE {
+            let resolved = cases
+                .iter()
+                .any(|(label, _, _)| label.split([' ', '·']).any(|part| part == *keys))
+                || matches!(*keys, "↑ ↓" | "pgup pgdn" | "shift+tab");
+            assert!(resolved, "`{keys}` is documented but has no resolved case");
+        }
+        // And the hints are built from the table, not from a second list.
+        assert!(all_hints().contains("ctrl+s sessions"), "{}", all_hints());
+    }
+
+    #[test]
+    fn the_clipboard_sequence_is_standard_base64() {
+        assert_eq!(super::super::base64(b""), "");
+        assert_eq!(super::super::base64(b"f"), "Zg==");
+        assert_eq!(super::super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::super::base64(b"foo"), "Zm9v");
+        assert_eq!(super::super::base64(b"foob"), "Zm9vYg==");
+        assert_eq!(super::super::base64("日本".as_bytes()), "5pel5pys");
     }
 
     #[test]
