@@ -151,6 +151,39 @@ let events = open_sse_with(|| client.post(url).json(&body), &cancel, my_classifi
 // are already applied; `my_classifier` only refines a status the vendor owns.
 ```
 
+**The stream driver.** A protocol decoder does not write the frame loop. It
+implements `wire::Format` — one method for a wire event, one for the finish
+sequence — and `wire::drive` runs the rest:
+
+```rust
+use provider_protocols::wire::{Format, Pump, drive};
+
+struct MyDecoder { usage: Usage, stop: Option<StopReason> }
+
+impl Format for MyDecoder {
+    fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
+        let Ok(value) = event.json() else { return };
+        if let Some(text) = field_str(&value, "delta") {
+            let events = pump.partial().text(text);
+            pump.emit(events);
+        }
+        if let Some(reason) = field_str(&value, "stop_reason") {
+            pump.mark_terminal();
+            self.stop = Some(stop_reason(reason));
+        }
+    }
+    fn close(&mut self, pump: &mut Pump) { pump.close_blocks(); }
+    fn usage(&self) -> Usage { self.usage }
+    fn stop(&self) -> Option<StopReason> { self.stop }
+}
+
+let stream = drive(events, assistant_message, MyDecoder { .. });
+```
+
+`drive` owns the queue, the `[DONE]` sentinel, the "no terminal event" error and
+the order of the terminal event, so a new protocol writes its vocabulary and its
+request body — nothing else.
+
 `classify_with(status, body, my_rule)` runs the vendor rule first and the shared
 table second, so a gateway-specific refusal code is stated where it belongs.
 Usage comes from `ChatUsage`/`ResponsesUsage`/`AnthropicUsage`, each with a

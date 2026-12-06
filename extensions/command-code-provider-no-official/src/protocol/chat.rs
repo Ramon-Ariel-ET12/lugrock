@@ -5,17 +5,13 @@
 //! chunk without any opt-in flag.
 
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
 
-use futures::StreamExt;
 use harness_api::{
-    AssistantMessage, CompletionRequest, Content, Message, PartialResponse, ProviderEvent,
-    ProviderStream, StopReason,
+    AssistantMessage, CompletionRequest, Content, Message, ProviderStream, StopReason, Usage,
 };
+use provider_protocols::wire::{Format, Pump};
+use provider_protocols::{ChatUsage, SseEvent, SseStream, field_str, field_u64};
 use serde_json::{Value, json};
-
-use super::{SseEvent, SseStream, field_str, field_u64};
-use provider_protocols::ChatUsage;
 
 /// Builds the request body.
 #[must_use]
@@ -136,89 +132,63 @@ struct ToolBuffer {
     arguments: String,
 }
 
+/// Decoding state: the tool calls in progress, the usage and the stop reason.
+///
+/// The response and its event queue belong to the shared driver
+/// ([`provider_protocols::wire::Pump`]); what is left here is what the chat wire
+/// actually says.
+#[derive(Default)]
 struct ChatDecoder {
-    events: SseStream,
-    partial: PartialResponse,
-    pending: VecDeque<ProviderEvent>,
     tools: BTreeMap<u64, ToolBuffer>,
-    usage: harness_api::Usage,
+    usage: Usage,
     stop: Option<StopReason>,
     raw_stop: Option<String>,
-    terminal: bool,
-    finished: bool,
 }
 
 /// Turns a chat-completions SSE stream into normalised provider events.
 #[must_use]
 pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
-    let (partial, start) = PartialResponse::start(message);
-    let mut pending = VecDeque::new();
-    pending.push_back(start);
-    let state = ChatDecoder {
-        events,
-        partial,
-        pending,
-        tools: BTreeMap::new(),
-        usage: harness_api::Usage::default(),
-        stop: None,
-        raw_stop: None,
-        terminal: false,
-        finished: false,
-    };
-    Box::pin(futures::stream::unfold(state, |mut state| async move {
-        loop {
-            if let Some(event) = state.pending.pop_front() {
-                return Some((event, state));
-            }
-            if state.finished {
-                return None;
-            }
-            match state.events.next().await {
-                Some(Ok(event)) => state.handle(&event),
-                Some(Err(error)) => {
-                    state.fail(&error.to_string());
-                }
-                None => {
-                    // A stream that just stops is not a finished response. The
-                    // documented shape carries `[DONE]` or a `finish_reason`;
-                    // anything else is reported instead of fabricated as `Done`.
-                    if state.terminal {
-                        state.complete();
-                    } else {
-                        state.fail_unterminated();
-                    }
-                }
-            }
+    provider_protocols::wire::drive(events, message, ChatDecoder::default())
+}
+
+impl Format for ChatDecoder {
+    fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
+        let Ok(value) = event.json() else {
+            // A payload that is not JSON cannot be decoded as a delta; the
+            // driver has no error channel for a single frame, so it is dropped
+            // and the missing terminal event is what the stream reports.
+            return;
+        };
+        self.handle_value(pump, &value);
+    }
+
+    fn close(&mut self, pump: &mut Pump) {
+        pump.close_blocks();
+        for buffer in std::mem::take(&mut self.tools).into_values() {
+            pump.add_tool_call(&buffer.id, &buffer.name, &buffer.arguments);
         }
-    }))
+    }
+
+    fn usage(&self) -> Usage {
+        self.usage
+    }
+
+    fn stop(&self) -> Option<StopReason> {
+        self.stop
+    }
+
+    fn raw_stop(&self) -> Option<String> {
+        self.raw_stop.clone()
+    }
 }
 
 impl ChatDecoder {
-    fn handle(&mut self, event: &SseEvent) {
-        if event.is_done() {
-            self.terminal = true;
-            self.complete();
-            return;
-        }
-        if event.data.trim().is_empty() {
-            return;
-        }
-        let value = match event.json() {
-            Ok(value) => value,
-            Err(error) => {
-                self.fail(&error.to_string());
-                return;
-            }
-        };
-        self.handle_value(&value);
-    }
-
-    fn handle_value(&mut self, value: &Value) {
+    fn handle_value(&mut self, pump: &mut Pump, value: &Value) {
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
             let message = field_str(error, "message")
                 .unwrap_or("provider returned an error event")
                 .to_string();
-            self.fail(&message);
+            pump.fail(&message);
             return;
         }
 
@@ -235,12 +205,12 @@ impl ChatDecoder {
             if let Some(reasoning) =
                 field_str(delta, "reasoning").or_else(|| field_str(delta, "reasoning_content"))
             {
-                let events = self.partial.thinking(reasoning);
-                self.pending.extend(events);
+                let events = pump.partial().thinking(reasoning);
+                pump.emit(events);
             }
             if let Some(content) = field_str(delta, "content") {
-                let events = self.partial.text(content);
-                self.pending.extend(events);
+                let events = pump.partial().text(content);
+                pump.emit(events);
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
@@ -249,16 +219,13 @@ impl ChatDecoder {
             }
         }
         if let Some(reason) = field_str(choice, "finish_reason") {
-            self.terminal = true;
+            pump.mark_terminal();
             self.raw_stop = Some(reason.to_string());
             self.stop = Some(match reason {
                 "length" | "max_tokens" => StopReason::Length,
                 "tool_calls" | "function_call" => StopReason::ToolUse,
                 _ => StopReason::Stop,
             });
-        }
-        if field_u64(choice, "index").is_none() && choice.get("delta").is_none() {
-            // Non-streaming shape: nothing to do for the stream decoder.
         }
     }
 
@@ -277,45 +244,13 @@ impl ChatDecoder {
             }
         }
     }
-
-    fn complete(&mut self) {
-        if self.finished {
-            return;
-        }
-        let had_tools = !self.tools.is_empty();
-        self.pending.extend(self.partial.close());
-        for buffer in std::mem::take(&mut self.tools).into_values() {
-            let events = self
-                .partial
-                .add_tool_call(&buffer.id, &buffer.name, &buffer.arguments);
-            self.pending.extend(events);
-        }
-        let stop = match self.stop {
-            Some(stop) => stop,
-            None if had_tools => StopReason::ToolUse,
-            None => StopReason::Stop,
-        };
-        let event = self.partial.finish(self.usage, stop, self.raw_stop.clone());
-        self.pending.push_back(event);
-        self.finished = true;
-    }
-
-    fn fail(&mut self, message: &str) {
-        let event = self.partial.fail(message);
-        self.pending.push_back(event);
-        self.finished = true;
-    }
-
-    /// Reports a stream that stopped without a terminal event.
-    fn fail_unterminated(&mut self) {
-        self.fail(harness_api::NOT_TERMINATED);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{ApiFormat, ModelId, ModelInfo, ProviderId, ThinkingLevel};
+    use futures::StreamExt;
+    use harness_api::{ApiFormat, ModelId, ModelInfo, ProviderEvent, ProviderId, ThinkingLevel};
 
     fn model() -> ModelInfo {
         ModelInfo {

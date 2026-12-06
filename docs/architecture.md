@@ -5,7 +5,7 @@
 | Crate | Role | May depend on |
 |---|---|---|
 | `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. Also the pure pieces every provider shares (`PartialResponse`, `parse_tool_arguments`, `merged_sections`). No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
-| `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
+| `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort, and the stream driver `wire::drive` every decoder plugs into. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, model → route selection, the three wire formats' encoders and decoders, ZDR, the body limit, free-model cost safety and its preferred default model. | `harness-api`, `provider-protocols`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
@@ -39,7 +39,7 @@ Three layers, and each one has a rule:
 | Layer | Holds | Must not |
 |---|---|---|
 | `harness-api` | pure transformations over contract types: block assembly (`PartialResponse`), argument salvage, the system-section merge rule, one wording for an unterminated stream | gain I/O or `reqwest` |
-| `provider-protocols` | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort | gain `harness-core`, an extension, a UI, or any vendor fact |
+| `provider-protocols` | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort, and the stream driver (`wire::drive` plus the `Format` trait) | gain `harness-core`, an extension, a UI, or any vendor fact |
 | the provider extension | vendor facts only: endpoints, auth, catalog, route choice, cost policy, ZDR, body limit, quirks, its preferred default model | grow back a second copy of the layer above |
 
 Vendor policy never moves down. A provider that owns one status passes its own
@@ -50,9 +50,22 @@ A second provider on an existing protocol therefore reuses the transport, the
 error table and the usage mapping, and writes only its encoders/decoders — which
 are the part a profile cannot generalise without inventing vendor facts.
 
-The three adapters (`protocol/chat.rs`, `responses.rs`, `messages.rs`) remain in
-the provider until a second provider needs them; extracting them is a separate,
-visible step rather than a speculative abstraction.
+The stream frame is shared. Every protocol decoder implements
+`provider_protocols::wire::Format`: `frame` says what one wire event means and
+`close` appends the tool calls still in progress. `wire::drive` owns the rest —
+opening the response, the event queue, the end marker, [`NOT_TERMINATED`] and the
+terminal event — so a third protocol writes its vocabulary and nothing else. What
+stays in each module is the protocol's own: its request body and its event shapes.
+
+`crates/provider-protocols/tests/` (in the provider crate,
+`tests/equivalence.rs`) holds one logical response expressed in all three wire
+shapes and asserts they decode identically. That test is what keeps the shared
+driver honest: a protocol that drifts fails it immediately.
+
+`ProviderError::Refused` carries a vendor policy refusal (zero-data-retention
+routing with no capable upstream, a region restriction, a content policy) as the
+vendor's own code plus the provider's wording. The contract says what happened;
+the provider says why.
 
 ### Why there is no `harness-extension-api` crate
 

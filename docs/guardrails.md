@@ -168,11 +168,34 @@ matches decides. Specificity does not reorder the tiers, and a `deny` cannot be
 lifted by an `allow`.
 ```
 
-Merge rules: the workspace file wins for scalars (`mode`, `redact`, each
-`sandbox` key); rules from both files apply together and the strictest decision
+Merge rules: rules from both files apply together and the strictest decision
 wins. A file that exists but cannot be read is **fatal** — Guardrails then refuses
 every tool call instead of running with a policy nobody can see, and
 `/guardrails` shows the reason.
+
+### The trust boundary
+
+The workspace file arrives with the checkout, so it is written by whoever wrote the
+repository, not by the person running the command. It may only **tighten** the
+protections. These keys are user-only and are ignored with a diagnostic that names
+them when a workspace file sets them:
+
+| Key | What it would switch off |
+|---|---|
+| `redact: false` | the tool-output filter |
+| `sandbox: {mode: off}` | the kernel boundary |
+| `sandbox: {network: allow}` | the network boundary |
+| `sandbox: {launcher: …}` | which binary enforces the boundary |
+| `sensitive: {allow: […]}` | exemptions from the sensitive floor |
+
+A mode file that redefines `plan` or `auto` is refused from either source: the
+built-in modes are a floor, not defaults. `mode:` itself may still be set by the
+workspace file, because choosing a stricter or looser *built-in* mode is the
+project's call — the floor inside every mode does not move.
+
+Everything else a workspace file can do it should: adding `deny` and `ask` rules,
+`commands.allow` for the project's own commands, `sandbox.extra_write` for its
+build directory, and `sensitive.extra` for its own secret patterns.
 
 The shipped binary sets `require_tool_policy`: if the policy extension fails to
 load or is reloaded away, the runtime refuses every tool call ("No tool policy is
@@ -255,6 +278,26 @@ Three layers:
 Layers 1 and 2 are heuristics, and layer 3 is a filter. A secret with no
 recognisable shape, split across lines, or encoded can still reach the model. The
 documentation says so rather than implying otherwise.
+
+### The child's environment
+
+The `bash` tool does not hand the harness's environment to the shell. It runs with
+`env_clear()` and passes on an allowlist only:
+
+```text
+PATH HOME USER LOGNAME TERM TMPDIR PWD SHELL LANG LC_ALL LC_CTYPE
+```
+
+plus `PAGER`, `GIT_PAGER` and `GIT_TERMINAL_PROMPT` so a command cannot hang on a
+pager or a credential prompt. The provider key, `CMD_ALLOW_PAID` and every other
+variable the harness holds are therefore invisible to a command — the shortest
+exfiltration path (`printenv | base64 -w0`, whose output has no token shape) has
+nothing to read. The Landlock launcher applies the same rule when it builds the
+command it execs.
+
+Printing the environment is still not treated as harmless: `printenv` and `env`
+with no command report an `environment` effect, which the shipped modes answer
+with `ask` in `auto` and `deny` in `plan`.
 
 ## Session and temporary isolation
 

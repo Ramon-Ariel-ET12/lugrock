@@ -346,7 +346,7 @@ pub fn is_context_overflow(error: &ProviderError) -> bool {
         | ProviderError::PermissionDenied { message, .. }
         | ProviderError::InvalidRequest { message, .. }
         | ProviderError::RateLimited { message, .. }
-        | ProviderError::ZdrUnavailable { message, .. } => is_context_overflow_text(message),
+        | ProviderError::Refused { message, .. } => is_context_overflow_text(message),
         ProviderError::Other(message) | ProviderError::Protocol(message) => {
             is_context_overflow_text(message)
         }

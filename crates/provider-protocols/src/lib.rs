@@ -11,6 +11,7 @@
 //! | [`usage`] | the three wire usage shapes → [`harness_api::Usage`] |
 //! | [`json`] | null-tolerant field readers for hand-parsed payloads |
 //! | [`request`] | request parameters derived from model metadata |
+//! | [`wire`] | the stream driver a protocol decoder plugs into |
 //!
 //! It depends on [`harness_api`] and on HTTP/serialization libraries, never on
 //! `harness-core`, on an extension, or on a user interface: the runtime stays
@@ -31,6 +32,7 @@ pub mod json;
 pub mod request;
 pub mod sse;
 pub mod usage;
+pub mod wire;
 
 pub use error::{
     ErrorBody, classify, classify_with, from_response, parse_error_body, retryable_status,
@@ -39,3 +41,4 @@ pub use json::{field_bool, field_object, field_str, field_u64};
 pub use request::advertised_reasoning_effort;
 pub use sse::{MAX_ATTEMPTS, SseEvent, SseStream, open_sse, open_sse_with, retry_delay};
 pub use usage::{AnthropicUsage, ChatUsage, ResponsesUsage};
+pub use wire::{Format, Pump, drive};

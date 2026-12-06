@@ -5,18 +5,13 @@
 //! live catalog advertise `/chat/completions` and `/responses`, so this path
 //! has no live coverage by design (see docs/limitations.md).
 
-use std::collections::VecDeque;
-
-use futures::StreamExt;
 use harness_api::{
-    AssistantMessage, CompletionRequest, Content, Message, ModelCapability, PartialResponse,
-    ProviderEvent, ProviderStream, StopReason, Support, Usage,
+    AssistantMessage, CompletionRequest, Content, Message, ModelCapability, ProviderStream,
+    StopReason, Support, Usage,
 };
+use provider_protocols::wire::{Format, Pump};
+use provider_protocols::{AnthropicUsage, SseEvent, SseStream, field_str};
 use serde_json::{Value, json};
-
-use super::{SseEvent, SseStream, field_str};
-
-use provider_protocols::AnthropicUsage;
 
 /// Builds the request body.
 #[must_use]
@@ -212,73 +207,30 @@ fn thinking_effort(request: &CompletionRequest) -> &'static str {
     }
 }
 
+/// Decoding state: usage, the stop reason and the tool call in progress.
+///
+/// The response and its event queue belong to the shared driver; what stays here
+/// is the Anthropic vocabulary. Its tool calls are streamed as block deltas and
+/// completed by `content_block_stop`, so the identity of the open call is state
+/// this decoder owns.
+#[derive(Default)]
 struct MessagesDecoder {
-    events: SseStream,
-    partial: PartialResponse,
-    pending: VecDeque<ProviderEvent>,
     usage: Usage,
     raw_stop: Option<String>,
     /// Identity of the tool call opened by `content_block_start`.
     open_tool: Option<(String, String)>,
-    terminal: bool,
-    finished: bool,
 }
 
 /// Turns an Anthropic Messages SSE stream into normalised provider events.
 #[must_use]
 pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
-    let (partial, start) = PartialResponse::start(message);
-    let mut pending = VecDeque::new();
-    pending.push_back(start);
-    let state = MessagesDecoder {
-        events,
-        partial,
-        pending,
-        usage: Usage::default(),
-        raw_stop: None,
-        open_tool: None,
-        terminal: false,
-        finished: false,
-    };
-    Box::pin(futures::stream::unfold(state, |mut state| async move {
-        loop {
-            if let Some(event) = state.pending.pop_front() {
-                return Some((event, state));
-            }
-            if state.finished {
-                return None;
-            }
-            match state.events.next().await {
-                Some(Ok(event)) => state.handle(&event),
-                Some(Err(error)) => state.fail(&error.to_string()),
-                None => {
-                    if state.terminal {
-                        state.complete();
-                    } else {
-                        state.fail(harness_api::NOT_TERMINATED);
-                    }
-                }
-            }
-        }
-    }))
+    provider_protocols::wire::drive(events, message, MessagesDecoder::default())
 }
 
-impl MessagesDecoder {
-    fn handle(&mut self, event: &SseEvent) {
-        if event.is_done() {
-            self.terminal = true;
-            self.complete();
+impl Format for MessagesDecoder {
+    fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
+        let Ok(value) = event.json() else {
             return;
-        }
-        if event.data.trim().is_empty() {
-            return;
-        }
-        let value = match event.json() {
-            Ok(value) => value,
-            Err(error) => {
-                self.fail(&error.to_string());
-                return;
-            }
         };
         // The SSE name is authoritative; the payload repeats it as `type`.
         let kind = if event.event.is_empty() || event.event == "message" {
@@ -298,21 +250,20 @@ impl MessagesDecoder {
             }
             "content_block_start" => {
                 if let Some(block) = value.get("content_block") {
-                    self.start_block(block);
+                    self.start_block(pump, block);
                 }
             }
             "content_block_delta" => {
                 if let Some(delta) = value.get("delta") {
-                    self.apply_delta(delta);
+                    self.apply_delta(pump, delta);
                 }
             }
             "content_block_stop" => {
                 if let Some((id, name)) = self.open_tool.take() {
-                    let events = self.partial.tool_call_end(&id, &name);
-                    self.pending.extend(events);
+                    let events = pump.partial().tool_call_end(&id, &name);
+                    pump.emit(events);
                 } else {
-                    let events = self.partial.close();
-                    self.pending.extend(events);
+                    pump.close_blocks();
                 }
             }
             "message_delta" => {
@@ -327,38 +278,64 @@ impl MessagesDecoder {
                     self.usage = parsed.merge_into(self.usage);
                 }
             }
-            "message_stop" => {
-                self.terminal = true;
-                self.complete();
-            }
+            "message_stop" => pump.mark_terminal(),
             "error" => {
                 let message = value
                     .get("error")
                     .and_then(|error| field_str(error, "message"))
                     .unwrap_or("the message failed");
-                self.fail(message);
+                pump.fail(message);
             }
             _ => {}
         }
     }
 
-    fn start_block(&mut self, block: &Value) {
+    fn close(&mut self, pump: &mut Pump) {
+        // A tool call that never saw `content_block_stop` is completed here, so
+        // its arguments are not silently dropped.
+        if let Some((id, name)) = self.open_tool.take() {
+            let events = pump.partial().tool_call_end(&id, &name);
+            pump.emit(events);
+        }
+        pump.close_blocks();
+    }
+
+    fn usage(&self) -> Usage {
+        self.usage
+    }
+
+    fn stop(&self) -> Option<StopReason> {
+        Some(match self.raw_stop.as_deref() {
+            Some("max_tokens") => StopReason::Length,
+            Some("tool_use") => StopReason::ToolUse,
+            // `end_turn`, `stop_sequence`, an unknown reason or no reason at all.
+            Some(_) | None => StopReason::Stop,
+        })
+    }
+
+    fn raw_stop(&self) -> Option<String> {
+        self.raw_stop.clone()
+    }
+}
+
+impl MessagesDecoder {
+    fn start_block(&mut self, pump: &mut Pump, block: &Value) {
         let block_type = field_str(block, "type").unwrap_or_default();
         match block_type {
             "text" => {
                 if let Some(text) = field_str(block, "text")
                     && !text.is_empty()
                 {
-                    let events = self.partial.text(text);
-                    self.pending.extend(events);
+                    let events = pump.partial().text(text);
+                    pump.emit(events);
                 }
             }
             "thinking" => {
                 if let Some(thinking) = field_str(block, "thinking")
                     && !thinking.is_empty()
                 {
-                    let events = self.partial.thinking(thinking);
-                    self.pending.extend(events);
+                    let events = pump.partial().thinking(thinking);
+                    pump.emit(events);
                 }
             }
             "tool_use" => {
@@ -373,155 +350,114 @@ impl MessagesDecoder {
         }
     }
 
-    fn apply_delta(&mut self, delta: &Value) {
+    fn apply_delta(&mut self, pump: &mut Pump, delta: &Value) {
         let delta_type = field_str(delta, "type").unwrap_or_default();
         match delta_type {
             "text_delta" => {
                 if let Some(text) = field_str(delta, "text") {
-                    let events = self.partial.text(text);
-                    self.pending.extend(events);
+                    let events = pump.partial().text(text);
+                    pump.emit(events);
                 }
             }
             "thinking_delta" => {
                 if let Some(thinking) = field_str(delta, "thinking") {
-                    let events = self.partial.thinking(thinking);
-                    self.pending.extend(events);
+                    let events = pump.partial().thinking(thinking);
+                    pump.emit(events);
                 }
             }
             "input_json_delta" => {
                 if let Some(partial) = field_str(delta, "partial_json")
                     && let Some((id, name)) = self.open_tool.clone()
                 {
-                    let events = self.partial.tool_arguments(&id, &name, partial);
-                    self.pending.extend(events);
+                    let events = pump.partial().tool_arguments(&id, &name, partial);
+                    pump.emit(events);
                 }
             }
             _ => {}
         }
-    }
-
-    fn complete(&mut self) {
-        if self.finished {
-            return;
-        }
-        if let Some((id, name)) = self.open_tool.take() {
-            let events = self.partial.tool_call_end(&id, &name);
-            self.pending.extend(events);
-        }
-        self.pending.extend(self.partial.close());
-        let stop = match self.raw_stop.as_deref() {
-            Some("max_tokens") => StopReason::Length,
-            Some("tool_use") => StopReason::ToolUse,
-            // `end_turn`, `stop_sequence`, an unknown reason or no reason at all.
-            Some(_) | None => StopReason::Stop,
-        };
-        let event = self.partial.finish(self.usage, stop, self.raw_stop.clone());
-        self.pending.push_back(event);
-        self.finished = true;
-    }
-
-    fn fail(&mut self, message: &str) {
-        let event = self.partial.fail(message);
-        self.pending.push_back(event);
-        self.finished = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{ApiFormat, ModelId, ModelInfo, ProviderId, ThinkingLevel};
+    use futures::StreamExt as _;
+    use harness_api::{ApiFormat, ModelId, ModelInfo, ProviderEvent, ProviderId, ThinkingLevel};
+    use std::sync::Arc;
 
-    struct Decoder {
-        inner: MessagesDecoder,
-    }
-
-    fn decoder() -> Decoder {
-        let message = AssistantMessage::pending(
+    fn template() -> AssistantMessage {
+        AssistantMessage::pending(
             ApiFormat::AnthropicMessages,
             ProviderId::new("command-code"),
             "claude-test",
             ThinkingLevel::Off,
-        );
-        let (partial, start) = PartialResponse::start(message);
-        let mut pending = VecDeque::new();
-        pending.push_back(start);
-        Decoder {
-            inner: MessagesDecoder {
-                events: Box::pin(futures::stream::empty()),
-                partial,
-                pending,
-                usage: Usage::default(),
-                raw_stop: None,
-                open_tool: None,
-                terminal: false,
-                finished: false,
-            },
+        )
+    }
+
+    /// Drives the real decoder through the shared stream driver, so the frame
+    /// loop is covered as well as the vocabulary.
+    async fn decode(frames: Vec<SseEvent>) -> Vec<ProviderEvent> {
+        let frames: SseStream = Box::pin(futures::stream::iter(frames.into_iter().map(Ok)));
+        stream(frames, template()).collect().await
+    }
+
+    fn frame(name: &str, value: &Value) -> SseEvent {
+        SseEvent {
+            event: name.into(),
+            data: value.to_string(),
         }
     }
 
-    #[allow(clippy::needless_pass_by_value)]
-    fn feed(decoder: &mut Decoder, name: &str, value: Value) {
-        let event = SseEvent {
-            event: name.into(),
-            data: value.to_string(),
-        };
-        decoder.inner.handle(&event);
-    }
-
-    #[test]
-    fn decodes_text_thinking_and_tool_use() {
-        let mut decoder = decoder();
-        feed(
-            &mut decoder,
-            "message_start",
-            json!({"type":"message_start","message":{"usage":{"input_tokens":25,"cache_creation_input_tokens":7,"cache_read_input_tokens":3}}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_start",
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_start",
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_start",
-            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_time"}}),
-        );
-        feed(
-            &mut decoder,
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"tz\":\"UTC\"}"}}),
-        );
-        feed(
-            &mut decoder,
-            "message_delta",
-            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
-        );
-        feed(&mut decoder, "message_stop", json!({"type":"message_stop"}));
-
-        let events: Vec<ProviderEvent> = decoder.inner.pending.drain(..).collect();
-        let message = events
+    fn done_message(events: &[ProviderEvent]) -> Arc<AssistantMessage> {
+        events
             .iter()
             .find_map(|event| match event {
                 ProviderEvent::Done { message } => Some(message.clone()),
                 _ => None,
             })
-            .expect("done event");
+            .expect("done event")
+    }
+
+    #[tokio::test]
+    async fn decodes_text_thinking_and_tool_use() {
+        let events = decode(vec![
+            frame(
+                "message_start",
+                &json!({"type":"message_start","message":{"usage":{"input_tokens":25,"cache_creation_input_tokens":7,"cache_read_input_tokens":3}}}),
+            ),
+            frame(
+                "content_block_start",
+                &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+            ),
+            frame(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            ),
+            frame(
+                "content_block_start",
+                &json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            ),
+            frame(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}),
+            ),
+            frame(
+                "content_block_start",
+                &json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_time"}}),
+            ),
+            frame(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"tz\":\"UTC\"}"}}),
+            ),
+            frame(
+                "message_delta",
+                &json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+            ),
+            frame("message_stop", &json!({"type":"message_stop"})),
+        ])
+        .await;
+
+        let message = done_message(&events);
         assert_eq!(message.thinking_content(), "hmm");
         assert_eq!(message.text_content(), "answer");
         let call = *message.tool_calls().first().expect("tool call");
@@ -534,29 +470,53 @@ mod tests {
         assert_eq!(message.usage.cache_write, Some(7));
     }
 
-    #[test]
-    fn maps_max_tokens_to_length() {
-        let mut decoder = decoder();
-        feed(
-            &mut decoder,
-            "message_start",
-            json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
-        );
-        feed(
-            &mut decoder,
-            "message_delta",
-            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}),
-        );
-        feed(&mut decoder, "message_stop", json!({"type":"message_stop"}));
-        let events: Vec<ProviderEvent> = decoder.inner.pending.drain(..).collect();
-        let message = events
-            .iter()
-            .find_map(|event| match event {
-                ProviderEvent::Done { message } => Some(message.clone()),
-                _ => None,
-            })
-            .expect("done");
-        assert_eq!(message.stop_reason, StopReason::Length);
+    #[tokio::test]
+    async fn maps_max_tokens_to_length() {
+        let events = decode(vec![
+            frame(
+                "message_start",
+                &json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+            ),
+            frame(
+                "message_delta",
+                &json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}),
+            ),
+            frame("message_stop", &json!({"type":"message_stop"})),
+        ])
+        .await;
+        assert_eq!(done_message(&events).stop_reason, StopReason::Length);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_without_its_stop_event_is_still_completed() {
+        // The stream ends after the argument deltas but before
+        // `content_block_stop`: the finish sequence must complete the call
+        // rather than drop the arguments.
+        let events = decode(vec![
+            frame(
+                "content_block_start",
+                &json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_2","name":"get_time"}}),
+            ),
+            frame(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"tz\":\"UTC\"}"}}),
+            ),
+            frame(
+                "message_delta",
+                &json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+            ),
+            frame("message_stop", &json!({"type":"message_stop"})),
+        ])
+        .await;
+        let message = done_message(&events);
+        let call = message
+            .tool_calls()
+            .first()
+            .copied()
+            .cloned()
+            .expect("call");
+        assert_eq!(call.id, "toolu_2");
+        assert_eq!(call.arguments, json!({"tz": "UTC"}));
     }
 
     #[test]

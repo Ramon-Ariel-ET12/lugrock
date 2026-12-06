@@ -28,9 +28,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Seconds allowed for the catalog request.
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Longest delay a `Retry-After` header may impose inside one request.
-const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Cached catalog state, replaced atomically after a successful refresh.
 #[derive(Debug, Default)]
 struct CatalogState {
@@ -428,32 +425,26 @@ pub async fn fetch_catalog(
 /// Classifies a failed response, with this gateway's own rule first.
 ///
 /// The shared table in `provider-protocols` knows the generic statuses. A
-/// zero-data-retention refusal arrives as a 422 with a gateway-specific code, and
-/// mapping it to [`ProviderError::ZdrUnavailable`] is a fact about Command Code,
-/// so it is stated here rather than in the shared layer.
+/// zero-data-retention refusal arrives as a 422 with a gateway-specific code;
+/// recognising that code is a fact about Command Code, so it is stated here
+/// rather than in the shared layer. The wording says what the user has to do,
+/// because the gateway refused for a policy reason rather than for a bad request.
 #[must_use]
 pub fn classify_failure(status: u16, body: &str) -> ProviderError {
     provider_protocols::classify_with(status, body, |status, parsed| {
         (status == 422 && parsed.code.as_deref() == Some(ZDR_REFUSAL_CODE)).then(|| {
-            ProviderError::ZdrUnavailable {
+            ProviderError::Refused {
+                code: parsed.code.clone(),
                 model: None,
-                message: parsed.message.clone(),
+                message: format!(
+                    "zero-data-retention routing was requested and no capable upstream serves \
+                     this model, so the request was refused rather than sent without it \
+                     ({})",
+                    parsed.message
+                ),
             }
         })
     })
-}
-
-/// Longest a retry may wait, including a `Retry-After` hint.
-#[must_use]
-pub fn retry_delay(
-    attempt: usize,
-    retry_after: Option<std::time::Duration>,
-) -> std::time::Duration {
-    let backoff = match attempt {
-        0 => std::time::Duration::from_millis(250),
-        _ => std::time::Duration::from_millis(750),
-    };
-    retry_after.map_or(backoff, |after| after.min(MAX_RETRY_AFTER))
 }
 
 /// The model used when `CMD_MODEL` names none.
@@ -519,20 +510,6 @@ pub fn free_model_ids(catalog: &[CatalogModel]) -> Vec<String> {
         .filter(|model| verified_free(&model.info))
         .map(|model| model.info.id.model.clone())
         .collect()
-}
-
-/// Ensures no request is built for a model outside the catalog.
-pub fn validate_model(catalog: &[CatalogModel], model: &ModelInfo) -> Result<Route, ProviderError> {
-    let Some(entry) = catalog
-        .iter()
-        .find(|entry| entry.info.id.model == model.id.model)
-    else {
-        return Err(ProviderError::UnsupportedModel {
-            model: model.id.model.clone(),
-            message: "model is not in the current Command Code catalog".to_string(),
-        });
-    };
-    Ok(entry.route)
 }
 
 /// Shared handle type used by the extension.
@@ -702,8 +679,11 @@ mod tests {
         }
     }
 
+    /// The retry policy is the shared one, not a vendor copy: a provider that
+    /// declared its own bounds would advertise tuning that never happens.
     #[test]
-    fn retry_delay_uses_the_hint_but_stays_bounded() {
+    fn retry_delay_comes_from_the_shared_policy() {
+        use provider_protocols::sse::{MAX_RETRY_AFTER, retry_delay};
         assert_eq!(retry_delay(0, None), std::time::Duration::from_millis(250));
         assert_eq!(
             retry_delay(2, Some(std::time::Duration::from_secs(60))),

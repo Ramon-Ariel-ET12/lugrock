@@ -194,12 +194,19 @@ pub enum ProviderError {
         /// Error message.
         message: String,
     },
-    /// Zero-data-retention routing was requested and no ZDR upstream can serve it.
-    #[error("zero data retention unavailable: {message}")]
-    ZdrUnavailable {
+    /// The provider refused the request under a policy of its own.
+    ///
+    /// A vendor policy — zero-data-retention routing with no capable upstream,
+    /// a region restriction, a content policy — is reported as a refusal with
+    /// the vendor's code rather than as a variant named after one vendor's
+    /// feature: the contract says what happened, the provider says why.
+    #[error("request refused: {message}")]
+    Refused {
+        /// The provider's own error code, when it sent one.
+        code: Option<String>,
         /// Model that was refused, when known.
         model: Option<String>,
-        /// Error message.
+        /// Explanation from the provider, including what policy refused it.
         message: String,
     },
     /// The request was rejected or the endpoint failed.

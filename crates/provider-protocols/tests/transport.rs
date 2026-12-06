@@ -235,7 +235,8 @@ async fn a_vendor_classifier_sees_the_failed_response() {
             |status, body| {
                 classify_with(status, body, |status, parsed| {
                     (parsed.code.as_deref() == Some("vendor_specific_refusal")).then(|| {
-                        ProviderError::ZdrUnavailable {
+                        ProviderError::Refused {
+                            code: parsed.code.clone(),
                             model: None,
                             message: format!("{status}: {}", parsed.message),
                         }
@@ -246,8 +247,9 @@ async fn a_vendor_classifier_sees_the_failed_response() {
         .await,
     );
     match error {
-        ProviderError::ZdrUnavailable { message, .. } => {
+        ProviderError::Refused { code, message, .. } => {
             assert!(message.contains("no upstream"));
+            assert_eq!(code.as_deref(), Some("vendor_specific_refusal"));
         }
         other => panic!("expected the vendor classification, got {other:?}"),
     }

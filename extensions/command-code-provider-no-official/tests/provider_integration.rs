@@ -518,8 +518,9 @@ async fn zdr_refusal_is_surfaced_with_its_code() {
             .await,
     );
     match error {
-        ProviderError::ZdrUnavailable { message, .. } => {
+        ProviderError::Refused { code, message, .. } => {
             assert!(message.contains("zero-data-retention"));
+            assert_eq!(code.as_deref(), Some("cmd_zdr_no_providers"));
         }
         other => panic!("expected a ZDR error, got {other:?}"),
     }

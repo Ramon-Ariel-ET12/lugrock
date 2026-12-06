@@ -435,8 +435,12 @@ Pushing runs the same gates on GitHub Actions (`.github/workflows/ci.yml`), one
 job per step, plus the session-selector end-to-end in a real terminal. The live
 provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY` secret.
 
-Live use needs a Command Code key in the environment or in `.env` (which is
-gitignored):
+Live use needs a Command Code key in the environment or in the user's
+`<config dir>/.env` (`$HARNESS_CONFIG_DIR`, else `$XDG_CONFIG_HOME/own-harness`,
+else `~/.config/own-harness`). A `.env` in the working directory is **never** read:
+it arrives with the checkout, and it could redirect the config directory, the
+sandbox launcher or the shell. Load another file on purpose with `--dotenv PATH`,
+or read none with `--no-dotenv`.
 
 ```env
 CMD_API_KEY=...
