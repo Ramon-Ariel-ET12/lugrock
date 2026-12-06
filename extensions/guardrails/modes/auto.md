@@ -16,6 +16,7 @@ effects:
   network: ask
   code: allow
   unknown: ask
+  environment: ask
   unparseable: ask
 ---
 

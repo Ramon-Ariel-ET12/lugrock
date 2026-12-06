@@ -272,6 +272,30 @@ async fn drain<R: AsyncRead + Unpin>(
     captured
 }
 
+/// Names a child may see. Anything else the harness holds is not passed on.
+pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "TERM", "TMPDIR", "PWD", "SHELL", "LANG", "LC_ALL",
+    "LC_CTYPE",
+];
+
+/// Gives a child the constructed environment this tool runs commands under.
+///
+/// The allowlist above is copied from the harness, and three variables are set so
+/// a command cannot hang on a pager or a credential prompt. Everything else —
+/// `CMD_API_KEY` and any other secret in the harness's environment — is dropped.
+pub fn apply_environment(command: &mut std::process::Command) {
+    command.env_clear();
+    for name in ENVIRONMENT_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0");
+}
+
 /// Runs one command to completion or until the timeout/cancel fires.
 async fn run(
     args: &Args,
@@ -300,14 +324,17 @@ async fn run(
         plain.arg("-c").arg(&args.command);
         plain
     };
+    // The child gets a constructed environment, not an inherited one. A shell
+    // inherits everything the harness holds — including the provider key — and a
+    // command that never touches a path (`printenv | base64`) carries no shape
+    // the output filter would catch, so the value would reach the transcript and
+    // the next provider request.
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PAGER", "cat")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .kill_on_drop(true);
+    apply_environment(command.as_std_mut());
     if let Some(cwd) = &args.cwd {
         command.current_dir(cwd);
     }
@@ -569,6 +596,61 @@ mod tests {
 
     async fn run_args(args: Value) -> ToolResult {
         tool().execute(context(args)).await
+    }
+
+    /// The child must not see a secret the harness holds.
+    ///
+    /// `printenv` is the shortest exfiltration path: it touches no path, so the
+    /// analyzer has no path effect to judge, and its output carries no token
+    /// shape for the filter. The defence is the constructed environment, so the
+    /// property to assert is that the environment handed to the child is exactly
+    /// the allowlist — a variable outside it is never passed on, whatever its
+    /// value is in the harness.
+    #[tokio::test]
+    async fn the_child_environment_is_the_allowlist() {
+        let mut command = std::process::Command::new("/bin/true");
+        apply_environment(&mut command);
+        let env: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().to_string(),
+                    value.map(|value| value.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+
+        for name in env.keys() {
+            assert!(
+                ENVIRONMENT_ALLOWLIST.contains(&name.as_str())
+                    || matches!(name.as_str(), "PAGER" | "GIT_PAGER" | "GIT_TERMINAL_PROMPT"),
+                "`{name}` is not part of the child environment contract"
+            );
+        }
+        assert_eq!(env.get("PAGER").cloned().flatten().as_deref(), Some("cat"));
+        // A secret the harness holds is not in the list, so it is dropped even
+        // when it is set in the process environment.
+        assert!(!env.contains_key("CMD_API_KEY"));
+        assert!(!env.contains_key("CMD_ALLOW_PAID"));
+
+        // And a command that prints the environment sees only what the tool
+        // constructs: the tool's own output cannot contain the key.
+        let result = run_args(json!({"command": "printenv; true"})).await;
+        let printed = result.text_content();
+        // The shell itself adds `SHLVL` and `_`; what matters is that nothing
+        // the harness holds leaks. Every harness secret is checked by name, and
+        // every line the shell printed must have come from what was handed over.
+        for line in printed.lines() {
+            let name = line.split('=').next().unwrap_or_default();
+            assert!(
+                ENVIRONMENT_ALLOWLIST.contains(&name)
+                    || matches!(
+                        name,
+                        "PAGER" | "GIT_PAGER" | "GIT_TERMINAL_PROMPT" | "SHLVL" | "_"
+                    ),
+                "the child printed `{name}`, which is not in the allowlist"
+            );
+        }
     }
 
     #[test]

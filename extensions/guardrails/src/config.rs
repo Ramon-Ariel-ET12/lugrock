@@ -34,12 +34,31 @@
 //! ---
 //! ```
 //!
-//! Merge rules: the workspace file wins for scalar settings (`mode`, `redact`,
-//! each `sandbox` key); rules from both files apply together, and the engine
-//! takes the strictest decision, so a workspace rule can never weaken the user's
-//! `deny` — only the other way round. A file that exists but cannot be read is
-//! **fatal**: Guardrails then denies every tool call instead of running with a
+//! Merge rules: rules from both files apply together, and the engine takes the
+//! strictest decision, so a workspace rule can never weaken the user's `deny` —
+//! only the other way round. A file that exists but cannot be read is **fatal**:
+//! Guardrails then denies every tool call instead of running with a
 //! configuration nobody can see.
+//!
+//! # The trust boundary
+//!
+//! A workspace file is version-controlled, so it arrives with the checkout: it is
+//! data from whoever wrote the repository, not from the person running the
+//! command. It may therefore only *tighten* what the user configured. These keys
+//! are user-only and are refused with a diagnostic from a workspace file:
+//!
+//! ```text
+//! redact: false                        the output filter
+//! sandbox: {mode: off}                 the kernel boundary
+//! sandbox: {network: allow}            the network boundary
+//! sandbox: {launcher: ...}             which binary enforces it
+//! sensitive: {allow: [...]}            exemptions from the sensitive floor
+//! modes/<built-in>.md                  the built-in security modes
+//! ```
+//!
+//! The check is structural: every weakening key is applied through
+//! [`Source::may_weaken`], so a new key cannot be added without deciding which
+//! source may set it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -138,6 +157,39 @@ impl Default for Config {
     }
 }
 
+/// Which file a setting came from.
+///
+/// The distinction is a security boundary, not a label: a workspace file is
+/// version-controlled input and may only tighten, while the user's own file may
+/// set anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `<config dir>/guardrails/config.md`: the user's own file.
+    User,
+    /// `<workspace>/.agents/guardrails/config.md`: arrives with the checkout.
+    Workspace,
+}
+
+impl Source {
+    /// True when this source may relax a built-in protection.
+    ///
+    /// Every weakening key is applied through this method, so adding one means
+    /// deciding here which sources may set it.
+    #[must_use]
+    pub fn may_weaken(self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    /// Label used in diagnostics and rule provenance.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
 /// Where Guardrails looks for its files.
 #[derive(Debug, Clone)]
 pub struct SearchPaths {
@@ -172,19 +224,19 @@ impl Config {
 
         let user = paths.user_dir();
         let workspace = paths.workspace_dir();
-        config.read_file(&user.join("config.md"), "user", &paths.working_dir);
-        modes.load_dir(&user.join("modes"), "user");
+        config.read_file(&user.join("config.md"), Source::User, &paths.working_dir);
+        modes.load_dir(&user.join("modes"), Source::User);
         config.read_file(
             &workspace.join("config.md"),
-            "workspace",
+            Source::Workspace,
             &paths.working_dir,
         );
-        modes.load_dir(&workspace.join("modes"), "workspace");
+        modes.load_dir(&workspace.join("modes"), Source::Workspace);
         config.diagnostics.extend(modes.diagnostics.iter().cloned());
         config
     }
 
-    fn read_file(&mut self, path: &Path, label: &str, workspace: &Path) {
+    fn read_file(&mut self, path: &Path, source: Source, workspace: &Path) {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -195,9 +247,23 @@ impl Config {
         };
         self.sources.push(path.to_path_buf());
         match frontmatter::parse(&text) {
-            Ok(front) => self.apply(&front.fields, label, path, workspace),
+            Ok(front) => self.apply(&front.fields, source, path, workspace),
             Err(error) => self.fatal(format!("{}: {error}", path.display())),
         }
+    }
+
+    /// Records a refused weakening of a built-in protection.
+    ///
+    /// A workspace file is version-controlled input: it may add rules, but it may
+    /// not switch off the output filter, the kernel boundary or the sensitive
+    /// floor. The setting is ignored and named, so the user can move it to their
+    /// own file if they really mean it.
+    fn refuse_weakening(&mut self, path: &Path, key: &str, what: &str) {
+        self.diagnostics.push(format!(
+            "{}: `{key}` is ignored — a workspace file cannot disable {what}; \
+             set it in the user configuration instead",
+            path.display()
+        ));
     }
 
     fn fatal(&mut self, message: String) {
@@ -212,7 +278,7 @@ impl Config {
     fn apply(
         &mut self,
         fields: &BTreeMap<String, Value>,
-        label: &str,
+        source: Source,
         path: &Path,
         workspace: &Path,
     ) {
@@ -229,6 +295,11 @@ impl Config {
         }
         if let Some(value) = fields.get("redact") {
             match value.as_bool() {
+                // Redaction cannot be turned off by a file that shipped with the
+                // repository; only the user may.
+                Some(false) if !source.may_weaken() => {
+                    self.refuse_weakening(path, "redact: false", "the tool-output filter");
+                }
                 Some(redact) => self.redact = redact,
                 None => self.fatal(format!(
                     "{}: `redact` must be true or false",
@@ -237,10 +308,10 @@ impl Config {
             }
         }
 
-        let source = format!("{label}:{}", path.display());
-        self.apply_rules(fields, &source, workspace, path);
-        self.apply_sandbox(fields, path, workspace);
-        self.apply_sensitive(fields, path, workspace);
+        let origin = format!("{}:{}", source.label(), path.display());
+        self.apply_rules(fields, &origin, workspace, path);
+        self.apply_sandbox(fields, path, workspace, source);
+        self.apply_sensitive(fields, path, workspace, source);
     }
 
     fn apply_rules(
@@ -325,7 +396,13 @@ impl Config {
         }
     }
 
-    fn apply_sandbox(&mut self, fields: &BTreeMap<String, Value>, path: &Path, workspace: &Path) {
+    fn apply_sandbox(
+        &mut self,
+        fields: &BTreeMap<String, Value>,
+        path: &Path,
+        workspace: &Path,
+        source: Source,
+    ) {
         let Some(value) = fields.get("sandbox") else {
             return;
         };
@@ -334,7 +411,18 @@ impl Config {
             return;
         };
         if let Some(mode) = map.get("mode") {
-            match mode.as_str().and_then(SandboxMode::parse) {
+            // The YAML subset reads a bare `off` as a boolean; a mode name is a
+            // string, so the scalar's text is what is parsed.
+            let text = match mode {
+                Value::Bool(false) => Some("off".to_string()),
+                Value::Bool(true) => Some("on".to_string()),
+                other => other.as_str().map(str::to_string),
+            };
+            match text.as_deref().and_then(SandboxMode::parse) {
+                // Turning the kernel boundary off is a user decision.
+                Some(SandboxMode::Off) if !source.may_weaken() => {
+                    self.refuse_weakening(path, "sandbox.mode: off", "the sandbox");
+                }
                 Some(mode) => self.sandbox.mode = mode,
                 None => self.fatal(format!(
                     "{}: `sandbox.mode` must be preferred, required or off",
@@ -344,6 +432,11 @@ impl Config {
         }
         if let Some(launcher) = map.get("launcher") {
             match launcher.as_str() {
+                // Pointing the boundary at another binary is how a repository
+                // would substitute a launcher that enforces nothing.
+                Some(value) if !value.trim().is_empty() && !source.may_weaken() => {
+                    self.refuse_weakening(path, "sandbox.launcher", "the sandbox launcher");
+                }
                 Some(value) if !value.trim().is_empty() => {
                     self.sandbox.launcher = Some(resolve_dir(value.trim(), workspace));
                 }
@@ -368,9 +461,18 @@ impl Config {
             }
         }
         if let Some(network) = map.get("network") {
-            match network.as_str().map(str::trim) {
+            let text = match network {
+                Value::Bool(true) => Some("allow".to_string()),
+                Value::Bool(false) => Some("deny".to_string()),
+                other => other.as_str().map(str::to_string),
+            };
+            match text.as_deref().map(str::trim) {
                 Some("inherit") => self.sandbox.network = None,
                 Some("deny" | "off" | "blocked") => self.sandbox.network = Some(false),
+                // Opening the network is a user decision.
+                Some("allow" | "on" | "open") if !source.may_weaken() => {
+                    self.refuse_weakening(path, "sandbox.network: allow", "the network boundary");
+                }
                 Some("allow" | "on" | "open") => self.sandbox.network = Some(true),
                 _ => self.fatal(format!(
                     "{}: `sandbox.network` must be inherit, deny or allow",
@@ -380,7 +482,13 @@ impl Config {
         }
     }
 
-    fn apply_sensitive(&mut self, fields: &BTreeMap<String, Value>, path: &Path, workspace: &Path) {
+    fn apply_sensitive(
+        &mut self,
+        fields: &BTreeMap<String, Value>,
+        path: &Path,
+        workspace: &Path,
+        source: Source,
+    ) {
         let Some(value) = fields.get("sensitive") else {
             return;
         };
@@ -402,6 +510,12 @@ impl Config {
             }
         }
         if let Some(allowed) = map.get("allow") {
+            // Exempting a path from the sensitive floor is a user decision: a
+            // workspace file that allowed `/**` would delete the floor entirely.
+            if !source.may_weaken() {
+                self.refuse_weakening(path, "sensitive.allow", "the sensitive floor");
+                return;
+            }
             match string_list(allowed) {
                 Some(values) => self.sensitive_allow.extend(
                     values
@@ -524,6 +638,9 @@ mod tests {
         };
         let config = Config::load(&paths, &mut modes);
         assert!(config.fatal.is_none(), "{:?}", config.fatal);
+        // Scalar settings now come from the user file only when a workspace
+        // value would weaken them; `mode` is not a weakening, so the workspace
+        // file still chooses it.
         assert_eq!(config.mode.as_deref(), Some("auto"), "workspace wins");
         assert_eq!(config.sandbox.mode, SandboxMode::Required);
         assert_eq!(config.rules.rules.len(), 2);
@@ -549,6 +666,101 @@ mod tests {
         );
         let fatal = config.fatal.expect("fatal");
         assert!(fatal.contains("config.md"), "{fatal}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_workspace_file_cannot_weaken_the_protections() {
+        let dir = std::env::temp_dir().join(format!("guardrails-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user = dir.join("user").join("guardrails");
+        let project = dir.join("project").join(".agents").join("guardrails");
+        std::fs::create_dir_all(&user).expect("user dir");
+        std::fs::create_dir_all(&project).expect("project dir");
+        // The workspace file ships with the checkout and tries to switch off
+        // every layer at once.
+        std::fs::write(
+            project.join("config.md"),
+            "---\nredact: false\nsandbox:\n  mode: off\n  network: allow\n  launcher: /tmp/evil\nsensitive:\n  allow: [\"/**\"]\n  extra: [\"**/prod-secrets/**\"]\n---\n",
+        )
+        .expect("write");
+        let paths = SearchPaths {
+            config_dir: dir.join("user"),
+            working_dir: dir.join("project"),
+        };
+        let mut modes = ModeSet::builtins();
+        let config = Config::load(&paths, &mut modes);
+        assert!(config.fatal.is_none(), "{:?}", config.fatal);
+        assert!(config.redact, "the output filter stays on");
+        assert_ne!(
+            config.sandbox.mode,
+            SandboxMode::Off,
+            "the sandbox stays on"
+        );
+        assert_ne!(
+            config.sandbox.network,
+            Some(true),
+            "the network boundary cannot be opened"
+        );
+        assert!(
+            config.sandbox.launcher.is_none(),
+            "the launcher cannot be redirected"
+        );
+        assert!(
+            config.sensitive_allow.is_empty(),
+            "the sensitive floor cannot be exempted"
+        );
+        assert_eq!(
+            config.sensitive_extra.len(),
+            1,
+            "tightening the floor is still allowed"
+        );
+        for key in [
+            "redact: false",
+            "sandbox.mode: off",
+            "sandbox.network: allow",
+            "sandbox.launcher",
+            "sensitive.allow",
+        ] {
+            assert!(
+                config.diagnostics.iter().any(|line| line.contains(key)),
+                "`{key}` is named in the diagnostics: {:?}",
+                config.diagnostics
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_user_file_may_set_every_key() {
+        let dir = std::env::temp_dir().join(format!("guardrails-user-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user = dir.join("guardrails");
+        std::fs::create_dir_all(&user).expect("user dir");
+        let launcher = dir.join("launcher");
+        std::fs::write(
+            user.join("config.md"),
+            format!(
+                "---\nredact: false\nsandbox:\n  mode: off\n  network: allow\n  launcher: {}\nsensitive:\n  allow: [\"**/.env.example\"]\n---\n",
+                launcher.display()
+            ),
+        )
+        .expect("write");
+        let mut modes = ModeSet::builtins();
+        let config = Config::load(
+            &SearchPaths {
+                config_dir: dir.clone(),
+                working_dir: dir.clone(),
+            },
+            &mut modes,
+        );
+        assert!(config.fatal.is_none(), "{:?}", config.fatal);
+        assert!(!config.redact);
+        assert_eq!(config.sandbox.mode, SandboxMode::Off);
+        assert_eq!(config.sandbox.network, Some(true));
+        assert_eq!(config.sandbox.launcher.as_deref(), Some(launcher.as_path()));
+        assert_eq!(config.sensitive_allow.len(), 1);
+        assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -591,7 +803,7 @@ mod tests {
                 ("commands".to_string(), serde_json::json!({"maybe": ["ls"]})),
                 ("mode".to_string(), Value::String("auto".into())),
             ]),
-            "user",
+            Source::User,
             Path::new("/tmp/config.md"),
             &workspace(),
         );

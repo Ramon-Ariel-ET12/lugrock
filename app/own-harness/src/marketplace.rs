@@ -172,6 +172,32 @@ impl SkillsSh {
     }
 }
 
+/// True when `name` is a single, ordinary path segment.
+///
+/// A skill name reaches `join` and, on removal, `remove_dir_all`. An empty name,
+/// an absolute path, a separator or a `..` component would let it name something
+/// outside the skills root.
+fn valid_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains('\0')
+        && !trimmed.starts_with('-')
+}
+
+fn validate_name(name: &str) -> Result<(), MarketplaceError> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(MarketplaceError::Invalid(format!(
+            "`{name}` is not a skill name: one directory name is required, without a separator"
+        )))
+    }
+}
+
 /// Parses `npx skills find <query>` output.
 ///
 /// Each result is two lines: the identifier and install count, then the
@@ -421,6 +447,10 @@ impl SkillMarketplace for SkillsSh {
         name: &str,
         scope: &InstallScope,
     ) -> Result<RemoveReport, MarketplaceError> {
+        // A name is one directory below a skills root. Without this check,
+        // `/skills remove ../../Documents` would resolve outside it and the
+        // directory would be deleted recursively.
+        validate_name(name)?;
         // What exists now is what "removed" means; the CLI may delete the
         // directory itself, so the check has to happen before it runs.
         let candidates: Vec<PathBuf> = [
@@ -477,6 +507,26 @@ github/awesome-copilot@javascript-typescript-jest 14.8K installs
 jeffallan/claude-skills@typescript-pro 998 installs
 └ https://skills.sh/jeffallan/claude-skills/typescript-pro
 ";
+
+    #[test]
+    fn a_name_is_one_directory_segment() {
+        for name in ["playwright-cli", "my_skill", "skill.v2"] {
+            assert!(valid_name(name), "`{name}` is a skill name");
+        }
+        for name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secrets",
+            "a/b",
+            "/etc",
+            "a\\b",
+            "-rf",
+        ] {
+            assert!(!valid_name(name), "`{name}` must be refused");
+        }
+    }
 
     #[test]
     fn search_output_is_parsed_into_results() {

@@ -16,6 +16,7 @@ effects:
   network: deny
   code: deny
   unknown: deny
+  environment: deny
   unparseable: deny
 ---
 

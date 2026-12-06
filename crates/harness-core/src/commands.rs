@@ -432,14 +432,17 @@ impl Command for ContextCommand {
             .export_dir
             .clone()
             .unwrap_or_else(std::env::temp_dir);
-        if let Err(error) = std::fs::create_dir_all(&directory) {
+        // The dump holds the system prompt and the whole transcript, so the
+        // directory is private and the file is written atomically with user-only
+        // permissions instead of whatever the umask happens to be.
+        if let Err(error) = crate::session::create_private_dir(&directory) {
             return CommandOutcome::error(format!(
                 "/context could not create {}: {error}",
                 directory.display()
             ));
         }
         let path = directory.join("request.md");
-        if let Err(error) = std::fs::write(&path, &markdown) {
+        if let Err(error) = crate::session::write_atomic(&path, markdown.as_bytes()) {
             return CommandOutcome::error(format!(
                 "/context could not write {}: {error}",
                 path.display()

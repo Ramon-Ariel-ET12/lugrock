@@ -113,6 +113,16 @@ pub enum Effect {
         /// The parser's message.
         what: String,
     },
+    /// Prints the process environment.
+    ///
+    /// With a constructed child environment this cannot expose a secret, but a
+    /// command that prints its environment and then encodes it leaves no shape
+    /// for the output filter to catch, so the mode decides: the shipped `auto`
+    /// asks, `plan` refuses.
+    Environment {
+        /// What prints it and, when the command says so, the variable.
+        what: String,
+    },
 }
 
 impl Effect {
@@ -125,7 +135,8 @@ impl Effect {
             | Self::Code { .. }
             | Self::Unknown { .. }
             | Self::Privilege { .. }
-            | Self::Unparseable { .. } => None,
+            | Self::Unparseable { .. }
+            | Self::Environment { .. } => None,
         }
     }
 }

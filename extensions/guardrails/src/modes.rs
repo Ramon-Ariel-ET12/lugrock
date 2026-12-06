@@ -75,6 +75,12 @@ pub struct Effects {
     pub unknown: Decision,
     /// A command the parser rejected.
     pub unparseable: Decision,
+    /// A command that prints the process environment (`printenv`, `env`).
+    ///
+    /// The child's environment is constructed, so this is not a leak on its own;
+    /// it is closed by default because a printed-and-encoded environment leaves
+    /// nothing for the output filter to recognise.
+    pub environment: Decision,
 }
 
 impl Default for Effects {
@@ -91,6 +97,7 @@ impl Default for Effects {
             code: Decision::Deny,
             unknown: Decision::Deny,
             unparseable: Decision::Deny,
+            environment: Decision::Deny,
         }
     }
 }
@@ -98,7 +105,7 @@ impl Default for Effects {
 impl Effects {
     /// Every knob with its name, for listings and diagnostics.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, Decision); 10] {
+    pub fn entries(&self) -> [(&'static str, Decision); 11] {
         [
             ("read", self.read),
             ("write_workspace", self.write_workspace),
@@ -110,6 +117,7 @@ impl Effects {
             ("code", self.code),
             ("unknown", self.unknown),
             ("unparseable", self.unparseable),
+            ("environment", self.environment),
         ]
     }
 }
@@ -237,13 +245,14 @@ impl Mode {
                     "code" => effects.code = decision,
                     "unknown" => effects.unknown = decision,
                     "unparseable" => effects.unparseable = decision,
+                    "environment" => effects.environment = decision,
                     other => {
                         return Err(ModeError::Field {
                             path: source.to_string(),
                             reason: format!(
                                 "unknown effect `{other}` (known: read, write_workspace, \
                                  write_scratch, write_outside, delete_workspace, delete_outside, \
-                                 network, code, unknown, unparseable)"
+                                 network, code, unknown, unparseable, environment)"
                             ),
                         });
                     }
@@ -322,7 +331,14 @@ impl ModeSet {
 
     /// Loads every `*.md` mode in `dir`, overriding an existing mode of the same
     /// name. A missing directory is not an error; a broken file is a diagnostic.
-    pub fn load_dir(&mut self, dir: &Path, label: &str) {
+    ///
+    /// A built-in mode is an immutable floor: a file that tries to redefine
+    /// `plan` or `auto` is reported and skipped, from either source. A custom
+    /// mode is a new name; it never replaces one of these. The workspace file
+    /// arrives with the checkout, so it also cannot replace a mode the user
+    /// defined.
+    pub fn load_dir(&mut self, dir: &Path, source: crate::config::Source) {
+        let label = source.label();
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -338,7 +354,7 @@ impl ModeSet {
             .collect();
         paths.sort();
         for path in paths {
-            let source = format!("{label}:{}", path.display());
+            let origin = format!("{label}:{}", path.display());
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
@@ -351,11 +367,37 @@ impl ModeSet {
                 || "mode".to_string(),
                 |stem| stem.to_string_lossy().to_string(),
             );
-            match Mode::parse(&text, &fallback, &source) {
+            match Mode::parse(&text, &fallback, &origin) {
                 Ok(mode) => {
-                    if let Some(previous) = self.modes.get(&mode.name)
-                        && previous.source != "built-in"
-                    {
+                    if let Some(previous) = self.modes.get(&mode.name) {
+                        if previous.source == "built-in" {
+                            // A built-in mode is a floor, not a default.
+                            self.diagnostics.push(format!(
+                                "{}: `{}` is a built-in mode and cannot be redefined; \
+                                 the built-in one is used",
+                                path.display(),
+                                mode.name
+                            ));
+                            continue;
+                        }
+                        if !source.may_weaken() {
+                            self.diagnostics.push(format!(
+                                "{}: overrides the mode from {}; a workspace file cannot \
+                                 replace a mode, so the other one is used",
+                                path.display(),
+                                previous.source
+                            ));
+                            continue;
+                        }
+                        if !previous.source.starts_with("user:") {
+                            self.diagnostics.push(format!(
+                                "{}: overrides the mode from {}; add a mode with a new name \
+                                 instead, so the other one is kept",
+                                path.display(),
+                                previous.source
+                            ));
+                            continue;
+                        }
                         self.diagnostics.push(format!(
                             "{}: overrides the mode from {}",
                             path.display(),
@@ -459,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn user_modes_override_builtins_and_broken_files_are_diagnostics() {
+    fn builtin_modes_are_a_floor_and_broken_files_are_diagnostics() {
         let dir = std::env::temp_dir().join(format!("guardrails-modes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
@@ -473,11 +515,22 @@ mod tests {
         std::fs::write(dir.join("ignore.txt"), "---\nname: nope\n---\n").expect("write");
 
         let mut set = ModeSet::builtins();
-        set.load_dir(&dir, "test");
-        assert_eq!(set.get("auto").expect("auto").title, "Mine");
+        set.load_dir(&dir, crate::config::Source::User);
+        assert_ne!(
+            set.get("auto").expect("auto").title,
+            "Mine",
+            "a built-in mode cannot be redefined by a file"
+        );
         assert!(set.get("review").is_some());
         assert!(set.get("nope").is_none(), "only .md files are modes");
-        assert_eq!(set.diagnostics.len(), 1, "{:?}", set.diagnostics);
+        assert_eq!(set.diagnostics.len(), 2, "{:?}", set.diagnostics);
+        assert!(
+            set.diagnostics
+                .iter()
+                .any(|line| line.contains("cannot be redefined")),
+            "{:?}",
+            set.diagnostics
+        );
         let names = set.names();
         assert!(names.contains("plan") && names.contains("auto") && names.contains("review"));
         std::fs::remove_dir_all(&dir).ok();

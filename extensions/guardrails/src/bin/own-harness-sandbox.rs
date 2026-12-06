@@ -244,8 +244,17 @@ fn run(plan: Plan) -> ExitCode {
         return ExitCode::from(EXIT_UNAVAILABLE);
     }
 
+    // The launcher starts from a clean environment and applies only what the
+    // plan names: a caller that invoked the launcher directly must not hand the
+    // command every secret it happens to hold.
     let mut command = std::process::Command::new(&plan.program);
     command.args(&plan.args);
+    command.env_clear();
+    for key in guardrails::shell::ENVIRONMENT_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     for (key, value) in plan.env {
         command.env(key, value);
     }

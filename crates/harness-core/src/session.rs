@@ -282,7 +282,8 @@ fn canonical_or_given(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-fn create_private_dir(path: &Path) -> Result<(), String> {
+/// Creates a directory only the user can enter (`0700` on Unix).
+pub fn create_private_dir(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     #[cfg(unix)]
     {

@@ -29,7 +29,10 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 33_554_432;
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Resolved configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The derived `Debug` is replaced: `api_key` is a credential, and a `?config`
+/// in a log line must never print it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// Bearer token.
     pub api_key: String,
@@ -50,6 +53,21 @@ pub struct Config {
     /// The documented limit is 32 MiB. It is a field (not only a constant) so a
     /// test can exercise the refusal without allocating 32 MiB.
     pub body_limit_bytes: usize,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("api_key", &"<redacted>")
+            .field("zdr", &self.zdr)
+            .field("models_url", &self.models_url)
+            .field("openai_base", &self.openai_base)
+            .field("anthropic_base", &self.anthropic_base)
+            .field("model", &self.model)
+            .field("allow_paid", &self.allow_paid)
+            .field("body_limit_bytes", &self.body_limit_bytes)
+            .finish()
+    }
 }
 
 impl Config {

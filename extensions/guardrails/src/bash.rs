@@ -94,6 +94,7 @@ impl Analysis {
                 Effect::Unknown { what } => format!("unresolved: {what}"),
                 Effect::Privilege { what } => format!("privilege ({what})"),
                 Effect::Unparseable { what } => format!("cannot parse: {what}"),
+                Effect::Environment { what } => format!("environment ({what})"),
             });
         }
         lines
@@ -662,6 +663,12 @@ impl Walk {
                     let tail = rest[1..].to_vec();
                     self.record(rest.clone(), cwd);
                     self.dispatch(&program, &tail, cwd, &command_env);
+                } else {
+                    // `env` with no command prints the environment, like
+                    // `printenv`.
+                    self.effects.push(Effect::Environment {
+                        what: "`env`".to_string(),
+                    });
                 }
             }
             "nohup" | "setsid" | "time" | "nice" | "ionice" | "stdbuf" | "chrt" => {
@@ -871,8 +878,18 @@ impl Walk {
                 }
             }
             "echo" | "printf" | "seq" | "yes" | "sleep" | "date" | "whoami" | "id" | "uname"
-            | "which" | "whereis" | "pwd" | "tput" | "clear" | "printenv" | "ps" | "top"
-            | "free" | "uptime" | "nproc" | "locale" | "hostname" | "groups" | "test" | "[" => {}
+            | "which" | "whereis" | "pwd" | "tput" | "clear" | "ps" | "top" | "free" | "uptime"
+            | "nproc" | "locale" | "hostname" | "groups" | "test" | "[" => {}
+            // Printing the environment is not a no-op: the child's environment
+            // is constructed, but a command that prints it and then encodes it
+            // leaves nothing for the output filter to recognise.
+            "printenv" => {
+                let what = match non_flags.first() {
+                    Some(name) => format!("`printenv {name}`"),
+                    None => "`printenv`".to_string(),
+                };
+                self.effects.push(Effect::Environment { what });
+            }
 
             // --- writes --------------------------------------------------------
             "mkdir" | "touch" | "truncate" | "mkfifo" | "install" | "tee" | "mktemp" | "cp"

@@ -3,7 +3,7 @@
 //! the harness knows neither of them.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod designs;
 mod instructions;
@@ -113,7 +113,16 @@ struct Args {
     #[arg(long, value_name = "PERCENT", default_value = "30")]
     compaction_keep: u8,
 
-    /// Do not load a `.env` file from the working directory.
+    /// Read environment variables from this file before anything else.
+    ///
+    /// The default source is `<config dir>/.env`, the user's own file. The
+    /// working directory is never searched: a repository's `.env` is not trusted
+    /// input, because it could point the configuration directory, the sandbox
+    /// launcher or the shell at files it ships.
+    #[arg(long, value_name = "PATH")]
+    dotenv: Option<PathBuf>,
+
+    /// Do not read any environment file.
     #[arg(long)]
     no_dotenv: bool,
 
@@ -149,9 +158,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
-    if !args.no_dotenv {
-        let _ = dotenvy::dotenv();
-    }
+    // No environment file is read from the working directory: a checked-out
+    // repository can contain one, and it would be able to redirect the config
+    // directory, the sandbox launcher and the shell before any of them is used.
+    // The file that is read is the user's own, so it may still choose the
+    // configuration directory; it is resolved again afterwards.
+    load_environment(&args, &instructions::config_dir());
+    let config_dir = instructions::config_dir();
 
     // In TUI mode stdout/stderr belong to the interface, so logs go to a file.
     let log_target = args
@@ -172,7 +185,6 @@ async fn main() -> Result<()> {
 
     // Instructions are the composition layer's job: the core takes named prompt
     // sections and does no file I/O of its own.
-    let config_dir = instructions::config_dir();
     // Sessions are inspectable and resumable without starting a provider: this
     // is the command line view of the picker, and `--resume` must move the
     // process before the working directory is read below.
@@ -615,6 +627,29 @@ fn read_stdin_prompt() -> Result<String> {
         bail!("empty prompt");
     }
     Ok(line)
+}
+
+/// Reads the one environment file the user asked for.
+///
+/// Only two sources exist: an explicit `--dotenv PATH`, or the user's own
+/// `<config dir>/.env`. Neither is searched for in the working directory or its
+/// parents — `dotenvy::dotenv()` walks up from the cwd, which lets a repository
+/// configure the security stack it is about to run under.
+fn load_environment(args: &Args, config_dir: &Path) {
+    if args.no_dotenv {
+        return;
+    }
+    let path = args
+        .dotenv
+        .clone()
+        .unwrap_or_else(|| config_dir.join(".env"));
+    match dotenvy::from_path(&path) {
+        Ok(()) => {}
+        // A missing default is normal: most installs have no environment file.
+        Err(dotenvy::Error::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound && args.dotenv.is_none() => {}
+        Err(error) => eprintln!("own-harness: could not read {}: {error}", path.display()),
+    }
 }
 
 fn init_tracing(file: Option<&PathBuf>, stderr: bool) -> Result<()> {

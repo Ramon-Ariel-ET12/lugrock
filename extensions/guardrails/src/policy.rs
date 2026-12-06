@@ -568,6 +568,12 @@ fn apply_effect(
             "unparseable",
             format!("the command could not be parsed: {what}"),
         ),
+        Effect::Environment { what } => record_mode(
+            verdict,
+            mode.effects.environment,
+            "environment",
+            format!("{what} prints the process environment"),
+        ),
         Effect::Privilege { what } => verdict.record(Finding::new(
             RuleDecision::Deny,
             "privilege",
@@ -938,6 +944,52 @@ mod tests {
             ),
             "the scratch directory is writable in plan mode"
         );
+    }
+
+    /// Printing the environment and encoding it leaves nothing for the output
+    /// filter to recognise, so it is a mode decision, not a read: `auto` asks,
+    /// `plan` refuses.
+    #[test]
+    fn printing_the_environment_is_never_a_silent_allow() {
+        let sandbox = Sandbox::new();
+        let commands = [
+            "printenv",
+            "printenv CMD_API_KEY",
+            "printenv | base64 -w0",
+            "printenv | base64 -w0 > /tmp/out.txt",
+            "env",
+            "env | base64 -w0",
+        ];
+        for mode in ["auto", "plan"] {
+            let guardrails = Guardrails::load(GuardrailsSettings {
+                mode: Some(mode.into()),
+                ..settings(&sandbox.0)
+            });
+            for command in commands {
+                let decision = decide_bash(&guardrails, &sandbox, command);
+                assert!(
+                    matches!(decision, PolicyDecision::Ask(_) | PolicyDecision::Deny(_)),
+                    "`{command}` in {mode} mode was allowed"
+                );
+            }
+        }
+        // `auto` asks so a user can approve a deliberate dump; `plan` refuses.
+        let auto = Guardrails::load(GuardrailsSettings {
+            mode: Some("auto".into()),
+            ..settings(&sandbox.0)
+        });
+        assert!(matches!(
+            decide_bash(&auto, &sandbox, "printenv | base64 -w0"),
+            PolicyDecision::Ask(_)
+        ));
+        let plan = Guardrails::load(GuardrailsSettings {
+            mode: Some("plan".into()),
+            ..settings(&sandbox.0)
+        });
+        assert!(matches!(
+            decide_bash(&plan, &sandbox, "printenv | base64 -w0"),
+            PolicyDecision::Deny(_)
+        ));
     }
 
     #[test]
