@@ -1569,10 +1569,10 @@ fn text_field_row(
     let value_column = 2 + columns(&prefix);
     let room = inner.saturating_sub(value_column).max(1);
     let text = input.text();
-    let cursor = input.cursor();
-    // Keep the cursor visible: show the tail of a value that does not fit.
-    let offset = cursor.saturating_sub(room.saturating_sub(1));
-    let shown = text.chars().skip(offset).collect::<String>();
+    // Keep the caret visible in columns, not characters: a field holding CJK or
+    // an emoji takes two cells per glyph, and the tail window has to account for
+    // that or the caret lands past the popup's inner width.
+    let (shown, caret_in_window) = input.visible(room);
     let mut spans = vec![
         Span::styled(
             marker,
@@ -1604,7 +1604,7 @@ fn text_field_row(
             ));
         }
     }
-    let cursor_column = value_column + cursor.saturating_sub(offset);
+    let cursor_column = value_column + caret_in_window;
     (Line::from(spans), cursor_column)
 }
 

@@ -1280,6 +1280,41 @@ mod tests {
         render(app, width, height)
     }
 
+    /// A prompt holding glyphs wider than one cell: the box must keep its right
+    /// wall in the last column, which it can only do if the body was measured in
+    /// columns. Counting characters instead pushed the wall off the frame.
+    #[test]
+    fn a_wide_glyph_prompt_keeps_its_right_wall() {
+        let width = 40u16;
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.design = crate::design::from_name("cards").expect("cards");
+        app.icons = icons::IconPack::Ascii;
+        // The failing shape is a text whose character count fits the box but
+        // whose column count does not: counting characters let it through and the
+        // right wall was pushed off the frame.
+        for text in [
+            "日本語のテキストを入力しています。これは長い入力です。",
+            "🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂",
+            "ab日本cd",
+            "ascii only",
+        ] {
+            app.input.set(text);
+            let buffer = render_buffer(&app, width, 20);
+            // Find the box: the row whose first cell is its top-left corner.
+            let top = (0..buffer.area.height)
+                .find(|y| buffer[(0, *y)].symbol() == "╭")
+                .unwrap_or_else(|| panic!("no prompt box for {text:?}"));
+            for y in top..top + 3 {
+                let last = buffer[(width - 1, y)].symbol();
+                assert!(
+                    last == "│" || last == "╮" || last == "╯",
+                    "row {y} of the box lost its right wall for {text:?}: {last:?}"
+                );
+            }
+        }
+    }
+
     fn render_buffer(app: &AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");

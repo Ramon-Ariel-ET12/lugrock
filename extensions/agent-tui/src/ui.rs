@@ -362,13 +362,16 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>
         // "│ " + body + " │"
         let inner = width.saturating_sub(4);
         let text_width = inner.saturating_sub(marker_columns);
-        let visible = app
-            .input
-            .text()
-            .chars()
-            .take(text_width)
-            .collect::<String>();
+        // Columns, not characters. The prompt box is three fixed rows, so the text
+        // must fit in one line: `visible` returns a window that fits (scrolled so
+        // the caret stays visible), and `pad_to` pads by display width rather than
+        // by character count.
+        let (visible, caret_column) = app.input.visible(text_width);
         let body = pad_to(&visible, text_width);
+        debug_assert!(
+            unicode_width::UnicodeWidthStr::width(body.as_str()) <= text_width,
+            "the prompt body is {body:?} in {text_width} columns"
+        );
         let muted = look.style(palette::role::TEXT);
         let lines = vec![
             prompt_edge(area.width, true, app, look),
@@ -387,7 +390,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>
         let x = area
             .x
             .saturating_add(2)
-            .saturating_add(u16::try_from(marker_columns + app.input.cursor()).unwrap_or(u16::MAX));
+            .saturating_add(u16::try_from(marker_columns + caret_column).unwrap_or(u16::MAX));
         if x < area.x.saturating_add(area.width) {
             frame.set_cursor_position((x, area.y.saturating_add(1)));
         }
@@ -403,7 +406,7 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>
     let x = area
         .x
         .saturating_add(u16::try_from(marker_columns).unwrap_or(0))
-        .saturating_add(u16::try_from(app.input.cursor()).unwrap_or(u16::MAX));
+        .saturating_add(u16::try_from(app.input.cursor_column()).unwrap_or(u16::MAX));
     if x < area.x.saturating_add(area.width) {
         frame.set_cursor_position((x, area.y));
     }

@@ -14,6 +14,8 @@ use crate::interaction;
 use crate::keys::Action;
 use crate::palette::ColorPalette;
 
+use unicode_width::UnicodeWidthChar as _;
+
 /// Editable single-line input.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
@@ -85,6 +87,65 @@ impl Input {
     #[must_use]
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Terminal columns occupied by the buffer up to the cursor.
+    ///
+    /// A terminal cell is not a character: a CJK ideograph or an emoji is two
+    /// columns wide and a combining mark is none. Every cursor calculation has to
+    /// use this rather than the character index, or the caret sits to the left of
+    /// what the user typed and a boxed prompt overflows its frame.
+    #[must_use]
+    pub fn cursor_column(&self) -> usize {
+        self.buffer[..self.cursor]
+            .iter()
+            .map(|character| character.width().unwrap_or(0))
+            .sum()
+    }
+
+    /// Total columns the buffer occupies.
+    #[must_use]
+    pub fn text_columns(&self) -> usize {
+        self.buffer
+            .iter()
+            .map(|character| character.width().unwrap_or(0))
+            .sum()
+    }
+
+    /// The part of the buffer that fits in `columns`, scrolled so the caret is
+    /// visible, plus the caret's column within that window.
+    ///
+    /// The window follows the caret: typing past the right edge scrolls the text
+    /// instead of pushing the caret out of the box. A wide character that would
+    /// straddle the right edge is dropped rather than split.
+    #[must_use]
+    pub fn visible(&self, columns: usize) -> (String, usize) {
+        if columns == 0 {
+            return (String::new(), 0);
+        }
+        let caret = self.cursor_column();
+        // Scroll just enough that the caret is at or before the last column.
+        let mut skip_columns = 0usize;
+        let mut start = 0usize;
+        while caret.saturating_sub(skip_columns) >= columns && start < self.buffer.len() {
+            skip_columns += self.buffer[start].width().unwrap_or(0).max(1);
+            start += 1;
+        }
+        let mut used = 0usize;
+        let mut end = start;
+        while end < self.buffer.len() {
+            let width = self.buffer[end].width().unwrap_or(0);
+            if used + width > columns {
+                break;
+            }
+            used += width;
+            end += 1;
+        }
+        let window: String = self.buffer[start..end].iter().collect();
+        let caret_column = caret
+            .saturating_sub(skip_columns)
+            .min(columns.saturating_sub(1));
+        (window, caret_column)
     }
 
     /// Replaces the whole input and puts the cursor at the end.
@@ -1039,6 +1100,53 @@ mod tests {
         state.input.set("   ");
         state.apply(&Action::Submit);
         assert_eq!(state.history.len(), 1, "a blank line is not history");
+    }
+
+    /// A terminal cell is not a character. The caret and the box have to count
+    /// columns, or CJK and emoji put the caret to the left of the caret's text and
+    /// overflow the prompt frame.
+    #[test]
+    fn the_caret_is_positioned_in_columns_not_characters() {
+        let mut input = Input::default();
+        input.set("ab");
+        assert_eq!(input.cursor_column(), 2);
+        assert_eq!(input.text_columns(), 2);
+
+        input.set("日本");
+        assert_eq!(input.cursor(), 2, "two characters");
+        assert_eq!(input.cursor_column(), 4, "four columns");
+        assert_eq!(input.text_columns(), 4);
+
+        input.set("é");
+        assert_eq!(input.cursor_column(), 1, "a combining mark adds no column");
+
+        // An emoji from the extended plane is two columns wide.
+        input.set("🙂");
+        assert_eq!(input.cursor_column(), 2);
+    }
+
+    #[test]
+    fn the_visible_window_scrolls_with_the_caret() {
+        let mut input = Input::default();
+        input.set("abcdef");
+        // Everything fits.
+        assert_eq!(input.visible(10), ("abcdef".to_string(), 6));
+        // The window keeps the caret inside and shows the tail.
+        let (window, caret) = input.visible(4);
+        assert!(caret < 4, "the caret stays inside the window: {caret}");
+        assert!(window.ends_with('f'), "the tail is shown: {window}");
+
+        // Wide glyphs are never split across the edge.
+        input.set("日本語");
+        let (window, caret) = input.visible(5);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(window.as_str()) <= 5,
+            "the window fits in five columns: {window:?}"
+        );
+        assert!(caret <= 4);
+
+        // A zero-width window is empty rather than a panic.
+        assert_eq!(input.visible(0), (String::new(), 0));
     }
 
     #[test]
