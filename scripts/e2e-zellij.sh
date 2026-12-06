@@ -601,7 +601,9 @@ fi
 
 type_text "/guardrails explain cat .env"
 press_enter
-if wait_for "deny:sensitive" 20 || screen | grep -qF "sensitive"; then
+# The notice names the rule as `deny [sensitive]`, and a notice expires after a
+# few seconds, so the pattern is exact instead of waiting out its lifetime.
+if wait_for "deny [sensitive]" 20 || screen | grep -qF "sensitive"; then
     pass "Sensitive file explained" "reading .env is refused"
 else
     fail "Sensitive file explained" "no sensitive deny for .env"
