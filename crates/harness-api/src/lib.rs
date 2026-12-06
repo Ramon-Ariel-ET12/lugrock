@@ -118,6 +118,13 @@ pub use usage::{
     AccountCredits, ContextUsage, Cost, CostClass, ModelPricing, PricingUnit, Usage, UsageTotals,
 };
 
+/// The contract version an extension package declares in its manifest.
+///
+/// One number, bumped only for an incompatible change to [`HarnessExtension`],
+/// [`Provider`] or [`Frontend`]. Additive operations within a version are not a
+/// bump, so an old package keeps working against a newer runtime.
+pub const API_VERSION: &str = "1";
+
 /// Wall-clock timestamp in milliseconds since the Unix epoch.
 pub type Timestamp = i64;
 

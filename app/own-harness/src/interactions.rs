@@ -15,16 +15,24 @@ use harness_api::{
     InteractionOrigin, InteractionOutcome, InteractionRequest, ModelId, NotesSpec, ProviderId,
     SelectSection, SelectSpec, ThinkingLevel,
 };
+use harness_extensions::ExtensionRuntime;
 
 /// Every command this module contributes, in `/help` order.
+///
+/// `extensions` is the discovered set, when the application has one: `/extensions`
+/// is the only command that reports it, and it holds no state of its own.
 #[must_use]
-pub fn commands() -> Vec<Arc<dyn Command>> {
-    vec![
+pub fn commands(extensions: Option<Arc<ExtensionRuntime>>) -> Vec<Arc<dyn Command>> {
+    let mut commands: Vec<Arc<dyn Command>> = vec![
         Arc::new(ModelCommand),
         Arc::new(ModeCommand),
         Arc::new(LoginCommand),
         Arc::new(LogoutCommand),
-    ]
+    ];
+    if let Some(extensions) = extensions {
+        commands.push(Arc::new(ExtensionsCommand { extensions }));
+    }
+    commands
 }
 
 /// `/model` — pick from the live catalog through the interaction API.
@@ -464,6 +472,59 @@ fn tokens(count: u64) -> String {
     }
 }
 
+/// `/extensions` — list the discovered packages, and approve one.
+///
+/// The command reads the same discovery the startup path used, so a package that
+/// was reported as untrusted at startup is the same package here. Approving
+/// compiles it, which is why it is a separate argument rather than something the
+/// listing does on its own.
+pub struct ExtensionsCommand {
+    extensions: Arc<ExtensionRuntime>,
+}
+
+#[async_trait]
+impl Command for ExtensionsCommand {
+    fn descriptor(&self) -> CommandDescriptor {
+        CommandDescriptor::new("extensions", "list extensions and approve their sources")
+            .with_argument_hint("[trust <id> | forget <id>]")
+            .with_details(&[
+                "Lists what was discovered in the system and user extension directories.",
+                "`trust <id>` approves a user package's current sources so it may be compiled; \
+                 editing them asks again.",
+                "A package installed by the package manager is trusted already and cannot be approved here.",
+            ])
+    }
+
+    async fn execute(&self, context: CommandContext) -> CommandOutcome {
+        let words = context.args.tokens();
+        match words {
+            [] => {
+                let rows = crate::extensions_cmd::rows(&self.extensions.states());
+                if rows.is_empty() {
+                    return CommandOutcome::notice(
+                        "no extension is installed in either directory".to_string(),
+                    );
+                }
+                CommandOutcome::notice(rows.join("\n"))
+            }
+            [trust, id] if trust == "trust" => match self.extensions.approve(id) {
+                Ok(prepared) => CommandOutcome::notice(format!(
+                    "approved `{id}` · built {}",
+                    prepared.executable.display()
+                )),
+                Err(error) => CommandOutcome::error(format!("/extensions: {error}")),
+            },
+            [forget, id] if forget == "forget" => match self.extensions.forget(id) {
+                Ok(()) => CommandOutcome::notice(format!(
+                    "forgot the approval for `{id}`; it will not be compiled until it is trusted again"
+                )),
+                Err(error) => CommandOutcome::error(format!("/extensions: {error}")),
+            },
+            _ => CommandOutcome::error("usage: /extensions [trust <id> | forget <id>]"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,7 +532,7 @@ mod tests {
 
     #[test]
     fn the_commands_are_registered_and_documented() {
-        let descriptors = commands()
+        let descriptors = commands(None)
             .iter()
             .map(|command| command.descriptor())
             .collect::<Vec<_>>();

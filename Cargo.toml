@@ -4,6 +4,7 @@ members = [
     "crates/harness-api",
     "crates/harness-core",
     "crates/provider-protocols",
+    "crates/harness-extensions",
     "extensions/command-code-provider-no-official",
     "extensions/guardrails",
     "extensions/agent-tui",
@@ -19,6 +20,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 harness-api = { path = "crates/harness-api" }
 harness-core = { path = "crates/harness-core" }
+harness-extensions = { path = "crates/harness-extensions" }
 provider-protocols = { path = "crates/provider-protocols" }
 command-code-provider-no-official = { path = "extensions/command-code-provider-no-official" }
 agent-tui = { path = "extensions/agent-tui" }
@@ -48,6 +50,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
+toml = "0.8"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",

@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 mod credentials;
 mod designs;
+mod extensions_cmd;
 mod instructions;
 mod interactions;
 mod marketplace;
 mod session_cli;
+mod settings;
 mod skills;
 use std::sync::Arc;
 
@@ -154,6 +156,48 @@ struct Args {
     /// redirected.
     #[arg(long, value_name = "ID")]
     resume: Option<String>,
+
+    /// Interface to open: the id of a registered frontend (for example `agent-tui`).
+    ///
+    /// Without it the bare positional argument, then `config.toml`, then the only
+    /// registered frontend is used. `--no-tui` still means "no interface".
+    #[arg(long, value_name = "ID")]
+    frontend: Option<String>,
+
+    /// The frontend to open, as a bare argument (`own-harness agent-tui`).
+    #[arg(value_name = "FRONTEND")]
+    frontend_name: Option<String>,
+
+    /// Print the discovered extensions and their readiness, then exit.
+    ///
+    /// Reads both roots (the package's `/usr/share/own-harness/extensions` and the
+    /// user's `<config dir>/extensions`). Nothing is compiled: a source package
+    /// that has never been built says `not built`, and a user package that was
+    /// never approved says `needs trust`.
+    #[arg(long)]
+    list_extensions: bool,
+
+    /// Extra directory to discover extensions in, before the user's own.
+    ///
+    /// The system directory is still read after it. Useful for developing a
+    /// package outside the configuration directory.
+    #[arg(long = "extension-dir", value_name = "DIR")]
+    extension_dirs: Vec<PathBuf>,
+
+    /// Where compiled extensions are cached (default: `<cache dir>/extensions`).
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Approve a user extension's sources so it may be compiled, then exit.
+    ///
+    /// Repeatable. This is the same approval `/extensions trust <id>` records: it
+    /// binds the package's content hash, so editing the sources asks again.
+    #[arg(long = "trust-extension", value_name = "ID")]
+    trust_extensions: Vec<String>,
+
+    /// Refuse to approve anything and do not compile user extensions.
+    #[arg(long)]
+    no_extensions: bool,
 }
 
 #[tokio::main]
@@ -168,16 +212,56 @@ async fn main() -> Result<()> {
     let config_dir = instructions::config_dir();
 
     // In TUI mode stdout/stderr belong to the interface, so logs go to a file.
-    let log_target = args
-        .log_file
-        .clone()
-        .or_else(|| (!args.no_tui && !args.list_models).then(|| PathBuf::from("own-harness.log")));
+    let log_target = args.log_file.clone().or_else(|| {
+        (!args.no_tui && !args.list_models && !args.list_extensions)
+            .then(|| PathBuf::from("own-harness.log"))
+    });
     init_tracing(log_target.as_ref(), args.no_tui)?;
+
+    // The extension set is discovered before anything opens, so a package that
+    // cannot run is reported as a note rather than surfacing as a missing
+    // capability later. Nothing here compiles or executes a package.
+    let extensions = if args.no_extensions {
+        None
+    } else {
+        let mut roots = harness_extensions::Roots::resolve(config_dir.clone());
+        if let Some(cache) = &args.cache_dir {
+            roots.cache.clone_from(cache);
+        }
+        let runtime = extensions_cmd::runtime(roots, &args.extension_dirs);
+        Some(runtime)
+    };
+    if let Some(runtime) = &extensions {
+        for diagnostic in runtime.diagnostics() {
+            if diagnostic.severity >= harness_extensions::Severity::Warning {
+                eprintln!("extensions: {diagnostic}");
+            }
+        }
+        if args.list_extensions {
+            print!("{}", runtime.listing());
+            return Ok(());
+        }
+        // Approving is explicit and happens where the user asked for it: it
+        // compiles the package, which runs its build script.
+        for id in &args.trust_extensions {
+            match runtime.approve(id) {
+                Ok(prepared) => {
+                    println!("approved `{id}` · built {}", prepared.executable.display());
+                }
+                Err(error) => return Err(anyhow::anyhow!("{error}")),
+            }
+        }
+    } else if args.list_extensions {
+        println!("extensions are disabled with --no-extensions");
+        return Ok(());
+    } else if !args.trust_extensions.is_empty() {
+        bail!("`--trust-extension` cannot be used with `--no-extensions`");
+    }
 
     // The interaction consumer lives here, not in the core: `/model` asks
     // through the public contract like any extension would.
     let mut config = HarnessConfig {
-        commands: interactions::commands(),
+        commands: interactions::commands(extensions.clone()),
         ..HarnessConfig::default()
     };
     if let Some(prompt) = &args.system_prompt {
@@ -319,6 +403,28 @@ async fn main() -> Result<()> {
     let guardrails = guardrails_extension(&args, &working_dir, &config_dir);
     let credentials = Arc::new(credentials::FileCredentialStore::open(&config_dir));
     tracing::debug!(path = %credentials.path().display(), "provider credentials");
+    // Which interface a bare invocation opens. The setting lives in
+    // `<config dir>/config.toml`; the flags override it, so a shell alias can
+    // choose a different one without editing the file for every other terminal.
+    let frontend = if args.no_tui {
+        None
+    } else {
+        let settings = settings::Settings::load(&config_dir).unwrap_or_else(|error| {
+            eprintln!("settings: {error}; using the defaults");
+            settings::Settings::default()
+        });
+        let available = vec![frontend_id().to_string()];
+        Some(
+            settings::resolve(
+                args.frontend.as_deref(),
+                args.frontend_name.as_deref(),
+                settings.frontend.as_deref(),
+                &available,
+            )
+            .map_err(anyhow::Error::msg)?,
+        )
+    };
+    tracing::info!(frontend = ?frontend, "interface selected");
     let harness = compose(
         config,
         icons,
@@ -326,6 +432,7 @@ async fn main() -> Result<()> {
         instruction_names,
         guardrails,
         credentials,
+        frontend.as_deref(),
     )
     .await
     .context("the harness could not start")?;
@@ -366,6 +473,7 @@ async fn compose(
     instructions: Vec<String>,
     guardrails: Arc<guardrails::GuardrailsExtension>,
     credentials: Arc<dyn harness_api::CredentialStore>,
+    frontend: Option<&str>,
 ) -> Result<Harness> {
     // Every tool result passes through redaction when the policy enables it: a
     // secret the static analysis did not predict still must not reach the model.
@@ -396,20 +504,26 @@ async fn compose(
 
     // The `bash` tool comes from the guardrails extension: the component that
     // decides whether a command may run is the component that runs it.
-    let frontend = agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
-        icons,
-        design,
-        instructions,
-        ..agent_tui::TuiConfig::default()
+    let frontend = frontend.map(|id| {
+        debug_assert_eq!(id, frontend_id());
+        agent_tui::AgentTui::with_config(agent_tui::TuiConfig {
+            icons,
+            design,
+            instructions,
+            ..agent_tui::TuiConfig::default()
+        })
     });
     let guardrails_policy = guardrails.clone();
     let builder = match provider {
         Some(provider) => builder.extension(provider),
         None => builder,
     };
+    let builder = match frontend {
+        Some(frontend) => builder.extension(frontend),
+        None => builder,
+    };
     let harness = builder
         .extension(guardrails)
-        .extension(frontend)
         .build()
         .await
         .context("building the harness")?;
@@ -443,6 +557,16 @@ async fn compose(
         bail!("every extension failed to initialize");
     }
     Ok(harness)
+}
+
+/// The id the shipped terminal frontend registers under.
+///
+/// Once a frontend can be an extension package, this list comes from discovery
+/// instead; until then the composition is the only place that knows it, and the
+/// selection above still validates against a list rather than a hard-coded
+/// branch.
+fn frontend_id() -> &'static str {
+    "agent-tui"
 }
 
 /// Builds the Guardrails extension from the command line and the harness layout.
