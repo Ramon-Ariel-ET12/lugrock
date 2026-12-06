@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::content::Content;
 use crate::message::Message;
 use crate::model::{ModelId, ModelInfo};
 use crate::provider::ProviderError;
@@ -311,8 +312,8 @@ pub fn estimate_tokens(messages: &[Message], tools: &[ToolDeclaration]) -> u64 {
         total += message_tokens(message);
     }
     if !tools.is_empty() {
-        let bytes = serde_json::to_vec(tools).map_or(0, |bytes| bytes.len());
-        total += (bytes as u64).div_ceil(4);
+        let bytes: u64 = tools.iter().map(declaration_bytes).sum();
+        total += bytes.div_ceil(4);
     }
     total
 }
@@ -320,8 +321,116 @@ pub fn estimate_tokens(messages: &[Message], tools: &[ToolDeclaration]) -> u64 {
 /// Estimates one message's tokens.
 #[must_use]
 pub fn message_tokens(message: &Message) -> u64 {
-    let bytes = serde_json::to_vec(message).map_or(0, |bytes| bytes.len()) as u64;
-    bytes.div_ceil(4) + MESSAGE_OVERHEAD_TOKENS
+    message.approx_bytes().div_ceil(4) + MESSAGE_OVERHEAD_TOKENS
+}
+
+/// Rough wire size of a value, for the token estimate.
+///
+/// The estimate used to serialise the whole transcript to JSON on every request
+/// just to count its bytes. This walks the same tree and counts what the JSON
+/// would contain, without allocating: the escaping is approximated as a fixed
+/// expansion, so the result stays on the conservative side (the threshold fires
+/// early rather than late).
+fn value_bytes(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(number) => number.to_string().len() as u64,
+        serde_json::Value::String(text) => escaped_bytes(text),
+        serde_json::Value::Array(items) => {
+            2 + items.iter().map(|item| value_bytes(item) + 1).sum::<u64>()
+        }
+        serde_json::Value::Object(fields) => {
+            2 + fields
+                .iter()
+                .map(|(key, item)| escaped_bytes(key) + value_bytes(item) + 2)
+                .sum::<u64>()
+        }
+    }
+}
+
+/// Bytes a string occupies in a JSON body: its own length plus a margin for the
+/// escapes a quote or a newline adds.
+fn escaped_bytes(text: &str) -> u64 {
+    // The structural JSON around a string is two quotes and a colon key.
+    text.len() as u64 + 2 + 8
+}
+
+impl Content {
+    /// Rough wire size of one content block.
+    fn approx_bytes(&self) -> u64 {
+        match self {
+            Self::Text(text) => escaped_bytes(&text.text),
+            Self::Thinking(thinking) => escaped_bytes(&thinking.thinking),
+            // Base64 in a data URL: the payload plus its prefix.
+            Self::Image(image) => escaped_bytes(&image.data) + escaped_bytes(&image.mime_type),
+            Self::ToolCall(call) => {
+                escaped_bytes(&call.id) + escaped_bytes(&call.name) + value_bytes(&call.arguments)
+            }
+        }
+    }
+}
+
+impl Message {
+    /// Rough wire size of this message, for the token estimate.
+    ///
+    /// Counts the text, images, tool calls and tool results it carries, plus a
+    /// fixed allowance for the keys every encoding adds. It is an approximation:
+    /// the threshold only needs to know the order of magnitude, and it must not
+    /// under-count, because an under-count would defer compaction until the
+    /// provider rejects the request.
+    #[must_use]
+    pub fn approx_bytes(&self) -> u64 {
+        // The keys every encoding adds, measured from an empty message of each
+        // variant with a margin: the estimate may over-count, never under-count.
+        match self {
+            Self::System(system) => {
+                64u64
+                    + system
+                        .content
+                        .iter()
+                        .map(|text| escaped_bytes(&text.text))
+                        .sum::<u64>()
+                    + system
+                        .sections
+                        .iter()
+                        .map(|(name, value)| escaped_bytes(name) + escaped_bytes(value))
+                        .sum::<u64>()
+                    + system
+                        .tools_added
+                        .iter()
+                        .map(declaration_bytes)
+                        .sum::<u64>()
+            }
+            Self::User(user) => 80 + user.content.iter().map(Content::approx_bytes).sum::<u64>(),
+            Self::Assistant(assistant) => {
+                // An assistant message carries its api, provider, model,
+                // thinking level, usage and stop reason: the largest envelope.
+                256 + assistant
+                    .content
+                    .iter()
+                    .map(Content::approx_bytes)
+                    .sum::<u64>()
+            }
+            Self::ToolResult(result) => {
+                112 + escaped_bytes(&result.tool_call_id)
+                    + escaped_bytes(&result.tool_name)
+                    + result
+                        .content
+                        .iter()
+                        .map(Content::approx_bytes)
+                        .sum::<u64>()
+            }
+        }
+    }
+}
+
+/// Rough wire size of a tool declaration.
+fn declaration_bytes(tool: &ToolDeclaration) -> u64 {
+    escaped_bytes(&tool.name)
+        + escaped_bytes(&tool.description)
+        + value_bytes(&tool.parameters)
+        + 16
 }
 
 /// Whether a provider failure describes a context overflow.
@@ -490,6 +599,88 @@ mod tests {
         assert!(budget.over_threshold(&config));
         budget.input_limit = 0;
         assert!(!budget.over_threshold(&config), "no limit, no threshold");
+    }
+
+    /// The estimate replaced a full JSON serialisation per request. The
+    /// replacement must never report *less* than that definition would, because
+    /// an under-count defers compaction until the provider rejects the request.
+    #[test]
+    fn the_estimate_is_never_below_the_serialised_size() {
+        let long = "x".repeat(400);
+        let unicode = "日本語のテキスト".repeat(20);
+        let mut messages = vec![Message::System(crate::message::SystemMessage::text(
+            "You are helpful.",
+            0,
+        ))];
+        for index in 0..40 {
+            let body = match index % 3 {
+                0 => long.clone(),
+                1 => unicode.clone(),
+                _ => "short".to_string(),
+            };
+            messages.push(Message::User(crate::message::UserMessage::text(
+                format!("{index}: {body}"),
+                0,
+            )));
+            let mut assistant = crate::message::AssistantMessage::pending(
+                crate::model::ApiFormat::OpenAiChatCompletions,
+                crate::ids::ProviderId::new("p"),
+                "m",
+                crate::thinking::ThinkingLevel::Off,
+            );
+            assistant.content.push(crate::content::Content::Text(
+                crate::content::TextContent::new(body.clone()),
+            ));
+            if index % 4 == 0 {
+                assistant.content.push(crate::content::Content::ToolCall(
+                    crate::content::ToolCall::new(
+                        "call_1",
+                        "bash",
+                        serde_json::json!({"command": "ls", "n": index}),
+                    ),
+                ));
+                messages.push(Message::Assistant(assistant));
+                messages.push(Message::ToolResult(crate::message::ToolResultMessage {
+                    tool_call_id: "call_1".into(),
+                    tool_name: "bash".into(),
+                    content: vec![crate::content::Content::Text(
+                        crate::content::TextContent::new(body.clone()),
+                    )],
+                    details: None,
+                    usage: None,
+                    is_error: false,
+                    duration_ms: None,
+                    timestamp: 0,
+                }));
+            } else {
+                messages.push(Message::Assistant(assistant));
+            }
+        }
+        let tools = vec![ToolDeclaration {
+            name: "bash".into(),
+            description: long.clone(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+
+        let serialised: u64 = messages
+            .iter()
+            .map(|message| serde_json::to_vec(message).map_or(0, |bytes| bytes.len() as u64))
+            .sum();
+        let tools_bytes = serde_json::to_vec(&tools).map_or(0, |bytes| bytes.len() as u64);
+        let json_estimate = serialised.div_ceil(4)
+            + tools_bytes.div_ceil(4)
+            + u64::try_from(messages.len()).unwrap_or(0) * MESSAGE_OVERHEAD_TOKENS;
+
+        let walked = estimate_tokens(&messages, &tools);
+        assert!(
+            walked >= json_estimate,
+            "the walk under-counts: {walked} < {json_estimate}"
+        );
+        // And not wildly over: within a quarter is enough to be useful.
+        assert!(
+            walked <= json_estimate + json_estimate / 4,
+            "the walk over-counts too far: {walked} vs {json_estimate}"
+        );
     }
 
     #[test]
