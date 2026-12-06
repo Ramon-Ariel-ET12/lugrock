@@ -103,6 +103,26 @@ the same id never share a temp file, and `/guardrails` is registered and answers
 | `src/usage.rs` | chat usage maps cache-read, reasoning and a provider-reported zero cache-write, responses usage leaves an unreported cache-write `None`, and Anthropic usage merges its two events |
 | `tests/transport.rs` | over a real wiremock gateway: a stream decodes, a 429 is retried with the hint and then succeeds, a 400 is never retried, the retry budget is bounded and surfaces the classified error, an exhausted rate limit keeps its `Retry-After` in ms, cancellation during connect returns `Cancelled`, a vendor classifier sees the failed response, a vendor classifier cannot change which statuses retry |
 
+### `harness-extension-protocol`
+
+| File | What it proves |
+|---|---|
+| `src/frame.rs` | every frame round-trips through JSON unchanged; a request is tagged by operation (`refresh`, `default_model`); a provider error crosses the pipe intact; frames travel over a buffer in both directions and EOF is `None`; a line that is not a frame is reported with an excerpt; a frame over the cap is refused before it is parsed |
+| `src/serve.rs` | a rejection from the host ends the process with the host's reason; a closed pipe is reported as closed, not as a protocol error |
+
+### `harness-extensions`
+
+| File | What it proves |
+|---|---|
+| `src/manifest.rs` | a source and a prebuilt package parse; the id must match the directory and be a safe name; a different contract version names both versions; an extension that registers nothing is refused; exactly one of `entry`/`binary`, with an existing binary; a path may not escape the package; an unknown key is an error; capabilities and permissions deduplicate |
+| `src/discovery.rs` | both roots are read and a user package overrides a system one (with a diagnostic); a missing root is a note, not a failure; a broken package is reported while the rest load, a stray file is not a package and a hidden directory is skipped; an incompatible package is an error; discovery never writes to the system root; the layout follows the environment |
+| `src/fingerprint.rs` | identical trees hash identically; a changed byte, an added file or a different toolchain changes the hash; build output and version control are ignored; a symlink hashes as a link, not as its target |
+| `src/trust.rs` | an approval survives a reload; a missing file means no approvals; a malformed file is an error rather than an empty store; forgetting removes exactly one approval |
+| `src/build.rs` | a prebuilt package needs no build and no trust; a user package is refused until approved, and a system one is trusted by provenance; a changed package is reported as changed; a missing `cargo` is named; the package directory is copied, never written |
+| `src/host.rs` | against a real extension binary: it starts and registers its provider; the catalog and the stream come from the process; a rejected credential is rejected across the pipe; a sign-in flow asks the interface through the host; a package built against another contract is refused with both versions; a package that exits before introducing itself, or that announces another id, is refused; shutdown stops the process and is idempotent |
+| `tests/build_cache.rs` | against a real `cargo`: a system package builds, runs and is reused from the cache without touching its source directory; a changed package gets a new build and keeps the old one; a broken package reports the compiler error and leaves no marker; a package that compiles against the installed contract builds; a user package is rebuilt only after approval |
+| `tests/host.rs` | the host against the fixture package in `tests/fixtures/echo-provider`, which the test compiles and starts: a package that speaks the protocol is a provider, and one that lies about its version or its identity is refused |
+
 ### `harness-api`
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
@@ -173,7 +193,8 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/skills.rs` | the ancestors of the working directory are searched project-first while the user and system roots come last, explicit `--skills-dir` entries win and duplicates are searched once |
 | `src/instructions.rs` | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
 | `src/credentials.rs` | a written credential round-trips through the file, deleting leaves the file readable and empty, the file is `0600` inside a `0700` directory, a corrupt file reads as empty and can be replaced, and `Debug` never prints a secret |
-| `src/interactions.rs` | `/model`, `/mode`, `/login` and `/logout` are registered in that order, every descriptor explains itself, and `/login` names no vendor and no environment variable |
+| `src/interactions.rs` | `/model`, `/mode`, `/login` and `/logout` are registered in that order, every descriptor explains itself, and `/login` names no vendor and no environment variable; `/extensions` joins them when the application has a discovery |
+| `src/settings.rs` | a missing `config.toml` is the defaults, a set frontend is read, a typo is an error rather than a default, the resolution order is flag then positional then file then the only registered frontend, an unknown id names what exists, and two different names in one invocation are refused |
 
 ### `command-code-provider-no-official`
 

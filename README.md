@@ -253,6 +253,10 @@ a tool decision:
 /logout                    # forget the credential /login stored
 ```
 
+`/extensions` lists the extension packages that were discovered and whether each
+one can run, and `/extensions trust <id>` approves a user package's sources so it
+may be compiled.
+
 `/login` knows no provider of its own: it lists what is registered, asks the
 chosen provider for its methods, and hands over. A provider that needs a
 credential says so in its method list instead of the binary refusing to start —
@@ -626,12 +630,47 @@ answers. The main ones:
 | [docs/audit-provider-agnostic.md](docs/audit-provider-agnostic.md) | the provider-agnosticism audit, its benchmark, and what has been fixed since |
 | [docs/benchmarks/](docs/benchmarks/) | measured costs: token estimate, agent snapshot, transcript cache |
 
+## Extension packages
+
+A provider need not be linked into the binary. A **package** is a directory with
+a `manifest.toml` and a program; the runtime discovers it, compiles it into a
+cache the user owns, starts it, and talks to it over a versioned protocol of JSON
+lines — so an extension can be updated, or written in another language, without
+rebuilding `own-harness`. No Rust ABI is involved, and `unsafe` is still
+forbidden.
+
+```text
+/usr/share/own-harness/extensions/<id>/        the package's, read-only
+~/.config/own-harness/extensions/<id>/         your own
+~/.cache/own-harness/extensions/<id>/<hash>/   build trees
+```
+
+```bash
+own-harness --list-extensions        # what was found, and why it cannot run
+own-harness --trust-extension demo   # approve a user package's sources (it compiles)
+```
+
+A user package is compiled only after it is approved, and the approval is bound
+to its content — editing it asks again. A package installed by the distribution
+package ships prebuilt and needs no toolchain. Today providers run as packages;
+tools, policies, commands and frontends are still linked in, and a package that
+announces one of those is refused at the handshake instead of started half-way.
+[`docs/extensions.md`](docs/extensions.md#8-packages-an-extension-that-is-not-compiled-into-the-binary)
+has the manifest, the protocol and the trust model.
+
+Which interface a bare `own-harness` opens is `--frontend <id>`, a bare argument
+(`own-harness agent-tui`), or `frontend = "agent-tui"` in
+`~/.config/own-harness/config.toml`; an unknown id is an error that lists what is
+registered.
+
 ## Repository layout
 
 ```text
 crates/harness-api/                        public contract (+ the pure pieces providers share)
 crates/harness-core/                       runtime + extension host
 crates/provider-protocols/                 shared transport: SSE, retry, errors, usage shapes
+crates/harness-extension-protocol/         the wire between the runtime and an extension process
+crates/harness-extensions/                 package discovery, build cache, trust, process host
 extensions/command-code-provider-no-official/   provider extension: catalog, routes, encoders/decoders
 extensions/guardrails/                     security extension (policy, `bash` tool, modes, analyzer, sandbox)
 extensions/agent-tui/                      frontend extension
@@ -642,4 +681,5 @@ docs/                                      architecture, mapping, testing, repor
 scripts/check.sh                           verification gate + boundary assertions (step by step too)
 scripts/e2e-zellij.sh                      real-terminal end-to-end validation
 scripts/e2e-sessions-zellij.sh             session selector, scripted provider (no quota)
+PKGBUILD                                   Arch package: binary, SDK, bundled provider package
 ```
