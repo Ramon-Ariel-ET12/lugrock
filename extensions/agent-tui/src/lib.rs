@@ -901,11 +901,17 @@ mod tests {
     }
 
     #[async_trait]
+    impl harness_api::CommandApi for MockRuntime {
+        fn command_snapshot(&self) -> AgentSnapshot {
+            self.snapshot.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
     impl FrontendApi for MockRuntime {
         fn snapshot(&self) -> AgentSnapshot {
             self.snapshot.lock().unwrap().clone()
         }
-
         fn modes(&self) -> Vec<harness_api::ModeInfo> {
             self.modes.lock().unwrap().clone()
         }
@@ -2006,6 +2012,13 @@ mod tests {
         struct FailingRuntime(Arc<MockRuntime>);
 
         impl harness_api::InteractionHost for FailingRuntime {}
+
+        #[async_trait]
+        impl harness_api::CommandApi for FailingRuntime {
+            fn command_snapshot(&self) -> AgentSnapshot {
+                self.0.snapshot()
+            }
+        }
 
         #[async_trait]
         impl FrontendApi for FailingRuntime {

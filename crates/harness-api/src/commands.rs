@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::extension::FrontendApi;
+use crate::extension::{CommandApi, FrontendApi};
 use crate::marketplace::InstallScope;
 
 /// What a command is, for `/help` and completion.
@@ -185,8 +185,20 @@ fn tokenize(text: &str) -> Vec<String> {
 /// Everything a command may use while it runs.
 #[derive(Clone)]
 pub struct CommandContext {
-    /// The public API: state, prompts, skills, marketplace, reload.
-    pub api: Arc<dyn FrontendApi>,
+    /// What a command may do: state, skills, marketplace, compaction, reload.
+    ///
+    /// Deliberately not the whole [`crate::FrontendApi`]: a command does not
+    /// start runs, answer interactions or change the model, and handing it the
+    /// full interface let a `/help` reach every capability.
+    pub api: Arc<dyn CommandApi + Send + Sync>,
+    /// The frontend's full interface, when the composition layer provides it.
+    ///
+    /// A command built by the application itself (`/model`, `/mode`) may need to
+    /// change the model or open a picker, which the command slice deliberately
+    /// withholds. Taking it from here is an explicit request for that authority
+    /// rather than an accidental one: `None` means the command is running against
+    /// the narrow surface only.
+    pub frontend: Option<Arc<dyn FrontendApi + Send + Sync>>,
     /// Arguments after the command name.
     pub args: CommandArgs,
     /// Cancelled when the harness shuts down.
@@ -201,6 +213,7 @@ impl std::fmt::Debug for CommandContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandContext")
             .field("args", &self.args)
+            .field("has_frontend", &self.frontend.is_some())
             .field("install_scope", &self.install_scope)
             .field("export_dir", &self.export_dir)
             .finish_non_exhaustive()

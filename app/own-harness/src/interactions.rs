@@ -37,7 +37,9 @@ impl Command for ModelCommand {
     }
 
     async fn execute(&self, context: CommandContext) -> CommandOutcome {
-        let api = &context.api;
+        let Some(api) = context.frontend.as_ref() else {
+            return CommandOutcome::error("this command needs the frontend interface");
+        };
         let mut models = api.models().await;
         if models.is_empty() {
             return CommandOutcome::error("no provider registered a model");
@@ -130,7 +132,7 @@ impl Command for ModelCommand {
 /// `None` means "leave it as it is": a dismissed prompt must not silently change
 /// how hard the model thinks.
 async fn ask_thinking_level(
-    api: &std::sync::Arc<dyn harness_api::FrontendApi>,
+    api: &std::sync::Arc<dyn harness_api::FrontendApi + Send + Sync>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<ThinkingLevel> {
     let current = api.snapshot().thinking_level;
@@ -196,7 +198,9 @@ impl Command for ModeCommand {
     }
 
     async fn execute(&self, context: CommandContext) -> CommandOutcome {
-        let api = &context.api;
+        let Some(api) = context.frontend.as_ref() else {
+            return CommandOutcome::error("this command needs the frontend interface");
+        };
         let modes = api.modes();
         if modes.is_empty() {
             return CommandOutcome::error("no extension offers modes in this runtime");

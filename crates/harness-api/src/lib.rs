@@ -56,7 +56,7 @@ pub use events::{
     HarnessEvent, PendingToolCall, QueueSnapshot, RunEndReason, Subscription,
 };
 pub use extension::{
-    Capability, CapabilityKind, ExtensionConfig, ExtensionContext, ExtensionError,
+    Capability, CapabilityKind, CommandApi, ExtensionConfig, ExtensionContext, ExtensionError,
     ExtensionManifest, ExtensionRegistrar, ExtensionStage, ExtensionState, Frontend, FrontendApi,
     FrontendError, FrontendManifest, HarnessExtension, PromptSectionProvider, ReloadReport,
 };

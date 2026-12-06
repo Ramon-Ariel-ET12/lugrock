@@ -134,7 +134,7 @@ impl Command for ToolsCommand {
     }
 
     async fn execute(&self, context: CommandContext) -> CommandOutcome {
-        let tools = context.api.snapshot().tools;
+        let tools = context.api.command_snapshot().tools;
         if tools.is_empty() {
             return CommandOutcome::notice(
                 "no tools registered — the model can only answer from memory",
@@ -189,7 +189,7 @@ impl Command for SkillsCommand {
     }
 }
 
-fn list_skills(api: &dyn FrontendApi) -> CommandOutcome {
+fn list_skills(api: &dyn harness_api::CommandApi) -> CommandOutcome {
     let skills = api.skills();
     let diagnostics = api.skill_diagnostics();
     let mut lines = Vec::new();
@@ -426,16 +426,25 @@ impl Command for ContextCommand {
     }
 
     async fn execute(&self, context: CommandContext) -> CommandOutcome {
-        let snapshot = context.api.snapshot();
+        let snapshot = context.api.command_snapshot();
         let markdown = context_dump::request_markdown(&snapshot);
         let directory = context
             .export_dir
             .clone()
             .unwrap_or_else(std::env::temp_dir);
-        // The dump holds the system prompt and the whole transcript, so the
-        // directory is private and the file is written atomically with user-only
-        // permissions instead of whatever the umask happens to be.
-        if let Err(error) = crate::session::create_private_dir(&directory) {
+        // The dump holds the system prompt and the whole transcript, so the file
+        // is written atomically with user-only permissions instead of whatever
+        // the umask happens to be. The directory is made private only when it did
+        // not exist: an existing one (`$TMPDIR`, a shared export directory) is
+        // not this command's to re-permission.
+        let fresh = !directory.exists();
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            return CommandOutcome::error(format!(
+                "/context could not create {}: {error}",
+                directory.display()
+            ));
+        }
+        if fresh && let Err(error) = crate::session::create_private_dir(&directory) {
             return CommandOutcome::error(format!(
                 "/context could not create {}: {error}",
                 directory.display()
@@ -511,7 +520,8 @@ fn first_line(text: &str, max: usize) -> String {
 #[must_use]
 pub fn test_context(api: Arc<dyn FrontendApi>, args: &str) -> CommandContext {
     CommandContext {
-        api,
+        api: api.clone(),
+        frontend: Some(api),
         args: CommandArgs::parse(args),
         cancel: tokio_util::sync::CancellationToken::new(),
         install_scope: None,

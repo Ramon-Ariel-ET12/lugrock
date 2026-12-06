@@ -576,7 +576,7 @@ pub trait Frontend: Send + Sync {
 /// frontend that opens a picker of its own uses the same contract instead of a
 /// private dialog.
 #[async_trait]
-pub trait FrontendApi: crate::interaction::InteractionHost {
+pub trait FrontendApi: crate::interaction::InteractionHost + CommandApi {
     /// Current state snapshot.
     fn snapshot(&self) -> AgentSnapshot;
 
@@ -900,6 +900,114 @@ pub trait FrontendApi: crate::interaction::InteractionHost {
             ),
         ))
     }
+}
+
+/// What a command may do to the runtime.
+///
+/// [`FrontendApi`] is a frontend's whole view: it can start runs, answer
+/// interactions, change the model and install skills. A command needs a much
+/// smaller slice, and handing it the whole interface let a `/help` reach every
+/// capability — and forced every test double to implement all of it.
+///
+/// This trait is the slice. It is a supertrait of [`FrontendApi`], so a frontend
+/// implements one `impl` per trait and the runtime hands commands
+/// `&dyn CommandApi`.
+#[async_trait]
+pub trait CommandApi {
+    /// Current state snapshot.
+    ///
+    /// Named differently from [`FrontendApi::snapshot`] so that a type
+    /// implementing both has no ambiguous call site.
+    fn command_snapshot(&self) -> AgentSnapshot;
+
+    /// Writes the session now, when a store is configured.
+    async fn save_session(&self) -> Result<Option<std::path::PathBuf>, HarnessError> {
+        Ok(None)
+    }
+
+    /// Summarizes the older part of the transcript (`/compact`).
+    async fn compact(
+        &self,
+        _focus: Option<String>,
+    ) -> Result<crate::compaction::CompactionOutcome, HarnessError> {
+        Err(HarnessError::Compaction(
+            crate::compaction::CompactionError::Disabled,
+        ))
+    }
+
+    /// Starts a fresh session in the same workspace (`/clear`).
+    async fn new_session(&self) -> Result<crate::session::SessionSummary, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot start a new session".to_string(),
+        ))
+    }
+
+    /// Re-initializes the extension set (`/reload`).
+    async fn reload_extensions(&self) -> Result<ReloadReport, HarnessError> {
+        Err(HarnessError::Message(
+            "this frontend cannot reload extensions".to_string(),
+        ))
+    }
+
+    /// Every discovered skill with its activation state.
+    fn skills(&self) -> Vec<crate::skills::SkillState> {
+        Vec::new()
+    }
+
+    /// Problems found while indexing skills.
+    fn skill_diagnostics(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Searches the marketplace.
+    async fn search_skills(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<crate::marketplace::MarketplaceSkill>, HarnessError> {
+        Err(marketplace_unavailable())
+    }
+
+    /// Resolves one skill on the marketplace.
+    async fn skill_info(
+        &self,
+        _name: &str,
+    ) -> Result<crate::marketplace::MarketplaceSkill, HarnessError> {
+        Err(marketplace_unavailable())
+    }
+
+    /// Installs a skill and re-scans the local packages.
+    async fn install_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::InstallReport, HarnessError> {
+        Err(marketplace_unavailable())
+    }
+
+    /// Updates an installed skill.
+    async fn update_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::InstallReport, HarnessError> {
+        Err(marketplace_unavailable())
+    }
+
+    /// Removes an installed skill.
+    async fn remove_skill(
+        &self,
+        _name: &str,
+        _scope: crate::marketplace::InstallScope,
+    ) -> Result<crate::marketplace::RemoveReport, HarnessError> {
+        Err(marketplace_unavailable())
+    }
+}
+
+fn marketplace_unavailable() -> HarnessError {
+    HarnessError::Marketplace(crate::marketplace::MarketplaceError::Unavailable(
+        "no skills marketplace is configured".to_string(),
+    ))
 }
 
 /// Outcome of [`FrontendApi::reload_extensions`].

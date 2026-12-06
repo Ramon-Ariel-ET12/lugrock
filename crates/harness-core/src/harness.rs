@@ -1360,7 +1360,77 @@ impl std::fmt::Debug for AgentHandle {
     }
 }
 
-#[async_trait]
+#[async_trait::async_trait]
+impl harness_api::CommandApi for AgentHandle {
+    fn command_snapshot(&self) -> AgentSnapshot {
+        self.inner.agent.snapshot()
+    }
+
+    async fn save_session(&self) -> Result<Option<std::path::PathBuf>, HarnessError> {
+        FrontendApi::save_session(self).await
+    }
+
+    async fn compact(
+        &self,
+        focus: Option<String>,
+    ) -> Result<harness_api::CompactionOutcome, HarnessError> {
+        FrontendApi::compact(self, focus).await
+    }
+
+    async fn new_session(&self) -> Result<harness_api::SessionSummary, HarnessError> {
+        FrontendApi::new_session(self).await
+    }
+
+    async fn reload_extensions(&self) -> Result<harness_api::ReloadReport, HarnessError> {
+        FrontendApi::reload_extensions(self).await
+    }
+
+    fn skills(&self) -> Vec<harness_api::SkillState> {
+        FrontendApi::skills(self)
+    }
+
+    fn skill_diagnostics(&self) -> Vec<String> {
+        FrontendApi::skill_diagnostics(self)
+    }
+
+    async fn search_skills(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<harness_api::MarketplaceSkill>, HarnessError> {
+        FrontendApi::search_skills(self, query, limit).await
+    }
+
+    async fn skill_info(&self, name: &str) -> Result<harness_api::MarketplaceSkill, HarnessError> {
+        FrontendApi::skill_info(self, name).await
+    }
+
+    async fn install_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::InstallReport, HarnessError> {
+        FrontendApi::install_skill(self, name, scope).await
+    }
+
+    async fn update_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::InstallReport, HarnessError> {
+        FrontendApi::update_skill(self, name, scope).await
+    }
+
+    async fn remove_skill(
+        &self,
+        name: &str,
+        scope: harness_api::InstallScope,
+    ) -> Result<harness_api::RemoveReport, HarnessError> {
+        FrontendApi::remove_skill(self, name, scope).await
+    }
+}
+
+#[async_trait::async_trait]
 impl FrontendApi for AgentHandle {
     fn snapshot(&self) -> AgentSnapshot {
         self.inner.agent.snapshot()
@@ -1549,8 +1619,10 @@ impl FrontendApi for AgentHandle {
             .find(|command| command.descriptor().answers_to(name))
             .cloned()
             .ok_or_else(|| HarnessError::UnknownCommand(name.to_string()))?;
+        let frontend: Arc<dyn harness_api::FrontendApi + Send + Sync> = Arc::new(self.clone());
         let context = harness_api::CommandContext {
-            api: Arc::new(self.clone()),
+            api: frontend.clone(),
+            frontend: Some(frontend),
             args: harness_api::CommandArgs::parse(args),
             cancel: self.inner.cancel.clone(),
             install_scope: self.inner.skills_scope.clone(),

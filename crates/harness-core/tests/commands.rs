@@ -33,6 +33,25 @@ fn names(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
+/// A command that only has the narrow surface must still run: the runtime hands
+/// the built-ins a `CommandApi`, and nothing they need lives outside it.
+#[tokio::test]
+async fn a_command_runs_with_the_narrow_command_surface() {
+    let (harness, _) = harness().await;
+    for (name, args) in [("tools", ""), ("context", ""), ("skills", "list")] {
+        let outcome = harness
+            .handle()
+            .run_command(name, args)
+            .await
+            .expect("runs");
+        assert!(
+            outcome.error.is_none(),
+            "/{name} failed: {:?}",
+            outcome.error
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_harness_registers_its_commands_for_every_frontend() {
     let (harness, _) = harness().await;
