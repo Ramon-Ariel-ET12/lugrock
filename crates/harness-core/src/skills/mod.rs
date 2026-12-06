@@ -19,7 +19,7 @@ pub mod registry;
 pub mod tool;
 
 /// The frontmatter reader lives in the public contract so an extension that
-/// reads Markdown metadata (Guardrails modes and configuration) uses the same
+/// reads Markdown metadata (a policy's mode files, for instance) uses the same
 /// parser instead of a second YAML subset.
 pub use harness_api::frontmatter;
 

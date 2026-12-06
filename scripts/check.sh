@@ -63,12 +63,23 @@ if wanted boundaries; then
 
     tree_of() { cargo tree -p "$1" --prefix none | sed 's/ (\*)//' | awk '{print $1}' | sort -u; }
 
+    # Every dependency edge that could carry a forbidden crate, including the
+    # ones `cargo tree` hides by default: dev- and build-dependencies, target
+    # specific tables, and optional dependencies that a feature could enable.
+    tree_of_all() { # crate
+        {
+            cargo tree -p "$1" --prefix none -e normal,build,dev "$@" 2>/dev/null
+            cargo tree -p "$1" --prefix none -e normal,build,dev --all-features 2>/dev/null
+            cargo tree -p "$1" --prefix none -e normal,build,dev --target all 2>/dev/null
+        } | sed 's/ (\*)//' | awk '{print $1}' | sort -u
+    }
+
     assert_absent() { # crate forbidden...
         local crate="$1"; shift
         local tree
-        tree="$(tree_of "$crate")"
+        tree="$(tree_of_all "$crate")"
         for dependency in "$@"; do
-            if grep -qx "  *${dependency}" <<<"$tree" || grep -qE "(^| )${dependency} " <<<"$(cargo tree -p "$crate")"; then
+            if grep -qx -- "${dependency}" <<<"$tree"; then
                 fail "${crate} must not depend on ${dependency}"
             fi
         done
@@ -86,7 +97,9 @@ if wanted boundaries; then
     # parser and the Landlock crate, never the runtime, and never another extension.
     assert_absent guardrails harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui
 
-    if grep -rInE "command_code_provider_no_official|tool_bash|agent_tui|guardrails" crates/ >/dev/null 2>&1; then
+    # Case-insensitive, and matching the identifier forms a Rust file would
+    # contain (`command_code_provider_no_official`, `CommandCodeProvider`, …).
+    if grep -rIniE "command.code.provider|agent.tui|guardrails|harness_sandbox" crates/ >/dev/null 2>&1; then
         fail "the harness sources must not name an extension"
     fi
     printf '  %-42s clean\n' "no extension names in crates/"
@@ -95,10 +108,23 @@ if wanted boundaries; then
     if grep -rIn "harness_core" extensions/ --include="*.rs" >/dev/null 2>&1; then
         fail "extensions must not reference harness-core"
     fi
-    if grep -nE "^harness-core" extensions/*/Cargo.toml >/dev/null 2>&1; then
+    # Both the inline and the table form of a dependency entry, indented or not.
+    if grep -nE "^[[:space:]]*(harness-core[[:space:]]*[.=]|\[dependencies\.harness-core\]|\[dev-dependencies\.harness-core\]|\[build-dependencies\.harness-core\])" extensions/*/Cargo.toml >/dev/null 2>&1; then
         fail "extensions must not depend on harness-core"
     fi
     printf '  %-42s clean\n' "extensions never reference harness-core"
+
+    # A feature is a dependency edge too: `harness-api` must stay a contract, so it
+    # may not inherit a runtime, a process spawner or a signal handler through
+    # `tokio`'s feature unification.
+    api_features="$(cargo tree -p harness-api -e normal,features --prefix none 2>/dev/null \
+        | grep -E '^tokio feature' | sed 's/ (\*)//' | tr -d '"' | awk '{print $3}' | sort -u)"
+    for feature in rt rt-multi-thread process signal io-util macros time net; do
+        if grep -qx "$feature" <<<"$api_features"; then
+            fail "harness-api must not enable tokio's \`$feature\` feature"
+        fi
+    done
+    printf '  %-42s only sync\n' "harness-api tokio features"
 
     # Look for real constructs, not prose that mentions them.
     if grep -rInE "^[^/]*unsafe[ ({]" crates/ extensions/ app/ --include="*.rs" | grep -v "forbid(unsafe_code)" >/dev/null 2>&1; then

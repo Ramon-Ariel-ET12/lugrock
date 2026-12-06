@@ -97,7 +97,7 @@ pub trait PromptSectionProvider: Send + Sync {
 /// What an extension declares about itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionManifest {
-    /// Unique extension id (`"command-code-provider-no-official"`).
+    /// Unique extension id, for example `"my-provider"`.
     pub id: String,
     /// Display name.
     pub name: String,
@@ -498,7 +498,7 @@ pub trait HarnessExtension: Send + Sync {
 /// What a frontend declares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontendManifest {
-    /// Unique frontend id (`"agent-tui"`).
+    /// Unique frontend id, for example `"my-frontend"`.
     pub id: String,
     /// Display name.
     pub name: String,

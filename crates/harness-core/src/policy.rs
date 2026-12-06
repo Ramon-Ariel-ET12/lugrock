@@ -522,9 +522,9 @@ impl PolicyGate {
 
     /// True when no policy is registered, so nothing restricts a call.
     ///
-    /// The composition layer decides whether that is acceptable; the shipped
-    /// binary always registers Guardrails. The gateway itself stays on the
-    /// execution path either way.
+    /// The composition layer decides whether that is acceptable: it sets
+    /// `require_tool_policy`, which makes an empty set refuse every call. The
+    /// gateway itself stays on the execution path either way.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.policies.is_empty()

@@ -12,7 +12,11 @@ futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true }
+# Spelled out rather than `workspace = true`, which merges the workspace features
+# in: the contract needs a channel and nothing else, and it must not pull a
+# runtime, a process spawner or a signal handler into every crate that depends on
+# it.
+tokio = { version = "1", features = ["sync"] }
 tokio-util.workspace = true
 
 [lints]
