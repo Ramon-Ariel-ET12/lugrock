@@ -166,28 +166,86 @@ async fn an_exhausted_retry_budget_surfaces_the_classified_error() {
     );
 }
 
-#[tokio::test]
+/// The backoff is a real wait in production, so the test drives a paused clock:
+/// the assertions are about the policy, not about how long the suite takes.
+#[tokio::test(start_paused = true)]
 async fn an_exhausted_rate_limit_keeps_the_retry_hint() {
     let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
     Mock::given(method("POST"))
         .and(path("/stream"))
-        .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("retry-after", "2")
-                .set_body_string(r#"{"error":{"message":"slow down"}}"#),
-        )
+        .respond_with(ScriptedResponse {
+            calls: calls.clone(),
+            responses: vec![
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "2")
+                    .set_body_string(r#"{"error":{"message":"slow down"}}"#),
+            ],
+            fail_first: false,
+        })
         .mount(&server)
         .await;
 
     let client = client();
     let url = format!("{}/stream", server.uri());
+    // The clock is paused, so the retries' waits cost no wall clock. What the test
+    // asserts is the *policy*: the surfaced hint is the provider's, and the retry
+    // count stayed within the bounded budget (three attempts, two waits).
+    let started = std::time::Instant::now();
     let error = setup_error(open_sse(|| client.post(&url), &CancellationToken::new()).await);
     match error {
         ProviderError::RateLimited { retry_after_ms, .. } => {
-            assert_eq!(retry_after_ms, Some(2_000));
+            assert_eq!(retry_after_ms, Some(2_000), "the hint is preserved");
         }
         other => panic!("expected a rate limit, got {other:?}"),
     }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        provider_protocols::MAX_ATTEMPTS,
+        "the retry budget is bounded"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the waits were virtual, not real: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A hint under the cap is honoured exactly, and the retry happens after it.
+#[tokio::test(start_paused = true)]
+async fn a_short_retry_hint_is_waited_out() {
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/stream"))
+        .respond_with(ScriptedResponse {
+            calls: calls.clone(),
+            responses: vec![
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_string(r#"{"error":{"message":"slow down"}}"#),
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            ],
+            fail_first: false,
+        })
+        .mount(&server)
+        .await;
+
+    let client = client();
+    let url = format!("{}/stream", server.uri());
+    let started = tokio::time::Instant::now();
+    let stream = open_sse(|| client.post(&url), &CancellationToken::new())
+        .await
+        .expect("the retry succeeds");
+    drop(stream);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "one retry, then success");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "the hint was waited out on the paused clock: {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -211,8 +269,14 @@ async fn cancellation_during_connect_returns_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         token.cancel();
     });
-    let error = setup_error(open_sse(|| client.post(&url), &cancel).await);
-    assert!(matches!(error, ProviderError::Cancelled));
+    // The timeout turns a regression into a failure instead of a stalled suite.
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        open_sse(|| client.post(&url), &cancel),
+    )
+    .await
+    .expect("cancellation must not hang the connect");
+    assert!(matches!(setup_error(error), ProviderError::Cancelled));
 }
 
 #[tokio::test]

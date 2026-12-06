@@ -604,18 +604,19 @@ async fn cancellation_while_waiting_for_headers_returns_cancelled() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         token.cancel();
     });
-    let error = stream_error(
-        provider
-            .stream(
-                request(
-                    "recursive/flint-v1.0:free",
-                    ApiFormat::OpenAiChatCompletions,
-                ),
-                cancel,
-            )
-            .await,
-    );
-    assert!(matches!(error, ProviderError::Cancelled));
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.stream(
+            request(
+                "recursive/flint-v1.0:free",
+                ApiFormat::OpenAiChatCompletions,
+            ),
+            cancel,
+        ),
+    )
+    .await
+    .expect("cancellation must not hang the connect");
+    assert!(matches!(stream_error(error), ProviderError::Cancelled));
 }
 
 #[tokio::test]

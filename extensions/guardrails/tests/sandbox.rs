@@ -14,8 +14,34 @@ fn launcher() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_own-harness-sandbox"))
 }
 
+/// Set to `1` to make the launcher tests fail instead of skipping when the kernel
+/// cannot enforce the boundary.
+///
+/// The default is to skip, because most containers and CI runners have no Landlock
+/// ABI. A skip is a silent hole, though: a job that is *supposed* to exercise the
+/// sandbox must not report green while testing nothing, so that job sets this and
+/// the skip becomes a failure.
+pub const REQUIRE_LANDLOCK_ENV: &str = "GUARDRAILS_REQUIRE_LANDLOCK";
+
 /// True when the kernel can enforce the boundary on this machine.
+///
+/// Panics when it cannot and the environment demands it.
 fn available() -> bool {
+    let available = probe();
+    assert!(
+        available || !requires_landlock(),
+        "{REQUIRE_LANDLOCK_ENV}=1 but this kernel cannot enforce the boundary; \
+         the launcher tests would have tested nothing"
+    );
+    available
+}
+
+/// True when the environment demands a real boundary.
+fn requires_landlock() -> bool {
+    std::env::var_os(REQUIRE_LANDLOCK_ENV).is_some_and(|value| value == "1")
+}
+
+fn probe() -> bool {
     match Command::new(launcher()).arg("--probe").output() {
         Ok(output) if output.status.success() => true,
         Ok(output) => {

@@ -281,9 +281,22 @@ async fn prepare(ctx: &ToolRunContext<'_>, call: &ToolCall) -> Preparation {
             messages: ctx.transcript.clone(),
             interactions: ctx.interactions.clone(),
         };
-        let decision = hook
-            .before_tool_call(&hook_context, ctx.cancel.clone())
-            .await;
+        // A hook is extension code like a tool: a panic must become a refused call,
+        // not a dead run. The tool never runs either way.
+        let decision = match std::panic::AssertUnwindSafe(
+            hook.before_tool_call(&hook_context, ctx.cancel.clone()),
+        )
+        .catch_unwind()
+        .await
+        {
+            Ok(decision) => decision,
+            Err(panic) => {
+                let detail = panic_message(panic.as_ref());
+                return Preparation::Immediate(ToolResult::error(format!(
+                    "the before-tool-call hook panicked: {detail}; the tool was not run"
+                )));
+            }
+        };
         if ctx.cancel.is_cancelled() {
             return Preparation::Immediate(ToolResult::error("Operation aborted"));
         }
@@ -407,10 +420,22 @@ async fn execute_prepared(
             result: result.clone(),
             is_error,
         };
-        if let Some(overrides) = hook
-            .after_tool_call(&hook_context, ctx.cancel.clone())
-            .await
+        // The result already exists; a panicking hook loses its chance to rewrite
+        // it rather than failing the call.
+        let overrides = match std::panic::AssertUnwindSafe(
+            hook.after_tool_call(&hook_context, ctx.cancel.clone()),
+        )
+        .catch_unwind()
+        .await
         {
+            Ok(overrides) => overrides,
+            Err(panic) => {
+                let detail = panic_message(panic.as_ref());
+                tracing::warn!(panic = %detail, "the after-tool-call hook panicked");
+                None
+            }
+        };
+        if let Some(overrides) = overrides {
             if let Some(content) = overrides.content {
                 result.content = content;
                 result.details = None;

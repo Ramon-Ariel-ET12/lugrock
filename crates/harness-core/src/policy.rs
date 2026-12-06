@@ -25,6 +25,7 @@
 //! hands its path to policies through [`harness_api::ExecutionContext`]. A
 //! policy never inspects another session's directories.
 
+use futures::FutureExt as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -543,7 +544,23 @@ impl PolicyGate {
     async fn evaluate(&self, request: &ToolRequest) -> Evaluation {
         let mut best: Option<Evaluation> = None;
         for policy in &self.policies {
-            let decision = policy.evaluate(request, &self.context).await;
+            // A policy that panics has failed to decide, and a failed decision must
+            // fail closed: an allow it never returned is not an allow.
+            let decision =
+                match std::panic::AssertUnwindSafe(policy.evaluate(request, &self.context))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(decision) => decision,
+                    Err(panic) => {
+                        let detail = crate::tools::panic_message(panic.as_ref());
+                        tracing::error!(%detail, "a tool policy panicked; refusing the call");
+                        PolicyDecision::Deny(harness_api::PolicyDeny::new(
+                            "policy.panic",
+                            format!("the tool policy panicked: {detail}"),
+                        ))
+                    }
+                };
             let stricter = best
                 .as_ref()
                 .is_none_or(|current| decision.rank() > current.decision.rank());
