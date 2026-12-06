@@ -25,7 +25,7 @@ use crate::design::{self, BlockView, Border, Design};
 use crate::format;
 use crate::icons::{Icon, IconPack};
 use crate::interaction;
-use crate::layout::{pad_to, wrap};
+use crate::layout::{FrameGlyphs, box_row, pad_to, rule, wrap};
 use crate::palette::{self, ColorPalette};
 
 /// Below this width the footer stacks its pairs instead of using two columns.
@@ -35,7 +35,7 @@ const COMPLETION_ROWS: usize = 18;
 
 /// Widest the completion popup grows, so a very wide terminal still reads as a
 /// list rather than one line stretched across the screen.
-const POPUP_MAX_WIDTH: u16 = 140;
+const POPUP_MAX_WIDTH: u16 = crate::layout::POPUP_MAX_WIDTH;
 
 /// What a cell is, in palette terms.
 type Role = &'static str;
@@ -249,16 +249,17 @@ fn edge_spans(
     fill: usize,
     boxed: bool,
 ) -> Line<'static> {
+    let glyphs = FrameGlyphs::ROUNDED;
     let (open, close) = if boxed {
-        ("╭", "╮")
+        (glyphs.top_left, glyphs.top_right)
     } else {
-        ("─", "─")
+        (glyphs.horizontal, glyphs.horizontal)
     };
     let mut spans = vec![
         Span::styled(open.to_string(), wall),
         Span::styled("─".to_string(), wall),
         Span::styled(left.to_string(), left_style),
-        Span::styled("─".repeat(fill), wall),
+        Span::styled(rule(fill, glyphs.horizontal), wall),
     ];
     if let Some(style) = right_style {
         spans.push(Span::styled(right.to_string(), style));
@@ -276,7 +277,7 @@ fn draw_prompt_rule(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Lo
 }
 
 fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {
-    let rule = "─".repeat(usize::from(area.width));
+    let rule = rule(usize::from(area.width), FrameGlyphs::ROUNDED.horizontal);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             rule,
@@ -388,10 +389,10 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>
                 Span::styled(body, muted),
                 Span::styled(" │", wall),
             ]),
-            Line::from(vec![Span::styled(
-                format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+            Line::from(Span::styled(
+                box_row(width, FrameGlyphs::ROUNDED, crate::layout::BoxEdge::Bottom),
                 wall,
-            )]),
+            )),
         ];
         frame.render_widget(Paragraph::new(lines), area);
         let x = area
@@ -452,10 +453,18 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
         hidden: completion.candidates.len().saturating_sub(rows),
     };
     if let Some(popup) = look.design.completion(&view) {
-        let width = popup
-            .width
-            .clamp(20, POPUP_MAX_WIDTH)
-            .min(input.width.max(1));
+        let width = crate::layout::popup_size(
+            ratatui::layout::Size {
+                width: input.width,
+                height: input.y,
+            },
+            ratatui::layout::Size {
+                width: popup.width,
+                height: u16::try_from(popup.lines.len()).unwrap_or(1),
+            },
+            POPUP_MAX_WIDTH,
+        )
+        .width;
         let height = u16::try_from(popup.lines.len())
             .unwrap_or(1)
             .min(input.y.max(1));
@@ -472,11 +481,18 @@ fn draw_completion(frame: &mut Frame<'_>, input: Rect, app: &AppState, look: &Lo
     // The list uses the width it is given: a narrow popup leaves most of the
     // screen empty and clips the descriptions that make it useful. One column of
     // margin keeps the popup off the terminal edge.
-    let width = input
-        .width
-        .saturating_sub(2)
-        .clamp(20, POPUP_MAX_WIDTH)
-        .min(input.width.max(1));
+    let width = crate::layout::popup_size(
+        ratatui::layout::Size {
+            width: input.width.saturating_sub(2),
+            height: input.y,
+        },
+        ratatui::layout::Size {
+            width: POPUP_MAX_WIDTH,
+            height: u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX),
+        },
+        POPUP_MAX_WIDTH,
+    )
+    .width;
     let y = input.y.saturating_sub(height);
     let area = Rect::new(input.x, y, width, height);
 
