@@ -5,6 +5,7 @@ members = [
     "crates/harness-core",
     "crates/provider-protocols",
     "crates/harness-extensions",
+    "crates/harness-extension-protocol",
     "extensions/command-code-provider-no-official",
     "extensions/guardrails",
     "extensions/agent-tui",
@@ -21,6 +22,7 @@ rust-version = "1.88"
 harness-api = { path = "crates/harness-api" }
 harness-core = { path = "crates/harness-core" }
 harness-extensions = { path = "crates/harness-extensions" }
+harness-extension-protocol = { path = "crates/harness-extension-protocol" }
 provider-protocols = { path = "crates/provider-protocols" }
 command-code-provider-no-official = { path = "extensions/command-code-provider-no-official" }
 agent-tui = { path = "extensions/agent-tui" }

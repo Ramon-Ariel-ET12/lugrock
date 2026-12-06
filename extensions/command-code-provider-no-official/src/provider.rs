@@ -125,8 +125,17 @@ impl CommandCodeProvider {
         self.read_key().clone()
     }
 
-    /// True when the provider has a key, whether from the environment, the
-    /// official CLI or a login.
+    /// Where the key came from, for a log line. Never the key itself.
+    #[must_use]
+    pub fn credential_source(&self) -> &'static str {
+        if self.key().is_some() {
+            "a credential"
+        } else {
+            "none; run /login"
+        }
+    }
+
+    /// True when a credential is in use.
     #[must_use]
     pub fn is_signed_in(&self) -> bool {
         self.read_key().is_some()

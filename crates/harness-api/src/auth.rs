@@ -21,6 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::error::HarnessError;
 use crate::ids::ProviderId;
@@ -34,7 +35,8 @@ pub type AuthError = HarnessError;
 /// The three kinds are deliberately vendor-neutral: an interface renders one
 /// dialog per kind, and a new provider picks a kind instead of inventing steps
 /// the frontend has never seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AuthMethodKind {
     /// The user pastes a token. One question, answered in the interface.
     ApiKey,
@@ -126,7 +128,11 @@ impl AuthMethod {
 /// The value is opaque to the runtime: it is stored under the provider id,
 /// carried back to the provider on the next request, and never inspected. That
 /// keeps a short-lived OAuth token and a long-lived API key on one path.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The secret is serialised over an extension's own pipe, which is how a process
+/// extension hands a credential back into the runtime. It must never be logged:
+/// `Debug` is redacted, and every log site prints the method, not the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credential {
     /// Provider the credential belongs to.
     pub provider: ProviderId,

@@ -433,6 +433,8 @@ async fn main() -> Result<()> {
         guardrails,
         credentials,
         frontend.as_deref(),
+        extensions.clone(),
+        &config_dir,
     )
     .await
     .context("the harness could not start")?;
@@ -474,6 +476,8 @@ async fn compose(
     guardrails: Arc<guardrails::GuardrailsExtension>,
     credentials: Arc<dyn harness_api::CredentialStore>,
     frontend: Option<&str>,
+    extensions: Option<Arc<harness_extensions::ExtensionRuntime>>,
+    config_dir: &std::path::Path,
 ) -> Result<Harness> {
     // Every tool result passes through redaction when the policy enables it: a
     // secret the static analysis did not predict still must not reach the model.
@@ -485,20 +489,27 @@ async fn compose(
     config.credential_store = Some(credentials);
     let builder: HarnessBuilder = Harness::builder(config);
 
-    // This is the composition layer: it is the one place that names the
-    // provider extension it ships. What it must not do is assume that extension
-    // is usable — a provider that cannot configure itself is a note, not a
-    // reason to refuse to open the interface, because `/login` and `/model` are
-    // the user's way to find out what is available and to fix it.
-    let provider = match command_code_provider_no_official::CommandCodeExtension::from_env() {
-        Ok(extension) => Some(extension),
-        Err(error) => {
-            tracing::error!(%error, "the provider extension is not configured");
-            eprintln!(
-                "a provider extension did not configure itself ({error}); \
-                 the interface still opens"
-            );
-            None
+    // A provider installed as a package wins: it is a process the runtime hosts,
+    // and it can be updated without rebuilding this binary. A checkout has no
+    // package installed, so the bundled provider is the fallback — the same code,
+    // linked in this time.
+    let hosted = match &extensions {
+        Some(runtime) => host_provider(runtime, config_dir).await,
+        None => None,
+    };
+    let provider = if hosted.is_some() {
+        None
+    } else {
+        match command_code_provider_no_official::CommandCodeExtension::from_env() {
+            Ok(extension) => Some(extension),
+            Err(error) => {
+                tracing::error!(%error, "the bundled provider is not configured");
+                eprintln!(
+                    "the bundled provider did not configure itself ({error}); \
+                     the interface still opens"
+                );
+                None
+            }
         }
     };
 
@@ -514,9 +525,12 @@ async fn compose(
         })
     });
     let guardrails_policy = guardrails.clone();
-    let builder = match provider {
-        Some(provider) => builder.extension(provider),
-        None => builder,
+    let builder = match (provider, hosted) {
+        (Some(provider), _) => builder.extension(provider),
+        (None, Some(hosted)) => {
+            builder.extension(Arc::new(hosted) as Arc<dyn harness_api::HarnessExtension>)
+        }
+        (None, None) => builder,
     };
     let builder = match frontend {
         Some(frontend) => builder.extension(frontend),
@@ -557,6 +571,54 @@ async fn compose(
         bail!("every extension failed to initialize");
     }
     Ok(harness)
+}
+
+/// Starts the installed provider package, when discovery found one.
+///
+/// A package that was found but cannot run is reported and the caller falls back
+/// to the bundled provider: a broken package must not leave the user without a
+/// provider, and the message says what to fix.
+async fn host_provider(
+    runtime: &Arc<harness_extensions::ExtensionRuntime>,
+    config_dir: &std::path::Path,
+) -> Option<harness_extensions::ProcessExtension> {
+    let state = runtime.states().into_iter().find(|state| {
+        state
+            .manifest
+            .capabilities
+            .contains(&harness_api::CapabilityKind::Provider)
+    })?;
+    let id = state.manifest.id.clone();
+    let prepared = {
+        let runtime = runtime.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || runtime.prepare(&id))
+            .await
+            .ok()?
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("extension `{id}` cannot run: {error}");
+            return None;
+        }
+    };
+    tracing::info!(extension = %id, executable = %prepared.executable.display(), "hosting a provider package");
+    let settings = config_dir.join("extensions").join(&id);
+    match harness_extensions::ProcessExtension::start(
+        &prepared.executable,
+        &id,
+        harness_api::ExtensionConfig::default(),
+        settings.is_dir().then_some(settings),
+    )
+    .await
+    {
+        Ok(extension) => Some(extension),
+        Err(error) => {
+            eprintln!("extension `{id}` did not start: {error}");
+            None
+        }
+    }
 }
 
 /// The id the shipped terminal frontend registers under.

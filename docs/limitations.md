@@ -6,7 +6,9 @@ Honest boundaries of this MVP. Nothing here is an accident.
 
 GUI, web frontend, databases, MCP, dedicated read/write/edit/grep tools,
 subagents, dynamic library loading/ABI, extension marketplaces, other concrete
-providers. (Sessions, compaction, skills and a session selector are implemented;
+providers. Extensions are not *libraries* loaded into the process (that is the
+ABI this project refuses); they are **packages** — processes speaking a versioned
+protocol, described in [extensions.md](extensions.md#8-packages-an-extension-that-is-not-compiled-into-the-binary). (Sessions, compaction, skills and a session selector are implemented;
 their own limits are in [sessions.md](sessions.md),
 [compaction.md](compaction.md) and [skills.md](skills.md).)
 
@@ -361,3 +363,23 @@ the template and the focus ask for; a detail nobody wrote down is gone from the
   it writes. Without the CLI, the pasted-key method is the only path — and the
   error names the command to install.
 * **`/login` is one flow at a time** and refuses while a run is active.
+
+## Extension packages
+
+* **Only providers run as packages today.** Tools, policies, commands, modes and
+  frontends are still linked into the composition binary; their process adapters
+  are the next stage. A package that announces one of them is refused at the
+  handshake rather than started half-way.
+* **A user package needs approval before it compiles**, because compiling runs
+  its build script. The approval is bound to the source fingerprint, so editing
+  the package asks again. A system package is trusted by provenance.
+* **`cargo` is needed only for user packages.** Bundled extensions ship prebuilt,
+  which is why `rust` is an optdepend of the package rather than a dependency.
+* **One process per extension.** A crash is a failed extension, not a failed
+  session, and a hung one is killed on shutdown — but each package costs a process
+  and its memory.
+* **The trust model is content, not identity.** Two packages with the same id from
+  different sources are different approvals, and moving a trusted package to a new
+  directory asks again.
+* **A prebuilt binary is trusted as delivered.** The package manager's signature
+  is the guarantee; nothing here verifies a binary against its sources.

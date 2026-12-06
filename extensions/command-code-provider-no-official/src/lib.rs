@@ -24,8 +24,8 @@ use harness_api::{
     CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest, HarnessExtension,
 };
 
-use crate::config::Config;
-use crate::provider::CommandCodeProvider;
+pub use crate::config::Config;
+pub use crate::provider::CommandCodeProvider;
 
 /// Extension id, as required by the assignment.
 pub const EXTENSION_ID: &str = "command-code-provider-no-official";
@@ -60,6 +60,43 @@ impl CommandCodeExtension {
     }
 }
 
+/// The provider this extension contributes, ready to serve.
+///
+/// This is the whole extension: the in-process extension wraps it for the
+/// composition binary, and the package binary hands it to the protocol server.
+///
+/// The credential can come from the environment, from the official CLI's auth
+/// file, or from `/login` later in the run. None of them is required: without a
+/// key the provider is the "sign in first" state rather than a failure, because
+/// it is exactly what the user needs to sign in with.
+///
+/// # Errors
+///
+/// Fails when a key **is** configured but unusable (a wrong key, an unknown
+/// pinned model, an outage): that is a real configuration problem, not a
+/// sign-in state.
+pub async fn provider(mut config: Config) -> Result<CommandCodeProvider, ExtensionError> {
+    let mut source = config.key().map(|_| "environment");
+    if config.key().is_none()
+        && let Some(secret) = config::cli_credential()
+    {
+        config.api_key = Some(secret);
+        source = Some("the Command Code CLI auth file");
+    }
+    let provider = match CommandCodeProvider::load(config.clone()).await {
+        Ok(provider) => provider,
+        Err(error) if config.key().is_none() => {
+            tracing::warn!(%error, "the Command Code catalog is unavailable");
+            CommandCodeProvider::unavailable(config, error.to_string())
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(source) = source {
+        tracing::debug!(credential = source, "credential source");
+    }
+    Ok(provider)
+}
+
 #[async_trait]
 impl HarnessExtension for CommandCodeExtension {
     fn manifest(&self) -> ExtensionManifest {
@@ -73,38 +110,14 @@ impl HarnessExtension for CommandCodeExtension {
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
-        // The credential can come from the environment, from the official CLI's
-        // auth file, or from `/login` later in the run. None of them is required
-        // to initialize: a provider that cannot start is unusable, and this one
-        // is exactly what the user needs to sign in with.
-        let mut config = self.config.clone();
-        let mut source = config.key().map(|_| "environment");
-        if config.key().is_none()
-            && let Some(secret) = config::cli_credential()
-        {
-            config.api_key = Some(secret);
-            source = Some("the Command Code CLI auth file");
-        }
-        let provider = match CommandCodeProvider::load(config.clone()).await {
-            Ok(provider) => provider,
-            // Without a key this is the "sign in first" state, not a failure: the
-            // extension must stay active so `/login` has a provider to reach.
-            Err(error) if config.key().is_none() => {
-                tracing::warn!(%error, "the Command Code catalog is unavailable");
-                CommandCodeProvider::unavailable(config, error.to_string())
-            }
-            // With a key present a failure is a real one (a bad key, an unknown
-            // pinned model, an outage) and must be visible as an extension error.
-            Err(error) => return Err(error),
-        };
+        let provider = provider(self.config.clone()).await?;
         tracing::info!(
             models = provider.catalog().len(),
             signed_in = provider.is_signed_in(),
-            credential = source.unwrap_or("none; run /login"),
+            credential = provider.credential_source(),
             selected = provider
                 .selected_model()
                 .map_or("none".to_string(), |model| model.model.clone()),
-            zdr = self.config.zdr,
             "Command Code provider ready"
         );
         context.register_provider(Arc::new(provider))

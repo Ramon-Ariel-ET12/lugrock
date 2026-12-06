@@ -2,3 +2,5 @@ target/
 *.log
 .env
 .env.*
+crates/harness-extensions/tests/fixtures/*/Cargo.lock
+crates/harness-extensions/tests/fixtures/*/target/

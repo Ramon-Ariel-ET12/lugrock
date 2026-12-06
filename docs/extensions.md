@@ -613,3 +613,142 @@ providers, middleware and observability are named in `CapabilityKind` but not
 wired. Adding one means adding a variant, a slot in the registry, and the
 consuming code — the agent loop keeps working against the same boundaries it uses
 today.
+
+## 8. Packages: an extension that is not compiled into the binary
+
+Everything above describes an extension as a Rust crate linked into the
+composition binary. An extension can also be a **package**: a directory with a
+`manifest.toml` and a program, discovered at startup, compiled into a cache the
+user owns, and started as a child process. The runtime is unchanged — the host
+turns what the package announces into an ordinary `Arc<dyn Provider>`.
+
+### Where packages live
+
+```text
+/usr/share/own-harness/extensions/<id>/     the distribution package's, read-only
+~/.config/own-harness/extensions/<id>/      the user's own
+~/.cache/own-harness/extensions/<id>/<hash>/  build trees
+```
+
+The two roots are read independently. There are **no links between them**: a
+package upgrade or removal never touches a user's extension, and one user's
+directory is never visible to another. A user package with the same id as a
+system package wins, and the override is printed by `--list-extensions`, by
+`/extensions` and in the diagnostics — never applied silently.
+
+### The manifest
+
+```toml
+[extension]
+id = "command-code"                 # must equal the directory name
+name = "Command Code"
+version = "0.1.0"
+description = "Command Code models through the provider API"
+api_version = "1"                   # harness_api::API_VERSION
+capabilities = ["provider"]
+
+[build]
+binary = "bin/command-code"         # or: entry = "Cargo.toml" (compile from source)
+permissions = ["network", "credentials", "interactions"]
+```
+
+The id must equal the directory name because the directory decides precedence;
+`api_version` must equal the runtime's, and a mismatch is a diagnostic that names
+both versions rather than a half-started extension. `entry` and `binary` are
+mutually exclusive, and neither may point outside the package.
+
+### Compiling, and trusting
+
+A source package is copied into `~/.cache/own-harness/extensions/<id>/<hash>/`
+and built there with `cargo build --release` and a stripped environment. The
+package directory itself is never written: it may be root-owned, and `cargo`
+writes a lock file next to the manifest.
+
+The cache directory is named after a **fingerprint**: the file tree, the contract
+version and the `rustc` version. A change in any of them is a different
+directory, so a stale build is never mistaken for a current one, and `/reload`
+rebuilds exactly the package that changed.
+
+Compiling runs the package's build script, so a user package needs approval
+first. The approval is bound to the fingerprint:
+
+```text
+/extensions                     list packages and their readiness
+/extensions trust <id>          approve these sources, then build
+/extensions forget <id>         drop the approval
+--trust-extension <id>          the same, from the command line
+```
+
+A package installed by the distribution package is trusted by provenance and is
+never approved here, which keeps the trust file meaning "the user read this
+source".
+
+### The protocol
+
+An extension binary is a program that speaks one JSON object per line on stdin
+and stdout:
+
+```text
+ext  → host  {"t":"hello","api":"1","extension":{…},"pid":412}
+host → ext   {"t":"welcome","api":"1"}
+ext  → host  {"t":"register","capabilities":[…],"provider_state":{…}}
+ext  → host  {"t":"ready"}
+host → ext   {"t":"call","id":1,"request":{"op":"stream","params":{…}}}
+ext  → host  {"t":"event","id":1,"event":{"type":"block_delta",…}}
+ext  → host  {"t":"reply","id":1,"reply":{"reply":"unit"}}
+```
+
+* **Versioned.** The hello carries `harness_api::API_VERSION`; a mismatch is a
+  refusal that names both versions. New operations within a version are
+  additive.
+* **Streaming** is a sequence of `event` frames and one closing frame.
+  Cancellation is a frame, and EOF means cancelled.
+* **Both directions.** A sign-in flow runs inside the extension but the questions
+  belong to the interface, so the extension sends `call_back` frames and the host
+  answers them from the interaction hub.
+* **Synchronous getters** (`default_model`, `readiness`, `credits_capability`,
+  `auth_methods`) cannot round-trip, so they travel in `provider_state` at
+  registration and again whenever they change.
+
+An extension that speaks the protocol in another language is a valid package:
+nothing about the boundary is Rust.
+
+### Writing one
+
+```rust
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let identity = harness_extension_protocol::ExtensionIdentity {
+        id: "my-provider".into(), name: "My provider".into(),
+        version: "0.1.0".into(), description: String::new(),
+    };
+    let provider: Arc<dyn harness_api::Provider> = Arc::new(MyProvider::new());
+    runtime.block_on(harness_extension_protocol::serve(identity, provider)).unwrap();
+}
+```
+
+`serve` does the handshake, the registration, the frame loop, cancellation and
+the interaction routing. The rest is the same `Provider` implementation the
+in-process path uses.
+
+### What the host does and does not host yet
+
+| Readiness | What it means |
+|---|---|
+| `prebuilt` | the package ships a binary and can start |
+| `built` | a build tree for exactly this source exists |
+| `not built` | it compiles on first use |
+| `needs trust` / `changed` | a user package that must be approved (again) |
+
+Today the host starts **provider** packages. Tools, policies, commands, modes and
+frontends still run in-process; their adapters are the next stage of the same
+protocol, and the frame vocabulary already has the shape for them. A package that
+announces another capability is refused at the handshake instead of being
+started half-way.
+
+### Frontend selection
+
+Which interface a bare `own-harness` opens is chosen by `--frontend <id>`, a
+bare positional (`own-harness agent-tui`), or `frontend = "agent-tui"` in
+`<config dir>/config.toml`, in that order. An unknown id is an error that lists
+what is registered — a frontend is the interface, so nothing is guessed.

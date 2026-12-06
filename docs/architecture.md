@@ -7,10 +7,12 @@
 | `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. Also the pure pieces every provider shares (`PartialResponse`, `parse_tool_arguments`, `merged_sections`). No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
 | `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort, and the stream driver `wire::drive` every decoder plugs into. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
+| `harness-extension-protocol` | The wire between the runtime and an extension process: the frames (hello/welcome/register/ready/call/event/reply/error/cancel/shutdown), the request and reply vocabulary, the provider state the runtime reads synchronously, and the `serve` helpers an extension binary calls. One JSON object per line; no Rust layout or ABI crosses it. | `harness-api`, tokio, serde, serde_json, futures-util, tokio-util, thiserror |
+| `harness-extensions` | Extension packages: `manifest.toml` validation, discovery in both roots with user-over-system precedence, a content fingerprint that includes the toolchain, the build cache under `~/.cache`, the trust store, and the process host that turns a package into an ordinary `Provider`. | `harness-api`, `harness-extension-protocol`, tokio, serde, toml, sha2, tokio-util, thiserror |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, model → route selection, the three wire formats' encoders and decoders, ZDR, the body limit, free-model cost safety and its preferred default model. | `harness-api`, `provider-protocols`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
-| `own-harness` | Composition layer: wires the harness and the extensions together. | everything above, plus clap, anyhow, dotenvy, tracing-subscriber |
+| `own-harness` | Composition layer: wires the harness and the extensions together, discovers packages, and opens the chosen frontend. | everything above, plus clap, anyhow, dotenvy, sha2-adjacent parsing, tracing-subscriber |
 
 `harness-core` depends on no provider, no UI library and no extension. It also
 never names one: the only abstraction it knows is `dyn Provider`. That rule is
@@ -24,6 +26,10 @@ harness-api                         no harness-core reqwest ratatui crossterm
                                     provider-protocols
 provider-protocols                  no harness-core ratatui crossterm
                                     command-code-provider-no-official agent-tui guardrails
+harness-extension-protocol          no harness-core ratatui crossterm reqwest
+                                    command-code-provider-no-official agent-tui guardrails
+harness-extensions                  no harness-core ratatui crossterm reqwest
+                                    command-code-provider-no-official agent-tui guardrails
 agent-tui                           no harness-core reqwest command-code-provider-no-official
 command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
 guardrails                          no harness-core reqwest ratatui crossterm
@@ -31,6 +37,11 @@ guardrails                          no harness-core reqwest ratatui crossterm
 no extension names in crates/       clean
 extensions never reference harness-core  clean
 ```
+
+**Where the extension system lives.** `harness-core` is untouched by it: the
+process host produces `Arc<dyn Provider>`, and the runtime registers it exactly
+like a linked-in one. `crates/` still names no extension — the protocol and the
+host speak about capabilities, never about Command Code, Guardrails or a TUI.
 
 ### Where protocol code lives
 

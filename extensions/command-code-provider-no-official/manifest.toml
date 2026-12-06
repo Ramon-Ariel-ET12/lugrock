@@ -1,0 +1,21 @@
+# The package manifest, as it is installed under
+# /usr/share/own-harness/extensions/command-code/.
+#
+# The id equals the installed directory name: discovery uses the directory to
+# decide identity and precedence, so a package cannot claim to be another one.
+[extension]
+id = "command-code"
+name = "Command Code"
+version = "0.1.0"
+description = "Command Code models through the provider API, with free-model cost safety"
+api_version = "1"
+capabilities = ["provider"]
+
+[build]
+# The distribution package builds the binary; a user who wants to compile it
+# from source replaces this with `entry = "Cargo.toml"` and approves it.
+binary = "bin/command-code"
+# What the package asks the host to grant. A provider needs the network; it
+# never needs the environment, because the credential reaches it through the
+# credential store.
+permissions = ["network", "credentials", "interactions"]

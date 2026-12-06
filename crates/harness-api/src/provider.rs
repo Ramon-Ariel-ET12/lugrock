@@ -52,7 +52,8 @@ pub struct CompletionRequest {
 /// block events, and exactly one terminal `Done` or `Error`. `partial` is the
 /// live response so far, shared by `Arc` so forwarding a delta costs one
 /// refcount bump.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderEvent {
     /// Generation started and the response skeleton exists.
     Start {
