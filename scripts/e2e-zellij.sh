@@ -650,6 +650,11 @@ else
     fail_screen
 fi
 press_enter
+# `/model` asks two questions: the model, then the reasoning effort. The second
+# one is answered with its preselected row so the command can report.
+if wait_for "Reasoning effort" 10; then
+    press_enter
+fi
 if wait_for "model set to" 20; then
     pass "Single selection answered" "$(screen | grep -m1 -o 'model set to[^│]*' | cut -c1-72)"
 else
@@ -666,6 +671,9 @@ if wait_for "Select a model" 20; then
     send_key "Tab"
     type_text "e2e note"
     press_enter
+    if wait_for "Reasoning effort" 10; then
+        press_enter
+    fi
     if wait_for "model set to" 20 && screen | grep -qF "e2e note"; then
         pass "Selection notes submitted" "$(screen | grep -m1 -o 'model set to[^│]*' | cut -c1-72)"
     else
