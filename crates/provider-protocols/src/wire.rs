@@ -99,8 +99,15 @@ impl Pump {
         self.finished = true;
     }
 
-    /// Emits the error event.
+    /// Emits the error event, unless the response already finished.
+    ///
+    /// A protocol can report a failure after its terminal event (a `response.failed`
+    /// following a `response.completed`); the response is already decided, so a
+    /// second terminal event would confuse the consumer.
     pub fn fail(&mut self, message: &str) {
+        if self.finished {
+            return;
+        }
         let event = self.partial.fail(message);
         self.pending.push_back(event);
         self.finished = true;

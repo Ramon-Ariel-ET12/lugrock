@@ -426,7 +426,7 @@ unparsable color is reported instead of silently ignored.
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 826 tests, no API key needed
+cargo test --workspace           # 828 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```

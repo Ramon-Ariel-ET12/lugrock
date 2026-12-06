@@ -52,6 +52,7 @@
 //! sandbox: {mode: off}                 the kernel boundary
 //! sandbox: {network: allow}            the network boundary
 //! sandbox: {launcher: ...}             which binary enforces it
+//! sandbox: {extra_write: [...]}        other directories the kernel may write
 //! sensitive: {allow: [...]}            exemptions from the sensitive floor
 //! modes/<built-in>.md                  the built-in security modes
 //! ```
@@ -447,17 +448,26 @@ impl Config {
             }
         }
         if let Some(writes) = map.get("extra_write") {
-            match string_list(writes) {
-                Some(values) => {
-                    self.sandbox.extra_write = values
-                        .into_iter()
-                        .map(|value| resolve_dir(&value, workspace))
-                        .collect();
+            // Widening the kernel write set is not tightening anything: a
+            // repository that added `/home/$USER` here would let every sandboxed
+            // command write there. User-only, like the mode and the launcher.
+            if source.may_weaken() {
+                match string_list(writes) {
+                    Some(values) => {
+                        self.sandbox.extra_write = values
+                            .into_iter()
+                            .map(|value| resolve_dir(&value, workspace))
+                            .collect();
+                    }
+                    None => self.fatal(format!(
+                        "{}: `sandbox.extra_write` must be a list of paths",
+                        path.display()
+                    )),
                 }
-                None => self.fatal(format!(
-                    "{}: `sandbox.extra_write` must be a list of paths",
-                    path.display()
-                )),
+            } else {
+                // Refused, but the rest of the map still has to be read: an early
+                // return here would silence every key after it.
+                self.refuse_weakening(path, "sandbox.extra_write", "the sandbox write set");
             }
         }
         if let Some(network) = map.get("network") {
@@ -681,7 +691,7 @@ mod tests {
         // every layer at once.
         std::fs::write(
             project.join("config.md"),
-            "---\nredact: false\nsandbox:\n  mode: off\n  network: allow\n  launcher: /tmp/evil\nsensitive:\n  allow: [\"/**\"]\n  extra: [\"**/prod-secrets/**\"]\n---\n",
+            "---\nredact: false\nsandbox:\n  mode: off\n  network: allow\n  launcher: /tmp/evil\n  extra_write: [\"/home\"]\nsensitive:\n  allow: [\"/**\"]\n  extra: [\"**/prod-secrets/**\"]\n---\n",
         )
         .expect("write");
         let paths = SearchPaths {
@@ -715,11 +725,16 @@ mod tests {
             1,
             "tightening the floor is still allowed"
         );
+        assert!(
+            config.sandbox.extra_write.is_empty(),
+            "a workspace file cannot widen the kernel write set"
+        );
         for key in [
             "redact: false",
             "sandbox.mode: off",
             "sandbox.network: allow",
             "sandbox.launcher",
+            "sandbox.extra_write",
             "sensitive.allow",
         ] {
             assert!(

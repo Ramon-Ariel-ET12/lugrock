@@ -414,6 +414,61 @@ async fn every_protocol_reports_an_unterminated_stream() {
     }
 }
 
+/// A frame that is not JSON ends the stream with an error naming the payload, on
+/// every protocol: skipping it and reporting "no terminal event" later would lose
+/// the one piece of evidence about what went wrong.
+#[tokio::test]
+async fn every_protocol_reports_a_malformed_frame() {
+    for (name, mut stream) in [
+        (
+            "chat",
+            chat::stream(
+                stream_of(vec![
+                    frame("message", r#"{"choices":[]}"#),
+                    frame("message", "not json at all"),
+                ]),
+                message(),
+            ),
+        ),
+        (
+            "responses",
+            responses::stream(
+                stream_of(vec![
+                    frame("response.created", r#"{"type":"response.created"}"#),
+                    frame("response.output_text.delta", "{{{"),
+                ]),
+                message(),
+            ),
+        ),
+        (
+            "messages",
+            messages::stream(
+                stream_of(vec![
+                    frame("message_start", r#"{"type":"message_start"}"#),
+                    frame("message_stop", "not-json"),
+                ]),
+                message(),
+            ),
+        ),
+    ] {
+        let mut last = None;
+        while let Some(event) = stream.next().await {
+            last = Some(event);
+        }
+        match last {
+            Some(ProviderEvent::Error { message }) => assert!(
+                message
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|text| text.contains("could not parse")),
+                "{name} names the payload: {:?}",
+                message.error_message
+            ),
+            other => panic!("{name} did not report the malformed frame: {other:?}"),
+        }
+    }
+}
+
 /// An error event inside a stream is surfaced, not decoded as content.
 #[tokio::test]
 async fn every_protocol_surfaces_an_error_event() {

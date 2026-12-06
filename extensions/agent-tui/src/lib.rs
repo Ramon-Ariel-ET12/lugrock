@@ -1376,6 +1376,60 @@ mod tests {
         );
     }
 
+    /// The two invalidation holes a block-count key had: a streaming text block
+    /// grows in place (the block count never changes), and a capped notice list
+    /// keeps its length while its contents are replaced.
+    #[test]
+    fn the_cache_notices_growing_text_and_replaced_notices() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.icons = icons::IconPack::Ascii;
+        render(&mut app, 100, 30);
+        let baseline = app.transcript.rebuilds;
+
+        // A streaming message whose one text block grows: same block count, new
+        // content, so the frame must rebuild.
+        let mut streaming = AssistantMessage::pending(
+            harness_api::ApiFormat::OpenAiChatCompletions,
+            "command-code".into(),
+            "m",
+            ThinkingLevel::Off,
+        );
+        streaming.content.push(Content::text("first"));
+        app.snapshot.streaming_message = Some(Arc::new(streaming.clone()));
+        render(&mut app, 100, 30);
+        let after_first = app.transcript.rebuilds;
+        assert_eq!(after_first, baseline + 1, "the first delta renders");
+
+        // Same number of blocks, longer text.
+        if let Some(Content::Text(text)) = streaming.content.first_mut() {
+            text.text.push_str(" and more");
+        }
+        app.snapshot.streaming_message = Some(Arc::new(streaming));
+        render(&mut app, 100, 30);
+        assert_eq!(
+            app.transcript.rebuilds,
+            after_first + 1,
+            "a delta inside the open block renders too"
+        );
+
+        // A capped notice list: push past the cap, then one more. The length stops
+        // changing, so the revision is what has to move.
+        app.snapshot.streaming_message = None;
+        for index in 0..40 {
+            app.record_notice(format!("notice {index}"));
+        }
+        render(&mut app, 100, 30);
+        let full = app.transcript.rebuilds;
+        app.record_notice("notice 41");
+        render(&mut app, 100, 30);
+        assert_eq!(
+            app.transcript.rebuilds,
+            full + 1,
+            "a notice that replaces the oldest still renders"
+        );
+    }
+
     /// The transcript lines are the expensive part of a frame, and the loop draws
     /// on every streamed delta and every tick. They must be reused until one of
     /// their inputs changes — and invalidated when one does.

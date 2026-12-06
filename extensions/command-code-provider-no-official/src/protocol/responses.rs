@@ -156,8 +156,14 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 
 impl Format for ResponsesDecoder {
     fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
-        let Ok(value) = event.json() else {
-            return;
+        let value = match event.json() {
+            Ok(value) => value,
+            // A payload that is not JSON is a broken stream, not a frame to skip:
+            // reporting `NOT_TERMINATED` later would lose the offending payload.
+            Err(error) => {
+                pump.fail(&error.to_string());
+                return;
+            }
         };
         let kind = field_str(&value, "type").unwrap_or(event.event.as_str());
         match kind {

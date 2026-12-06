@@ -314,7 +314,12 @@ pub struct TranscriptKey {
     pub messages: Option<usize>,
     /// Number of messages, so a new `Arc` with identical content still refreshes.
     pub message_count: usize,
-    /// Streaming text length, which changes on every delta.
+    /// Columns the streaming message has accumulated.
+    ///
+    /// The delta count is not enough: a text delta appends to the block that is
+    /// already open, so the *number* of blocks stays the same until thinking
+    /// hands over to text or to a tool call. Keying on the block count froze the
+    /// transcript at the first delta.
     pub streaming: Option<usize>,
     /// Width the lines were wrapped at.
     pub width: usize,
@@ -324,8 +329,11 @@ pub struct TranscriptKey {
     pub palette: String,
     /// Glyph pack (`"nerd"` or `"ascii"`).
     pub icons: &'static str,
-    /// Notices shown above the prompt.
-    pub notices: usize,
+    /// Notice revision, bumped on every change.
+    ///
+    /// A count is not enough: the list is capped, so once it is full every new
+    /// notice replaces the oldest and the length never changes again.
+    pub notices: u64,
     /// Instruction files shown in the landing panel.
     pub instructions: usize,
     /// True when the agent is idle with no transcript (the landing screen).
@@ -384,6 +392,9 @@ pub struct AppState {
     pub error: Option<String>,
     /// Informational lines produced by slash commands, newest last.
     pub notices: Vec<String>,
+    /// Bumped whenever `notices` changes, so the transcript cache notices a
+    /// replacement as well as a growth.
+    notice_revision: u64,
     /// Directory `@path` references are resolved against.
     pub root: PathBuf,
     /// Open `@path` completion, if any.
@@ -471,15 +482,16 @@ impl AppState {
         TranscriptKey {
             messages: Some(std::sync::Arc::as_ptr(&snapshot.messages) as usize),
             message_count: snapshot.messages.len(),
-            streaming: snapshot
-                .streaming_message
-                .as_ref()
-                .map(|message| message.content.len()),
+            streaming: snapshot.streaming_message.as_ref().map(|message| {
+                message.text_content().len()
+                    + message.thinking_content().len()
+                    + message.tool_calls().len()
+            }),
             width,
             design: self.design.name().to_string(),
             palette: self.palette.id.clone(),
             icons: self.icons.id(),
-            notices: self.notices.len(),
+            notices: self.notice_revision,
             instructions: self.instructions.len(),
             landing: crate::ui::landing(self),
         }
@@ -508,6 +520,7 @@ impl AppState {
             scroll_back: 0,
             error: None,
             notices: Vec::new(),
+            notice_revision: 0,
             root,
             completion: None,
             providers: BTreeMap::new(),
@@ -619,6 +632,7 @@ impl AppState {
         self.history_draft.clear();
         self.history_seen = 0;
         self.notices.clear();
+        self.notice_revision = self.notice_revision.wrapping_add(1);
         self.error = None;
         self.scroll_back = 0;
         self.completion = None;
@@ -683,6 +697,7 @@ impl AppState {
     pub fn record_notice(&mut self, notice: impl Into<String>) {
         self.error = None;
         self.notices.push(notice.into());
+        self.notice_revision = self.notice_revision.wrapping_add(1);
         // Keep the transcript readable without cutting a listing in half:
         // `/skills` alone can produce a dozen lines.
         if self.notices.len() > MAX_NOTICES {

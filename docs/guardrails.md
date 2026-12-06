@@ -190,8 +190,13 @@ them when a workspace file sets them:
 
 A mode file that redefines `plan` or `auto` is refused from either source: the
 built-in modes are a floor, not defaults. `mode:` itself may still be set by the
-workspace file, because choosing a stricter or looser *built-in* mode is the
-project's call — the floor inside every mode does not move.
+workspace file, and that is a decision worth stating: the mode is *chosen* from
+the set the user installed, so a project can say "run `auto` here" but cannot
+write a mode with a weaker floor under one of the built-in names. A reader who
+wants the project to have no say should set the mode in their own file, which
+overrides it — the workspace is read second for `mode`, so the user's choice wins
+only when the workspace does not name one. Set `mode:` in the user file and leave
+it out of the workspace file if that matters.
 
 Everything else a workspace file can do it should: adding `deny` and `ask` rules,
 `commands.allow` for the project's own commands, `sandbox.extra_write` for its
@@ -298,6 +303,14 @@ command it execs.
 Printing the environment is still not treated as harmless: `printenv` and `env`
 with no command report an `environment` effect, which the shipped modes answer
 with `ask` in `auto` and `deny` in `plan`.
+
+That effect recognises two spellings, and this is the honest limit of it: a
+command can print the environment through something the analyzer classifies as
+code (`bash -c env`, a `set` builtin, `declare -x`), and that is judged as code,
+not as environment. The defence there is the constructed environment itself — the
+command prints an allowlist, so there is nothing to find. The effect exists to
+make `printenv | base64` visible in `plan`, not to be a complete enumeration of
+ways to read a variable.
 
 ## Session and temporary isolation
 

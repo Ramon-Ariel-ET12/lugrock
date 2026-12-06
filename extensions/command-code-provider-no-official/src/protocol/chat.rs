@@ -153,11 +153,14 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 
 impl Format for ChatDecoder {
     fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
-        let Ok(value) = event.json() else {
-            // A payload that is not JSON cannot be decoded as a delta; the
-            // driver has no error channel for a single frame, so it is dropped
-            // and the missing terminal event is what the stream reports.
-            return;
+        let value = match event.json() {
+            Ok(value) => value,
+            // A payload that is not JSON is a broken stream, not a frame to skip:
+            // reporting `NOT_TERMINATED` later would lose the offending payload.
+            Err(error) => {
+                pump.fail(&error.to_string());
+                return;
+            }
         };
         self.handle_value(pump, &value);
     }

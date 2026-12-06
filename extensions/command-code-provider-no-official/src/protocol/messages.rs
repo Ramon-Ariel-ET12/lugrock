@@ -229,8 +229,14 @@ pub fn stream(events: SseStream, message: AssistantMessage) -> ProviderStream {
 
 impl Format for MessagesDecoder {
     fn frame(&mut self, pump: &mut Pump, event: &SseEvent) {
-        let Ok(value) = event.json() else {
-            return;
+        let value = match event.json() {
+            Ok(value) => value,
+            // A payload that is not JSON is a broken stream, not a frame to skip:
+            // reporting `NOT_TERMINATED` later would lose the offending payload.
+            Err(error) => {
+                pump.fail(&error.to_string());
+                return;
+            }
         };
         // The SSE name is authoritative; the payload repeats it as `type`.
         let kind = if event.event.is_empty() || event.event == "message" {
