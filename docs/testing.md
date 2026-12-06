@@ -1,6 +1,6 @@
 # Testing
 
-856 tests, no API key required. Live validation is separate and explicit.
+938 tests, no API key required. Live validation is separate and explicit.
 
 Per-file counts are deliberately absent: they drift within a release and cost
 more to maintain than they inform. The totals per crate are measured with
@@ -184,7 +184,7 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/credentials.rs` | a login runs the provider's flow, stores the result and hands it to the live provider; a rejected credential is not stored; an unknown method and a provider with no methods are refused with a usable message; a failing flow keeps the provider's own error; a stored credential is adopted before the first request; `/logout` forgets it; a missing store, a missing frontend and an empty transcript are each reported rather than guessed at |
 | `tests/zero_extensions.rs` | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` — composition (48)
+### `own-harness` — composition (54)
 
 | File | What it proves |
 |---|---|

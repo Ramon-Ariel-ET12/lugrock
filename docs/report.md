@@ -271,16 +271,18 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   856 passed, 0 failed
+cargo test --workspace                                   938 passed, 0 failed
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 75, `harness-core` 261 (59 unit + 202 integration),
+binary): `harness-api` 78, `harness-core` 271 (59 unit + 212 integration),
 `provider-protocols` 32 (22 unit + 10 transport over wiremock),
+`harness-extension-protocol` 10, `harness-extensions` 48 (35 unit + 5 build-cache
+against a real cargo + 8 host tests against a real extension binary),
 `command-code-provider-no-official` 85 (49 unit + 5 cross-protocol equivalence +
 30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 234, `own-harness` 48 (35 + 3 environment
+real-Landlock integration), `agent-tui` 239, `own-harness` 54 (41 + 3 environment
 source + 10 end-to-end through the real runtime and the `bash` tool registered by
 guardrails).
 

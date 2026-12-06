@@ -4,7 +4,7 @@
 # extension packages, not parts of the binary. So this package installs
 #
 #   /usr/bin/own-harness                        the runtime
-#   /usr/share/own-harness/sdk/harness-api/     the contract, for compiling packages
+#   /usr/share/own-harness/sdk/                 the contract and the protocol, for compiling
 #   /usr/share/own-harness/extensions/<id>/     one directory per bundled extension
 #
 # and nothing else. In particular it never creates, modifies or assumes anything
@@ -58,12 +58,16 @@ package() {
 
     install -Dm755 "target/release/own-harness" "$pkgdir/usr/bin/own-harness"
 
-    # The contract, as source. A package declares
+    # The SDK, as source: the contract and the protocol an extension speaks. A
+    # package declares
     #     harness-api = { path = "sdk/harness-api" }
+    #     harness-extension-protocol = { path = "sdk/harness-extension-protocol" }
     # and the host links the install directory into the build tree, so the same
     # manifest works for a system package (root-owned, read-only) and a user one.
     install -d "$pkgdir/usr/share/own-harness/sdk"
     cp -a "crates/harness-api" "$pkgdir/usr/share/own-harness/sdk/harness-api"
+    cp -a "crates/harness-extension-protocol" \
+        "$pkgdir/usr/share/own-harness/sdk/harness-extension-protocol"
 
     # The bundled extension: manifest and prebuilt binary. Its sources stay in
     # the repository: a system package is not a development checkout, and a

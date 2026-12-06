@@ -1,24 +1,35 @@
+# Standalone, like `harness-api`: this is the SDK an extension package compiles
+# against under `/usr/share/own-harness/sdk/harness-extension-protocol`.
 [package]
 name = "harness-extension-protocol"
 description = "The wire between the runtime and an extension process"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
 
 [dependencies]
-harness-api.workspace = true
-async-trait.workspace = true
-futures-util.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "io-std", "rt", "sync", "time", "macros"] }
-tokio-util.workspace = true
-tracing.workspace = true
+harness-api = { path = "../harness-api" }
+async-trait = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "io-std", "rt", "sync", "time", "macros"] }
+tokio-util = "0.7"
+tracing = "0.1"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
