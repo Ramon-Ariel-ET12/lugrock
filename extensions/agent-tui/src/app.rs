@@ -284,6 +284,73 @@ impl From<harness_api::CommandOutcome> for CommandReport {
     }
 }
 
+/// Key for the transcript render cache.
+///
+/// The transcript is rebuilt from scratch on every draw, and a draw happens on
+/// every harness event (once per streamed delta) and on every tick. The lines only
+/// change when one of these inputs changes, so they are what invalidates the
+/// cache: the shared message vector (compared by pointer — the runtime publishes a
+/// new one when the transcript changes), the streaming message's length, the
+/// notices, the width, the design and the palette.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranscriptKey {
+    /// Pointer to the shared transcript, or `None` when it is empty.
+    pub messages: Option<usize>,
+    /// Number of messages, so a new `Arc` with identical content still refreshes.
+    pub message_count: usize,
+    /// Streaming text length, which changes on every delta.
+    pub streaming: Option<usize>,
+    /// Width the lines were wrapped at.
+    pub width: usize,
+    /// Active design name.
+    pub design: String,
+    /// Palette identifier (`ColorPalette::id`).
+    pub palette: String,
+    /// Glyph pack (`"nerd"` or `"ascii"`).
+    pub icons: &'static str,
+    /// Notices shown above the prompt.
+    pub notices: usize,
+    /// Instruction files shown in the landing panel.
+    pub instructions: usize,
+    /// True when the agent is idle with no transcript (the landing screen).
+    pub landing: bool,
+}
+
+/// The cached transcript lines and the key they were built for.
+#[derive(Debug, Default)]
+pub struct TranscriptCache {
+    key: Option<TranscriptKey>,
+    lines: Vec<ratatui::text::Line<'static>>,
+    /// How many times the lines were rebuilt, for tests and diagnostics.
+    pub rebuilds: usize,
+}
+
+impl TranscriptCache {
+    /// The cached lines.
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<ratatui::text::Line<'static>> {
+        self.lines.clone()
+    }
+
+    /// True when the cache holds lines for `key`.
+    #[must_use]
+    pub fn matches(&self, key: &TranscriptKey) -> bool {
+        self.key.as_ref() == Some(key)
+    }
+
+    /// Drops the cached lines, so the next draw rebuilds them.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    /// Stores freshly built lines under `key`.
+    fn replace(&mut self, key: TranscriptKey, lines: Vec<ratatui::text::Line<'static>>) {
+        self.lines = lines;
+        self.key = Some(key);
+        self.rebuilds += 1;
+    }
+}
+
 /// Everything the interface renders, plus interaction state.
 #[derive(Debug)]
 pub struct AppState {
@@ -351,6 +418,8 @@ pub struct AppState {
     pub quit: bool,
     /// The local picker currently open, when the interface opened one.
     pub local_picker: Option<LocalPicker>,
+    /// Cached transcript lines, rebuilt only when [`TranscriptKey`] changes.
+    pub transcript: TranscriptCache,
     /// The session the runtime reports, as last seen.
     ///
     /// Kept so a switch (`/clear`, `/resume`, Ctrl+S) is noticed once, when it
@@ -359,6 +428,41 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Rebuilds the transcript lines when one of their inputs changed.
+    ///
+    /// Called from `ui::draw` before the interface borrows the state: the lines
+    /// are the expensive part of a frame, and nothing about them changes between
+    /// a streamed delta that adds no text and a tick that only advances a counter.
+    pub fn refresh_transcript(&mut self, width: usize) {
+        let key = self.transcript_key(width);
+        if self.transcript.matches(&key) {
+            return;
+        }
+        let lines = crate::ui::transcript_lines(self, width);
+        self.transcript.replace(key, lines);
+    }
+
+    /// The inputs the transcript lines depend on.
+    #[must_use]
+    pub fn transcript_key(&self, width: usize) -> TranscriptKey {
+        let snapshot = &self.snapshot;
+        TranscriptKey {
+            messages: Some(std::sync::Arc::as_ptr(&snapshot.messages) as usize),
+            message_count: snapshot.messages.len(),
+            streaming: snapshot
+                .streaming_message
+                .as_ref()
+                .map(|message| message.content.len()),
+            width,
+            design: self.design.name().to_string(),
+            palette: self.palette.id.clone(),
+            icons: self.icons.id(),
+            notices: self.notices.len(),
+            instructions: self.instructions.len(),
+            landing: crate::ui::landing(self),
+        }
+    }
+
     /// Creates the state from the first snapshot, rooted at the process working
     /// directory.
     #[must_use]
@@ -398,6 +502,7 @@ impl AppState {
             tick: 0,
             quit: false,
             local_picker: None,
+            transcript: TranscriptCache::default(),
             session: None,
         };
         // A resumed session starts with the prompts it already sent.

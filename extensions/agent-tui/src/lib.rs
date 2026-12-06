@@ -133,7 +133,7 @@ impl AgentTui {
 
         loop {
             terminal
-                .draw(|frame| ui::draw(frame, &app))
+                .draw(|frame| ui::draw(frame, &mut app))
                 .map_err(|error| FrontendError::Io(error.to_string()))?;
             if app.quit {
                 return Ok(());
@@ -1280,6 +1280,112 @@ mod tests {
         render(app, width, height)
     }
 
+    /// How much the cache saves, on a transcript the size of a long session.
+    ///
+    /// Not an assertion about wall-clock in CI (shared runners vary too much to
+    /// assert on milliseconds); it prints the two numbers so the recorded
+    /// measurement in `docs/benchmarks/transcript-cache.md` can be reproduced.
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn measure_the_transcript_cache() {
+        let runtime = MockRuntime::new(snapshot_with(true));
+        let mut app = bootstrap(runtime.as_ref());
+        app.icons = icons::IconPack::Ascii;
+        let mut messages = vec![Message::System(harness_api::SystemMessage::text("p", 0))];
+        for index in 0..400 {
+            messages.push(Message::User(harness_api::UserMessage::text(
+                format!("question {index} {}", "word ".repeat(30)),
+                0,
+            )));
+            let mut assistant = AssistantMessage::pending(
+                harness_api::ApiFormat::OpenAiChatCompletions,
+                "command-code".into(),
+                "m",
+                ThinkingLevel::Off,
+            );
+            assistant.content.push(Content::text("answer ".repeat(60)));
+            messages.push(Message::Assistant(assistant));
+        }
+        app.snapshot.messages = std::sync::Arc::new(messages);
+        let width = 120usize;
+
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = ui::transcript_lines(&app, width);
+        }
+        let uncached = started.elapsed() / 20;
+
+        app.refresh_transcript(width);
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = app.transcript.to_vec();
+        }
+        let cached = started.elapsed() / 20;
+        println!(
+            "{} messages: rebuild {uncached:?}, cache hit {cached:?}, {} lines",
+            app.snapshot.messages.len(),
+            app.transcript.to_vec().len()
+        );
+    }
+
+    /// The transcript lines are the expensive part of a frame, and the loop draws
+    /// on every streamed delta and every tick. They must be reused until one of
+    /// their inputs changes — and invalidated when one does.
+    #[test]
+    fn the_transcript_is_rebuilt_only_when_an_input_changes() {
+        let runtime = MockRuntime::new(conversation_snapshot());
+        let mut app = bootstrap(runtime.as_ref());
+        app.icons = icons::IconPack::Ascii;
+        let width = 100u16;
+
+        render(&mut app, width, 30);
+        let first = app.transcript.rebuilds;
+        assert_eq!(first, 1, "the first draw builds the lines");
+
+        // A second draw with nothing changed reuses them.
+        render(&mut app, width, 30);
+        assert_eq!(
+            app.transcript.rebuilds, first,
+            "an unchanged frame reuses the cached lines"
+        );
+
+        // A tick that only advances the animation counter changes nothing.
+        app.tick += 1;
+        render(&mut app, width, 30);
+        assert_eq!(app.transcript.rebuilds, first, "a tick does not rebuild");
+
+        // A new width rewraps.
+        render(&mut app, 60, 30);
+        assert_eq!(
+            app.transcript.rebuilds,
+            first + 1,
+            "a resize rebuilds the lines"
+        );
+
+        // A new message does too.
+        let mut snapshot = app.snapshot.clone();
+        let mut messages = (*snapshot.messages).clone();
+        messages.push(Message::User(harness_api::UserMessage::text("again", 0)));
+        snapshot.messages = Arc::new(messages);
+        app.refresh(snapshot);
+        render(&mut app, 60, 30);
+        assert_eq!(
+            app.transcript.rebuilds,
+            first + 2,
+            "a new message rebuilds the lines"
+        );
+
+        // A palette change restyles every line, so it must rebuild as well.
+        app.palette = app.palette.clone();
+        app.icons = icons::IconPack::Nerd;
+        render(&mut app, 60, 30);
+        assert_eq!(
+            app.transcript.rebuilds,
+            first + 3,
+            "a glyph pack change rebuilds the lines"
+        );
+    }
+
     /// A prompt holding glyphs wider than one cell: the box must keep its right
     /// wall in the last column, which it can only do if the body was measured in
     /// columns. Counting characters instead pushed the wall off the frame.
@@ -1300,7 +1406,7 @@ mod tests {
             "ascii only",
         ] {
             app.input.set(text);
-            let buffer = render_buffer(&app, width, 20);
+            let buffer = render_buffer(&mut app, width, 20);
             // Find the box: the row whose first cell is its top-left corner.
             let top = (0..buffer.area.height)
                 .find(|y| buffer[(0, *y)].symbol() == "╭")
@@ -1315,7 +1421,7 @@ mod tests {
         }
     }
 
-    fn render_buffer(app: &AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    fn render_buffer(app: &mut AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal.draw(|frame| ui::draw(frame, app)).expect("draw");
@@ -1336,7 +1442,7 @@ mod tests {
         None
     }
 
-    fn render(app: &AppState, width: u16, height: u16) -> String {
+    fn render(app: &mut AppState, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal.draw(|frame| ui::draw(frame, app)).expect("draw");
@@ -1847,12 +1953,12 @@ mod tests {
             context_window: 262_144,
             percent: Some(0.016),
         };
-        let app_app = {
+        let mut app_app = {
             let mut app = bootstrap(runtime.as_ref());
             app.refresh(snapshot);
             app
         };
-        let screen = render(&app_app, 100, 30);
+        let screen = render(&mut app_app, 100, 30);
         // Compact counters, no labels, only what the provider reported.
         assert!(screen.contains("↑ 10"), "{screen}");
         assert!(screen.contains("↓ 32"), "{screen}");
@@ -2019,7 +2125,7 @@ mod tests {
             }),
         );
         assert_eq!(app.snapshot.messages.len(), 2);
-        let screen = render(&app, 100, 30);
+        let screen = render(&mut app, 100, 30);
         assert!(screen.contains("hi"));
     }
 
@@ -2036,7 +2142,7 @@ mod tests {
         }];
         let mut app = bootstrap(runtime.as_ref());
         app.refresh(snapshot);
-        let screen = render(&app, 120, 30);
+        let screen = render(&mut app, 120, 30);
         assert!(screen.contains("extension failed: Command Code Provider"));
         assert!(screen.contains("CMD_API_KEY is not set"));
         assert!(screen.contains("no model"), "{screen}");
@@ -2126,7 +2232,7 @@ mod tests {
             "the rejected command is reported: {:?}",
             app.error
         );
-        let screen = render(&app, 120, 30);
+        let screen = render(&mut app, 120, 30);
         assert!(screen.contains("error: no model selected"));
     }
 
@@ -2260,7 +2366,7 @@ mod tests {
             "{:?}",
             app.error
         );
-        let screen = render(&app, 120, 30);
+        let screen = render(&mut app, 120, 30);
         assert!(screen.contains("/reload failed"));
     }
 
@@ -2278,7 +2384,7 @@ mod tests {
             "{:?}",
             app.notices
         );
-        let screen = render(&app, 120, 30);
+        let screen = render(&mut app, 120, 30);
         assert!(screen.contains("/reload"));
         assert!(screen.contains("/quit"));
 
@@ -2424,7 +2530,7 @@ mod tests {
 
         type_text(&mut app, runtime.as_ref(), "@Carg").await;
         assert!(app.completion_open(), "typing a reference opens the list");
-        let screen = render(&app, 100, 40);
+        let screen = render(&mut app, 100, 40);
         assert!(screen.contains("@path"), "the popup is titled: {screen}");
         assert!(screen.contains("Cargo.toml"), "{screen}");
 
@@ -3279,7 +3385,7 @@ mod tests {
             (palette::role::TEXT, "#abcabc"),
             (palette::role::ERROR, "#0000ff"),
         ]);
-        let buffer = render_buffer(&app, 100, 40);
+        let buffer = render_buffer(&mut app, 100, 40);
         assert_eq!(
             fg_of(&buffer, "user words"),
             Some(ratatui::style::Color::Rgb(0xab, 0xca, 0xbc)),
@@ -3340,7 +3446,7 @@ mod tests {
         app.icons = icons::IconPack::Ascii;
         app.palette = palette_with(&[("tool.read", "#112233"), ("tool", "#445566")]);
 
-        let buffer = render_buffer(&app, 100, 40);
+        let buffer = render_buffer(&mut app, 100, 40);
         assert_eq!(
             fg_of(&buffer, "read("),
             Some(ratatui::style::Color::Rgb(0x11, 0x22, 0x33)),
@@ -3370,7 +3476,7 @@ mod tests {
             percent: Some(0.016),
         };
         app.refresh(snapshot);
-        let buffer = render_buffer(&app, 120, 40);
+        let buffer = render_buffer(&mut app, 120, 40);
         assert_eq!(
             fg_of(&buffer, "· free"),
             Some(ratatui::style::Color::Rgb(0x00, 0xaa, 0x00)),
@@ -3394,7 +3500,7 @@ mod tests {
 
         assert_eq!(runtime.command_calls().len(), 1);
         assert_eq!(app.palette, before, "reloading extensions keeps the theme");
-        let buffer = render_buffer(&app, 100, 40);
+        let buffer = render_buffer(&mut app, 100, 40);
         assert_eq!(
             fg_of(&buffer, "Glyph Cluster · Command Code"),
             Some(ratatui::style::Color::Rgb(0xcb, 0xa6, 0xf7)),

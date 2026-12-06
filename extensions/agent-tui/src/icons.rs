@@ -81,6 +81,15 @@ pub enum IconPack {
 }
 
 impl IconPack {
+    /// Stable identifier, for cache keying and `--icons`.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Nerd => "nerd",
+            Self::Ascii => "ascii",
+        }
+    }
+
     /// Reads `HARNESS_ICONS` (`nerd`, `ascii`); defaults to Nerd.
     #[must_use]
     pub fn from_env() -> Self {

@@ -91,12 +91,18 @@ pub enum FooterRow {
 }
 
 /// Draws the whole interface.
-pub fn draw(frame: &mut Frame<'_>, app: &AppState) {
-    let look = Look::new(app);
+pub fn draw(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
+    // Rebuilding every line on every draw is the interface's dominant cost on a
+    // long session: the loop draws on each streamed delta and five times a second
+    // while idle. The cache is refreshed in one place, before anything borrows the
+    // app immutably.
+    let conversation_width = area.width.saturating_sub(1).max(10);
+    app.refresh_transcript(usize::from(conversation_width));
+    let look = Look::new(app);
     let rows = footer_rows(app);
     let footer_height = footer_height(&rows, area.width);
-    let boxed_input = look.design.surfaces().input == Border::Rounded;
+    let boxed_input = app.design.surfaces().input == Border::Rounded;
 
     let (chunks, input_area) = if boxed_input {
         let chunks = Layout::vertical([
@@ -281,8 +287,9 @@ fn draw_rule(frame: &mut Frame<'_>, area: Rect, look: &Look<'_>) {
 }
 
 fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &AppState, look: &Look<'_>) {
-    let width = usize::from(area.width.saturating_sub(1).max(10));
-    let mut lines = transcript_lines(app, width);
+    // The cache was filled by `AppState::refresh_transcript` before this draw,
+    // using this same width, so no line is rebuilt unless an input changed.
+    let mut lines = app.transcript.to_vec();
     let height = usize::from(area.height);
 
     let offset = if landing(app) {
