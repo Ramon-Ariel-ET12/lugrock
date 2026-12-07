@@ -172,9 +172,9 @@ impl CommandCodeProvider {
     ///
     /// Fails with an actionable error when the catalog is unreachable, when the
     /// requested model is unknown, or when it is not verifiably free and the
-    /// caller did not opt in with `CMD_ALLOW_PAID=1` — but *not* when the key is
-    /// missing: that is a sign-in state, not a configuration error, and
-    /// [`CommandCodeExtension`] turns it into a provider waiting for `/login`.
+    /// caller did not opt in with `CMD_ALLOW_PAID=1`. A missing key is not a
+    /// failure: the catalog is public, so the free models are known before
+    /// signing in, and only a request needs the credential.
     pub async fn load(config: Config) -> Result<Self, ExtensionError> {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -184,12 +184,6 @@ impl CommandCodeProvider {
             .timeout(CATALOG_TIMEOUT)
             .build()
             .map_err(|error| ExtensionError::initialize(format!("http client: {error}")))?;
-        if config.key().is_none() {
-            // Without a credential there is nothing to fetch and nothing to
-            // break: the provider registers, reports itself as not signed in,
-            // and `/login` supplies the key.
-            return Ok(Self::new(config, &[], None));
-        }
         let cancel = CancellationToken::new();
         let raw = fetch_catalog(&catalog_client, &config, &cancel)
             .await
@@ -258,20 +252,16 @@ impl CommandCodeProvider {
     }
 
     /// Fetches the live catalog and replaces the cached one only on success.
+    ///
+    /// The catalog is public, so this works before signing in: that is what lets
+    /// a fresh install show the free models and pick one, with only the request
+    /// itself waiting for `/login`.
     async fn refresh_catalog(
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<ModelInfo>, ProviderError> {
         let _guard = self.refresh_lock.lock().await;
-        let Some(key) = self.key() else {
-            // No key is not an outage: saying so keeps the panel honest and
-            // keeps `/login` the obvious next step.
-            let message = "not signed in: run /login to add a Command Code key".to_string();
-            self.write_state().error = Some(message.clone());
-            return Err(ProviderError::Auth { message });
-        };
-        let mut config = self.config.clone();
-        config.api_key = Some(key);
+        let config = self.config.clone();
         let result = fetch_catalog(&self.catalog_client, &config, &cancel).await;
         let raw = match result {
             Ok(raw) => raw,
@@ -424,20 +414,21 @@ impl Provider for CommandCodeProvider {
             return;
         }
         *self.write_key() = Some(credential.secret);
-        // The catalog the last key could see is not necessarily what this key
-        // can see, so the next discovery starts from nothing.
-        let mut state = self.write_state();
-        state.loaded = false;
-        state.error = None;
-        state.models.clear();
-        state.index.clear();
-        state.fetched_at = None;
+        // The catalog is public, so a new credential does not invalidate it: the
+        // model list a signed-out run already fetched is the same list this key
+        // sees. Clearing it here used to race the catalog fetch and leave the
+        // index empty behind a populated model list, which made every request
+        // fail as "not in the catalog". Only a stale error is dropped.
+        self.write_state().error = None;
     }
 
     fn readiness(&self) -> Option<String> {
+        // A published catalog outlives the credential: before signing in the
+        // free models are already listed, so the note is about the request the
+        // user is about to make, not about a missing capability.
         if !self.is_signed_in() {
             return Some(
-                "not signed in: run /login, set CMD_API_KEY, or sign in with `cmd login`"
+                "not signed in: /login sends requests (free models are listed without it)"
                     .to_string(),
             );
         }

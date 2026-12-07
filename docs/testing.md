@@ -1,6 +1,6 @@
 # Testing
 
-954 tests, no API key required. Live validation is separate and explicit.
+957 tests, no API key required. Live validation is separate and explicit.
 
 Per-file counts are deliberately absent: they drift within a release and cost
 more to maintain than they inform. The totals per crate are measured with

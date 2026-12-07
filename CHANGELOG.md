@@ -72,6 +72,9 @@ The first public beta. Release artifacts are published on GitHub Releases.
   losing a hosted provider or its credential, symlink-following in fingerprinting,
   a deadlock on large build output, the TUI log file being written to the
   working directory, and unbounded frame and stderr reads.
+- The public model catalog is read without a credential: the default provider
+  lists the free models and selects one before `/login`, and a credential
+  arriving later no longer clears the catalog under a running request.
 - The package builds and statically links its own AWS-LC instead of using
   whatever shared copy the build host happens to have, and keeps C LTO off
   because rust-lld cannot link GCC LTO objects.

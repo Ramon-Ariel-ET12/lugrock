@@ -271,7 +271,7 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   954 passed, 0 failed, 1 ignored
+cargo test --workspace                                   957 passed, 0 failed, 1 ignored
 cargo build --workspace                                  clean
 ```
 
@@ -280,8 +280,8 @@ binary): `harness-api` 78, `harness-core` 272 (65 unit + 207 integration),
 `provider-protocols` 32 (22 unit + 10 transport over wiremock),
 `harness-extension-protocol` 10, `harness-extensions` 63 (44 unit + 6 build-cache
 against a real cargo + 11 host tests against a real extension binary + 2 provider
-host tests), `command-code-provider-no-official` 85 (49 unit + 5 cross-protocol
-equivalence + 30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2
+host tests), `command-code-provider-no-official` 88 (50 unit + 5 cross-protocol
+equivalence + 32 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2
 launcher unit + 8 real-Landlock integration), `agent-tui` 239 (plus 1 ignored
 measurement), `own-harness` 54 (41 + 3 environment source + 10 end-to-end through
 the real runtime and the `bash` tool registered by guardrails).
@@ -291,10 +291,11 @@ the real runtime and the `bash` tool registered by guardrails).
 ```text
 makepkg (PKGBUILD, VCS source)                          own-harness 0.1.0-1, exit 0
 Package contents                                        1 runtime, 1 launcher, 1 extension package, SDK, licence
-Test suite in check()                                   954 passed, 0 failed, 1 ignored
 Dynamic dependencies                                    glibc + gcc-libs only (checked with ldd)
 $srcdir references in the binaries                      none (RUSTFLAGS --remap-path-prefix)
 ```
+
+The recipe does not run the test suite: `./scripts/check.sh` is the gate, in CI.
 
 The build above used the recipe's documented `OWN_HARNESS_SOURCE_DIR` override so
 the package was built from the release tree rather than from `master` (the

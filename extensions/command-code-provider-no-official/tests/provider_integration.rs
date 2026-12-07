@@ -648,6 +648,111 @@ async fn a_missing_api_key_is_a_sign_in_state_not_a_configuration_error() {
 }
 
 #[tokio::test]
+async fn an_unsigned_provider_lists_the_free_models_from_the_public_catalog() {
+    // The default provider on a fresh install has no key. The catalog is public,
+    // so the free models have to be listed and one picked: the user needs
+    // something to select before /login, and only the request needs the key.
+    let server = gateway().await;
+    let mut config = Config::new("key", server.uri());
+    config.api_key = None;
+    let provider = CommandCodeProvider::load(config)
+        .await
+        .expect("the public catalog loads without a key");
+
+    let models = provider
+        .discover_models(CancellationToken::new())
+        .await
+        .expect("the catalog is served without a key");
+    assert!(!models.is_empty());
+    let free = models
+        .iter()
+        .filter(|model| model.cost_class == CostClass::VerifiedFree)
+        .count();
+    assert!(free > 0, "at least one free model is listed");
+    assert!(
+        provider
+            .default_model()
+            .is_some_and(|id| id.model.contains(":free")),
+        "the default model is one of the free ones"
+    );
+    assert!(!provider.is_signed_in());
+    let readiness = provider.readiness().expect("the sign-in note");
+    assert!(readiness.contains("/login"), "got: {readiness}");
+
+    // A request is the part that needs the credential, and it fails as auth
+    // rather than as a catalog or transport problem.
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "success": false,
+            "error": {"code": "UNAUTHORIZED", "status": 401, "message": "Invalid 'Authorization' header or token."}
+        })))
+        .mount(&server)
+        .await;
+    let model = models
+        .into_iter()
+        .find(|model| model.cost_class == CostClass::VerifiedFree)
+        .expect("a free model");
+    let request = CompletionRequest {
+        model,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        thinking_level: ThinkingLevel::Off,
+        max_output_tokens: None,
+        session_id: None,
+    };
+    let Err(error) = provider.stream(request, CancellationToken::new()).await else {
+        panic!("an unsigned request is refused");
+    };
+    assert!(matches!(error, ProviderError::Auth { .. }), "got: {error}");
+}
+
+#[tokio::test]
+async fn adopting_a_credential_after_a_keyless_catalog_keeps_the_stream_working() {
+    // The runtime adopts a stored credential right after the catalog is loaded.
+    // The catalog is public and unchanged by that, so the model index must not
+    // be cleared: clearing it made the next request fail as
+    // "model is not in the current Command Code catalog".
+    let server = gateway().await;
+    Mock::given(method("POST"))
+        .and(path("/provider/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"HARNESS_OK\"}}]}\n\n                     data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n                     data: [DONE]\n\n",
+                ),
+        )
+        .mount(&server)
+        .await;
+
+    let mut config = Config::new("unused", server.uri());
+    config.api_key = None;
+    let provider = CommandCodeProvider::load(config)
+        .await
+        .expect("the public catalog loads without a key");
+    provider.set_credential(harness_api::Credential::new(
+        harness_api::ProviderId::new("command-code"),
+        "api-key",
+        "adopted-key",
+    ));
+    let events = collect(
+        provider
+            .stream(
+                request(
+                    "recursive/flint-v1.0:free",
+                    ApiFormat::OpenAiChatCompletions,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("the model is still in the catalog after adoption"),
+    )
+    .await;
+    assert_eq!(final_message(&events).text_content(), "HARNESS_OK");
+}
+
+#[tokio::test]
 async fn env_lookup_reads_every_documented_variable() {
     let map: BTreeMap<String, String> = [
         ("COMMAND_CODE_API_KEY", "k"),

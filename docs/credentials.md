@@ -29,7 +29,8 @@ Four sources, in this order:
 3. **The vendor CLI's own auth file.** For Command Code that is
    `~/.commandcode/auth.json`, which `cmd login` (a browser flow) writes. A
    machine that is already signed in there needs no login here.
-4. **Nothing.** The provider waits, and says so.
+4. **Nothing.** The catalog is public, so the free models are listed and one is
+   selected anyway; the request waits, and says so.
 
 `/login` writes source 2. It never writes the environment and never rewrites the
 vendor's file.

@@ -110,11 +110,13 @@ impl HarnessExtension for CommandCodeExtension {
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
+        use harness_api::Provider as _;
         let provider = provider(self.config.clone()).await?;
         tracing::info!(
             models = provider.catalog().len(),
             signed_in = provider.is_signed_in(),
             credential = provider.credential_source(),
+            readiness = provider.readiness().unwrap_or_else(|| "ready".to_string()),
             selected = provider
                 .selected_model()
                 .map_or("none".to_string(), |model| model.model.clone()),
@@ -184,6 +186,18 @@ mod auth_tests {
         assert!(!provider.is_signed_in());
         let readiness = provider.readiness().expect("a reason");
         assert!(readiness.contains("/login"), "got: {readiness}");
+        assert!(
+            readiness.contains("free models are listed"),
+            "the note says the catalog is usable without signing in: {readiness}"
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_provider_still_offers_its_sign_in_methods() {
+        let mut config = Config::new("unused", "https://api.example");
+        config.api_key = None;
+        let provider = provider(config);
+        assert_eq!(provider.auth_methods().len(), 2);
     }
 
     #[test]
@@ -194,7 +208,7 @@ mod auth_tests {
     }
 
     #[test]
-    fn adopting_a_credential_replaces_the_key_and_forgets_the_old_catalog() {
+    fn adopting_a_credential_replaces_the_key_and_keeps_the_public_catalog() {
         let mut config = Config::new("first", "https://api.example");
         config.api_key = None;
         let provider = provider(config);

@@ -83,14 +83,10 @@ build() {
 }
 
 check() {
-    cd "$pkgname"
-    export CARGO_HOME="$srcdir/cargo-home"
-    export AWS_LC_SYS_USE_SYSTEM=0
-    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
-    # The suite needs no API key: providers are scripted or served over wiremock.
-    # It never touches the network beyond crates.io, and the Landlock tests skip
-    # themselves on a kernel without the boundary.
-    cargo test --workspace --locked
+    # No test suite runs here: the project's gates are `./scripts/check.sh` in
+    # CI, which needs no root, no packaging environment and no extra privileges.
+    # A packager who wants the suite can run it from the source tree.
+    :
 }
 
 package() {

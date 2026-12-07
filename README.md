@@ -443,7 +443,7 @@ extension compiles against:
 ```bash
 git clone https://github.com/Ramon-Ariel-ET12/own-harness.git
 cd own-harness
-makepkg -Ccf                     # build; check() runs the test suite
+makepkg -Ccf                     # build (the test suite is not run here; see ./scripts/check.sh)
 sudo pacman -U ./own-harness-0.1.0-1-$(uname -m).pkg.tar.zst
 ```
 
@@ -452,6 +452,9 @@ configuration and cache directories (`~/.config/own-harness`,
 `~/.cache/own-harness`). Upgrade by installing a newer package; remove with
 `sudo pacman -R own-harness` — configuration, sessions, user extensions and
 caches are left untouched.
+
+The recipe has no `check()`: the project's gates (`./scripts/check.sh`) run in CI,
+not in every package build. Run them in the source tree when you want them.
 
 Until the v0.1.0 GitHub release is published, the recipe tracks the default
 branch; once it exists, the source line switches to the checksummed release
@@ -465,7 +468,7 @@ For development in a checkout:
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 954 tests, no API key needed
+cargo test --workspace           # 957 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -475,7 +478,9 @@ job per step, plus the session-selector end-to-end in a real terminal. The live
 provider run is manual: dispatch `Live end-to-end` with a `CMD_API_KEY` secret.
 
 Live use needs a credential, and the interface opens without one: no key is not a
-startup error, it is the state `/login` fixes. `/login` asks which provider
+startup error, and the public catalog does not need one either. The default
+provider lists the free models and selects one before signing in; only the
+request needs the key, which `/login` supplies. `/login` asks which provider
 (read from the extensions, not from this binary), then which of that provider's
 methods to use — a browser sign-in or a pasted API key for Command Code — and
 stores the result in `<config dir>/credentials.json` (owner-only, `0600`).
