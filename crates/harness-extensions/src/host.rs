@@ -11,7 +11,7 @@
 //! and the other extensions are untouched.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,24 +27,33 @@ use harness_extension_protocol::{
     AuthMethodDescriptor, Call, CallReply, ExtensionIdentity, Frame, ProviderState, Reject, Reply,
     Request, WireError, read_frame, write_frame,
 };
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-/// Longest a package may take to say hello.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::manifest::Permission;
 
-/// Longest a package may take to finish starting after it registers.
-pub const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a package may take to say hello and finish registering.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a package has to exit after `shutdown` before it is killed.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Longest a non-streaming call may take before it is abandoned.
+///
+/// A generation is not bounded (a model may think for a long time), but a
+/// catalog, a credential check or a credits query that never answers is a broken
+/// package, and the caller must not wait forever for it.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest stderr line relayed to the log; the rest is dropped.
+const MAX_STDERR_LINE: usize = 64 * 1024;
+
 /// Variables a package inherits. Everything else — including every API key in
 /// the user's environment — is dropped, so a credential reaches a provider only
 /// through the store or its own configuration file.
-const ENVIRONMENT: [&str; 8] = [
+const ENVIRONMENT: [&str; 9] = [
     "PATH",
     "HOME",
     "USER",
@@ -53,6 +62,7 @@ const ENVIRONMENT: [&str; 8] = [
     "LANG",
     "LC_ALL",
     "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
 /// Why a package could not be hosted.
@@ -99,10 +109,25 @@ pub enum HostError {
 ///
 /// The extension and the capabilities it registered share the process, so a
 /// provider that is still in use keeps it alive and a reload that drops the
-/// extension ends it.
+/// extension ends it. `shutdown` stops the process but leaves the object usable:
+/// `/reload` re-runs `initialize`, which starts a fresh process (after asking
+/// the source plan for the current executable, so an edited package is rebuilt).
 pub struct ProcessExtension {
-    process: Arc<Process>,
     manifest: ExtensionManifest,
+    launch: Launch,
+    executable: Mutex<PathBuf>,
+    process: Mutex<Option<Arc<Process>>>,
+}
+
+/// What a restart needs, fixed at start time.
+struct Launch {
+    id: String,
+    config: ExtensionConfig,
+    config_dir: Option<PathBuf>,
+    permissions: Vec<Permission>,
+    /// Re-resolves (and, for a source package, rebuilds) the executable before a
+    /// restart. `None` means "restart the same binary".
+    refresh: Option<Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>>,
 }
 
 /// The process behind a hosted package.
@@ -133,8 +158,8 @@ impl Process {
 impl std::fmt::Debug for ProcessExtension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProcessExtension")
-            .field("id", &self.process.identity.id)
-            .field("provider", &self.process.state)
+            .field("id", &self.manifest.id)
+            .field("provider", &self.manifest.name)
             .finish_non_exhaustive()
     }
 }
@@ -143,10 +168,14 @@ impl ProcessExtension {
     /// Starts a package and completes the handshake.
     ///
     /// `config_dir` is the package's own settings directory, handed over so a
-    /// package can read `<config dir>/extensions/<id>/config.toml` instead of
-    /// guessing. `expected_id` is the package id discovery recorded, and a
-    /// package that announces a different one is refused: the directory decided
-    /// precedence, so the directory decides identity too.
+    /// package can read `<config dir>/extensions.d/<id>/config.toml` instead of
+    /// guessing; it is also the working directory, so a package that writes a
+    /// relative file writes into its own directory and not into wherever the
+    /// user started the harness. `expected_id` is the package id discovery
+    /// recorded, and a package that announces a different one is refused: the
+    /// directory decided precedence, so the directory decides identity too.
+    /// `permissions` is what the package's manifest declares; the host grants
+    /// only the ones it can honour (see the module documentation).
     ///
     /// # Errors
     ///
@@ -156,74 +185,107 @@ impl ProcessExtension {
         executable: &Path,
         expected_id: &str,
         config: ExtensionConfig,
-        config_dir: Option<std::path::PathBuf>,
+        config_dir: Option<PathBuf>,
+        permissions: Vec<Permission>,
     ) -> Result<Self, HostError> {
-        let mut command = tokio::process::Command::new(executable);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear();
-        for name in ENVIRONMENT {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let mut child = command.spawn().map_err(|error| HostError::Spawn {
-            path: executable.to_path_buf(),
-            message: error.to_string(),
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| HostError::Handshake {
+        let launch = Launch {
             id: expected_id.to_string(),
-            message: "the package has no stdin".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| HostError::Handshake {
-            id: expected_id.to_string(),
-            message: "the package has no stdout".to_string(),
-        })?;
-        if let Some(stderr) = child.stderr.take() {
-            relay_stderr(expected_id.to_string(), stderr);
-        }
-
-        let connection = Arc::new(Connection::new(stdin));
-        let (identity, metadata, provider) = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            handshake(&connection, stdout, expected_id, config, config_dir),
-        )
-        .await
-        .map_err(|_| HostError::HandshakeTimeout {
-            id: expected_id.to_string(),
-        })??;
-
+            config,
+            config_dir,
+            permissions,
+            refresh: None,
+        };
+        let process = begin(&launch, executable).await?;
         let manifest = ExtensionManifest::new(
-            identity.id.clone(),
-            identity.name.clone(),
-            identity.version.clone(),
-            identity.description.clone(),
+            process.identity.id.clone(),
+            process.identity.name.clone(),
+            process.identity.version.clone(),
+            process.identity.description.clone(),
         )
         .with_capability(CapabilityKind::Provider);
-
         Ok(Self {
-            process: Arc::new(Process {
-                identity,
-                connection,
-                metadata,
-                state: Mutex::new(provider),
-                child: Mutex::new(Some(child)),
-            }),
             manifest,
+            launch,
+            executable: Mutex::new(executable.to_path_buf()),
+            process: Mutex::new(Some(Arc::new(process))),
         })
+    }
+
+    /// Asks the source plan for the current executable before a restart, so
+    /// `/reload` picks up an edited (and re-approved) package.
+    #[must_use]
+    pub fn with_refresh(
+        mut self,
+        refresh: impl Fn() -> Result<PathBuf, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.launch.refresh = Some(Arc::new(refresh));
+        self
     }
 
     /// The provider state the package reported.
     #[must_use]
     pub fn provider_state(&self) -> ProviderState {
-        self.process
+        let Ok(slot) = self.process.try_lock() else {
+            return ProviderState::default();
+        };
+        let Some(process) = slot.as_ref() else {
+            return ProviderState::default();
+        };
+        process
             .state
             .try_lock()
             .map(|state| state.clone())
             .unwrap_or_default()
+    }
+
+    /// An ordinary provider handle for the running process.
+    ///
+    /// The host registers one of these per package; the handle shares the
+    /// process, so several calls in flight use one connection.
+    pub async fn provider(&self) -> Option<Arc<dyn Provider>> {
+        let slot = self.process.lock().await;
+        let process = slot.as_ref()?;
+        Some(Arc::new(RemoteProvider {
+            process: process.clone(),
+            permissions: self.launch.permissions.clone(),
+        }))
+    }
+
+    /// True while a process is running for this extension.
+    pub async fn is_running(&self) -> bool {
+        self.process.lock().await.is_some()
+    }
+
+    async fn restart(&self) -> Result<Arc<Process>, String> {
+        if let Some(refresh) = self.launch.refresh.clone() {
+            let fallback = self.executable.lock().await.clone();
+            let result = tokio::task::spawn_blocking(move || refresh()).await;
+            match result {
+                Ok(Ok(executable)) => *self.executable.lock().await = executable,
+                Ok(Err(error)) => {
+                    // A rebuild that failed must not discard a working binary.
+                    if !fallback.is_file() {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        extension = %self.launch.id,
+                        %error,
+                        "the package could not be rebuilt; restarting the previous build"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(extension = %self.launch.id, %error, "the rebuild panicked");
+                    if !fallback.is_file() {
+                        return Err(error.to_string());
+                    }
+                }
+            }
+        }
+        let executable = self.executable.lock().await.clone();
+        begin(&self.launch, &executable)
+            .await
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -236,17 +298,84 @@ impl HarnessExtension for ProcessExtension {
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
         // The connection is shared, not owned: a call in flight keeps working
         // while the extension is being asked for its catalog.
-        let provider = Arc::new(RemoteProvider {
-            process: self.process.clone(),
-        });
-        context.register_provider(provider)?;
+        let process = {
+            let mut slot = self.process.lock().await;
+            if slot.is_none() {
+                *slot = Some(self.restart().await.map_err(ExtensionError::initialize)?);
+            }
+            slot.as_ref().expect("a process was just started").clone()
+        };
+        context.register_provider(Arc::new(RemoteProvider {
+            process,
+            permissions: self.launch.permissions.clone(),
+        }))?;
         Ok(())
     }
 
     async fn shutdown(&self) -> Result<(), ExtensionError> {
-        self.process.stop().await;
+        let process = self.process.lock().await.take();
+        if let Some(process) = process {
+            process.stop().await;
+        }
         Ok(())
     }
+}
+
+async fn begin(launch: &Launch, executable: &Path) -> Result<Process, HostError> {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    if let Some(dir) = &launch.config_dir {
+        command.current_dir(dir);
+    }
+    for name in ENVIRONMENT {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command.spawn().map_err(|error| HostError::Spawn {
+        path: executable.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| HostError::Handshake {
+        id: launch.id.clone(),
+        message: "the package has no stdin".to_string(),
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| HostError::Handshake {
+        id: launch.id.clone(),
+        message: "the package has no stdout".to_string(),
+    })?;
+    if let Some(stderr) = child.stderr.take() {
+        relay_stderr(launch.id.clone(), stderr);
+    }
+
+    let connection = Arc::new(Connection::new(stdin, launch.permissions.clone()));
+    let (identity, metadata, provider) = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake(
+            &connection,
+            stdout,
+            &launch.id,
+            launch.config.clone(),
+            launch.config_dir.clone(),
+        ),
+    )
+    .await
+    .map_err(|_| HostError::HandshakeTimeout {
+        id: launch.id.clone(),
+    })??;
+
+    Ok(Process {
+        identity,
+        connection,
+        metadata,
+        state: Mutex::new(provider),
+        child: Mutex::new(Some(child)),
+    })
 }
 
 async fn handshake(
@@ -323,6 +452,23 @@ async fn handshake(
                 capabilities,
                 provider_state,
             } => {
+                // This runtime hosts providers only. Accepting a package that
+                // also announces a tool, a frontend or a command and then
+                // ignoring half of it would be a half-started extension, so the
+                // handshake is refused instead.
+                if let Some(other) = capabilities
+                    .iter()
+                    .find(|capability| capability.kind != CapabilityKind::Provider)
+                {
+                    return Err(HostError::Handshake {
+                        id: extension.id.clone(),
+                        message: format!(
+                            "it registers a `{}` capability, which this runtime cannot host yet; \
+                             only providers run out of process",
+                            other.kind
+                        ),
+                    });
+                }
                 registered = capabilities
                     .iter()
                     .any(|capability| capability.kind == CapabilityKind::Provider);
@@ -377,11 +523,49 @@ async fn handshake(
 
 fn relay_stderr(id: String, stderr: tokio::process::ChildStderr) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            tracing::info!(extension = %id, "{line}");
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match read_line_capped(&mut reader, &mut line).await {
+                Ok(0) | Err(()) => break,
+                Ok(_) => tracing::info!(extension = %id, "{line}"),
+            }
         }
     });
+}
+
+/// Reads one line, keeping at most [`MAX_STDERR_LINE`] bytes of it and
+/// discarding the rest.
+///
+/// `BufRead::lines` allocates the whole line first: a package that prints a
+/// gigabyte without a newline would exhaust the host's memory. This drains the
+/// pipe (so the package never blocks on `write`) while bounding what is kept.
+/// Returns the number of bytes consumed, 0 at EOF.
+async fn read_line_capped<R>(reader: &mut R, line: &mut String) -> Result<usize, ()>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut consumed = 0;
+    loop {
+        let Ok(available) = reader.fill_buf().await else {
+            return Err(());
+        };
+        if available.is_empty() {
+            return Ok(consumed);
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if line.len() < MAX_STDERR_LINE {
+            let room = MAX_STDERR_LINE - line.len();
+            line.push_str(&String::from_utf8_lossy(&available[..take.min(room)]));
+        }
+        reader.consume(take);
+        consumed += take;
+        if newline.is_some() {
+            return Ok(consumed);
+        }
+    }
 }
 
 /// The pipe: one writer, one reader task, one channel per open call.
@@ -390,18 +574,24 @@ struct Connection {
     pending: Mutex<HashMap<u64, mpsc::UnboundedSender<Frame>>>,
     next_id: AtomicU64,
     interaction: Mutex<Option<Arc<dyn AuthInteraction>>>,
+    permissions: Vec<Permission>,
     closed: std::sync::atomic::AtomicBool,
 }
 
 impl Connection {
-    fn new(stdin: ChildStdin) -> Self {
+    fn new(stdin: ChildStdin, permissions: Vec<Permission>) -> Self {
         Self {
             writer: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             interaction: Mutex::new(None),
+            permissions,
             closed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn allows(&self, permission: Permission) -> bool {
+        self.permissions.contains(&permission)
     }
 
     async fn send(&self, frame: Frame) -> Result<(), String> {
@@ -473,6 +663,12 @@ async fn reader_loop(connection: Arc<Connection>, mut reader: BufReader<ChildStd
 }
 
 async fn answer_callback(connection: &Arc<Connection>, call: Call) -> CallReply {
+    if !connection.allows(Permission::Interactions) {
+        return CallReply::Outcome(Box::new(InteractionOutcome::Cancelled {
+            reason: harness_api::CancellationReason::Closed,
+            detail: Some("the package did not declare the `interactions` permission".to_string()),
+        }));
+    }
     match call {
         Call::Ask(request) => {
             let interaction = connection.interaction.lock().await.clone();
@@ -502,6 +698,7 @@ async fn answer_callback(connection: &Arc<Connection>, call: Call) -> CallReply 
 /// A provider that lives in another process.
 struct RemoteProvider {
     process: Arc<Process>,
+    permissions: Vec<Permission>,
 }
 
 impl RemoteProvider {
@@ -511,6 +708,27 @@ impl RemoteProvider {
 
     fn state(&self) -> &Mutex<ProviderState> {
         &self.process.state
+    }
+
+    fn allows(&self, permission: Permission) -> bool {
+        self.permissions.contains(&permission)
+    }
+
+    /// Waits for one frame, abandoning the call after [`CALL_TIMEOUT`].
+    async fn next_frame(
+        &self,
+        id: u64,
+        frames: &mut mpsc::UnboundedReceiver<Frame>,
+    ) -> Option<Frame> {
+        let frame = tokio::time::timeout(CALL_TIMEOUT, frames.recv())
+            .await
+            .ok()
+            .flatten();
+        if frame.is_none() {
+            // Tell the package to stop working on a call nobody waits for.
+            let _ = self.connection().send(Frame::Cancel { id }).await;
+        }
+        frame
     }
 }
 
@@ -617,16 +835,30 @@ impl Provider for RemoteProvider {
             .open(Request::Verify(credential.clone()))
             .await
             .map_err(|error| error.clone())?;
-        let result = match frames.recv().await {
+        let result = match self.next_frame(id, &mut frames).await {
             Some(Frame::Reply { .. }) => Ok(()),
             Some(Frame::Error { error, .. }) => Err(error.to_string()),
-            _ => Err("the extension process ended".to_string()),
+            Some(_) => Err("the extension answered a credential check with the wrong frame".into()),
+            None => Err(format!(
+                "the extension did not answer within {}s",
+                CALL_TIMEOUT.as_secs()
+            )),
         };
         self.connection().close(id).await;
         result
     }
 
     fn set_credential(&self, credential: Credential) {
+        // A stored credential is a secret the package asked for in its manifest.
+        // Without that declaration the host never sends it, whatever the registry
+        // decided to adopt.
+        if !self.allows(Permission::Credentials) {
+            tracing::warn!(
+                provider = %self.process.metadata.id,
+                "a stored credential was not sent: the package declares no `credentials` permission"
+            );
+            return;
+        }
         // The runtime has already stored it; the provider adopts it here. A
         // failure is not fatal — the next request answers with an auth error,
         // which is the same thing the user would see.
@@ -654,7 +886,7 @@ impl Provider for RemoteProvider {
         let Ok((id, mut frames)) = self.connection().open(Request::Credits).await else {
             return None;
         };
-        let credits = match frames.recv().await {
+        let credits = match self.next_frame(id, &mut frames).await {
             Some(Frame::Reply {
                 reply: Reply::Credits(credits),
                 ..
@@ -698,7 +930,10 @@ impl RemoteProvider {
                             .open(Request::Login { method: method_id })
                             .await
                             .map_err(HarnessError::Message)?;
-                        let reply = frames.recv().await;
+                        let reply = tokio::time::timeout(CALL_TIMEOUT, frames.recv())
+                            .await
+                            .ok()
+                            .flatten();
                         connection.close(id).await;
                         match reply {
                             Some(Frame::Reply {
@@ -734,15 +969,16 @@ impl RemoteProvider {
         let (id, mut frames) = self.connection().open(request).await.map_err(transport)?;
         let outcome = tokio::select! {
             () = cancel.cancelled() => Err(ProviderError::Cancelled),
-            frame = frames.recv() => match frame {
+            frame = self.next_frame(id, &mut frames) => match frame {
                 Some(Frame::Reply { reply: Reply::Models(models), .. }) => Ok(models),
                 Some(Frame::Error { error, .. }) => Err(wire_to_provider(error)),
                 Some(other) => Err(ProviderError::Protocol(format!(
                     "a catalog request was answered with {other:?}"
                 ))),
-                None => Err(ProviderError::Transport(
-                    "the extension process ended".to_string(),
-                )),
+                None => Err(ProviderError::Transport(format!(
+                    "the extension did not answer within {}s",
+                    CALL_TIMEOUT.as_secs()
+                ))),
             },
         };
         self.connection().close(id).await;
@@ -756,10 +992,9 @@ impl RemoteProvider {
         if let Some(Frame::Reply {
             reply: Reply::State(state),
             ..
-        }) = frames.recv().await
-            && let Ok(mut current) = self.state().try_lock()
+        }) = self.next_frame(id, &mut frames).await
         {
-            *current = *state;
+            *self.state().lock().await = *state;
         }
         self.connection().close(id).await;
     }

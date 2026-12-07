@@ -434,11 +434,38 @@ Colors accept `#rgb`, `#rrggbb`, a 0–255 terminal index, or a name (`red`,
 theme able to add `diff.added` or `tool.webfetch` without a code change — and an
 unparsable color is reported instead of silently ignored.
 
+## Install (Arch Linux)
+
+The repository root contains an AUR-style `PKGBUILD`. It installs the runtime,
+the Landlock launcher, the bundled Command Code provider package and the SDK an
+extension compiles against:
+
+```bash
+git clone https://github.com/Ramon-Ariel-ET12/own-harness.git
+cd own-harness
+makepkg -Ccf                     # build; check() runs the test suite
+sudo pacman -U ./own-harness-0.1.0-1-$(uname -m).pkg.tar.zst
+```
+
+No root is needed to run it, and nothing is created outside the user's own
+configuration and cache directories (`~/.config/own-harness`,
+`~/.cache/own-harness`). Upgrade by installing a newer package; remove with
+`sudo pacman -R own-harness` — configuration, sessions, user extensions and
+caches are left untouched.
+
+Until the v0.1.0 GitHub release is published, the recipe tracks the default
+branch; once it exists, the source line switches to the checksummed release
+tarball (the comment in `PKGBUILD` has the exact two lines and the command that
+fills the checksum). A committed local checkout can be built without pushing
+with `OWN_HARNESS_SOURCE_DIR=$PWD makepkg -Ccf`.
+
 ## Quick start
+
+For development in a checkout:
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 938 tests, no API key needed
+cargo test --workspace           # 954 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -629,6 +656,7 @@ answers. The main ones:
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |
 | [docs/audit-provider-agnostic.md](docs/audit-provider-agnostic.md) | the provider-agnosticism audit, its benchmark, and what has been fixed since |
 | [docs/benchmarks/](docs/benchmarks/) | measured costs: token estimate, agent snapshot, transcript cache |
+| [CHANGELOG.md](CHANGELOG.md) | what changed in each release |
 
 ## Extension packages
 
@@ -640,7 +668,7 @@ rebuilding `own-harness`. No Rust ABI is involved, and `unsafe` is still
 forbidden.
 
 ```text
-/usr/share/own-harness/extensions/<id>/        the package's, read-only
+/usr/lib/own-harness/extensions/<id>/          the package's, read-only
 ~/.config/own-harness/extensions/<id>/         your own
 ~/.cache/own-harness/extensions/<id>/<hash>/   build trees
 ```
@@ -651,10 +679,14 @@ own-harness --trust-extension demo   # approve a user package's sources (it comp
 ```
 
 A user package is compiled only after it is approved, and the approval is bound
-to its content — editing it asks again. A package installed by the distribution
-package ships prebuilt and needs no toolchain. Today providers run as packages;
-tools, policies, commands and frontends are still linked in, and a package that
-announces one of those is refused at the handshake instead of started half-way.
+to its content — editing it asks again. A prebuilt user package is approved the
+same way: it is code too. A package installed by the distribution package ships
+prebuilt, is trusted by provenance and needs no toolchain. Every provider package
+that is discovered is hosted, so two vendors are two packages; `/reload`
+re-reads both roots, so a package installed or edited while the application is
+running is picked up there. Today providers run as packages; tools, policies,
+commands and frontends are still linked in, and a package that announces one of
+those is refused at the handshake instead of started half-way.
 [`docs/extensions.md`](docs/extensions.md#8-packages-an-extension-that-is-not-compiled-into-the-binary)
 has the manifest, the protocol and the trust model.
 
@@ -681,5 +713,11 @@ docs/                                      architecture, mapping, testing, repor
 scripts/check.sh                           verification gate + boundary assertions (step by step too)
 scripts/e2e-zellij.sh                      real-terminal end-to-end validation
 scripts/e2e-sessions-zellij.sh             session selector, scripted provider (no quota)
-PKGBUILD                                   Arch package: binary, SDK, bundled provider package
+PKGBUILD                                   Arch package: binary, Landlock launcher, SDK, bundled provider package
+CHANGELOG.md                               release notes
+LICENSE                                    MIT
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

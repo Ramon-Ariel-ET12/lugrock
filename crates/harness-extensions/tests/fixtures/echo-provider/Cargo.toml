@@ -18,7 +18,7 @@ harness-extension-protocol = { path = "../../../../harness-extension-protocol" }
 async-trait = "0.1"
 futures-util = "0.3"
 futures-core = "0.3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 tokio-util = "0.7"
 
 [workspace]

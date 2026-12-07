@@ -627,10 +627,15 @@ turns what the package announces into an ordinary `Arc<dyn Provider>`.
 ### Where packages live
 
 ```text
-/usr/share/own-harness/extensions/<id>/     the distribution package's, read-only
+/usr/lib/own-harness/extensions/<id>/       the distribution package's, read-only
 ~/.config/own-harness/extensions/<id>/      the user's own
 ~/.cache/own-harness/extensions/<id>/<hash>/  build trees
 ```
+
+The system root is under `/usr/lib` because it holds executables: the runtime
+invokes each package by its explicit path, and nothing there is in `$PATH`. The
+SDK a package compiles against is data and stays under `/usr/share/own-harness/sdk`.
+The package installs both; neither is created or written by an ordinary run.
 
 The two roots are read independently. There are **no links between them**: a
 package upgrade or removal never touches a user's extension, and one user's
@@ -666,24 +671,29 @@ and built there with `cargo build --release` and a stripped environment. The
 package directory itself is never written: it may be root-owned, and `cargo`
 writes a lock file next to the manifest.
 
-The cache directory is named after a **fingerprint**: the file tree, the contract
-version and the `rustc` version. A change in any of them is a different
-directory, so a stale build is never mistaken for a current one, and `/reload`
-rebuilds exactly the package that changed.
+The cache directory is named after a **fingerprint**: the file tree (every path,
+size, mtime and byte; symlinks by their target text, never by what they point
+at), the contract version and the `rustc` version. A change in any of them is a
+different directory, so a stale build is never mistaken for a current one, and
+`/reload` rebuilds and restarts exactly the package that changed. A package that
+is too large to hash whole (4096 files or 32 MiB) is refused rather than approved
+for part of its content.
 
 Compiling runs the package's build script, so a user package needs approval
-first. The approval is bound to the fingerprint:
+first — and so does a user package that ships a **prebuilt** binary, because
+running it is code execution too. The approval is bound to the fingerprint:
 
 ```text
 /extensions                     list packages and their readiness
-/extensions trust <id>          approve these sources, then build
+/extensions trust <id>          approve these files, then build
 /extensions forget <id>         drop the approval
 --trust-extension <id>          the same, from the command line
 ```
 
 A package installed by the distribution package is trusted by provenance and is
-never approved here, which keeps the trust file meaning "the user read this
-source".
+never approved here, which keeps the trust file meaning "the user approved these
+files". Forgetting an approval makes the package `needs trust` again even while a
+build of the same sources is still in the cache.
 
 ### The protocol
 
@@ -715,6 +725,12 @@ ext  → host  {"t":"reply","id":1,"reply":{"reply":"unit"}}
 An extension that speaks the protocol in another language is a valid package:
 nothing about the boundary is Rust.
 
+Each hosted package is started with `<config dir>/extensions.d/<id>/` as its
+working directory and as the `config_dir` in the welcome frame, so a relative
+write lands in its own directory. That path is deliberately **outside** both
+extension roots: a directory the host created inside one would look like a
+package without a manifest on the next discovery.
+
 ### Writing one
 
 ```rust
@@ -737,16 +753,34 @@ in-process path uses.
 
 | Readiness | What it means |
 |---|---|
-| `prebuilt` | the package ships a binary and can start |
-| `built` | a build tree for exactly this source exists |
+| `prebuilt` | the package ships a binary and can start (a user one once approved) |
+| `built` | a build tree for exactly this source exists and is approved |
 | `not built` | it compiles on first use |
 | `needs trust` / `changed` | a user package that must be approved (again) |
 
-Today the host starts **provider** packages. Tools, policies, commands, modes and
-frontends still run in-process; their adapters are the next stage of the same
-protocol, and the frame vocabulary already has the shape for them. A package that
-announces another capability is refused at the handshake instead of being
-started half-way.
+Today the host starts **provider** packages, all of them: each discovered
+provider package becomes its own extension, so one broken package is a
+diagnostic and the others (or the linked-in fallback in a checkout) keep
+serving. `initialize` re-reads both roots, so `/reload` picks up a package that
+was installed, edited or removed while the application was running; a failing
+rebuild restarts the previous binary instead of taking the provider away.
+
+Tools, policies, commands, modes and frontends still run in-process; their
+adapters are the next stage of the same protocol, and the frame vocabulary
+already has the shape for them. A package that announces another capability is
+refused at the handshake instead of being started half-way.
+
+### What the boundary does and does not protect
+
+The package is an ordinary child process with a constructed environment (no
+inherited API keys), its own working directory, a bounded frame size and a
+pinned contract version. Its `permissions` are enforced where the host is the
+one handing something over: a credential from the store is only sent to a package
+that declares `credentials`, and a sign-in question is only routed to one that
+declares `interactions`. **`network` is not enforced and file-system access is
+not confined**: this is process isolation, not a sandbox. A package runs with the
+user's rights and can read what the user can read — which is why a user package
+(including a prebuilt one) needs approval.
 
 ### Frontend selection
 

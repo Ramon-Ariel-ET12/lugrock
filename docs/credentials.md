@@ -34,6 +34,15 @@ Four sources, in this order:
 `/login` writes source 2. It never writes the environment and never rewrites the
 vendor's file.
 
+**A packaged provider does not inherit the environment.** A provider that runs as
+an extension package is a separate process with a constructed environment (see
+[extensions.md](extensions.md#8-packages-an-extension-that-is-not-compiled-into-the-binary)),
+so an environment-only key serves the linked-in provider of a development
+checkout. For a package, source 2 (`/login`, which sends the stored credential to
+a package that declares the `credentials` permission) and source 3 (the vendor's
+own auth file) are the paths. That is deliberate: an unrelated variable in the
+user's shell is not something a package should be able to read.
+
 ## What `/login` actually does
 
 `/login` is provider-agnostic. The command is registered by the composition

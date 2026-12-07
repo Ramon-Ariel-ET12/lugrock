@@ -447,6 +447,30 @@ async fn a_stored_credential_is_adopted_before_the_first_request() {
 }
 
 #[tokio::test]
+async fn a_reload_hands_the_stored_credential_to_the_fresh_provider_again() {
+    let provider = AuthProvider::new();
+    let store = Arc::new(MemoryStore::default());
+    store
+        .write(Credential::new(provider_id(), "paste", "stored-key"))
+        .await
+        .expect("seed the store");
+    let (harness, _) = build(&provider, &store, None).await;
+    assert_eq!(provider.adopted().len(), 1);
+    harness
+        .reload_extensions()
+        .await
+        .expect("the reload succeeds");
+    let adopted = provider.adopted();
+    assert_eq!(
+        adopted.len(),
+        2,
+        "a reloaded provider is handed the credential again"
+    );
+    assert_eq!(adopted[1].secret, "stored-key");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn logging_out_forgets_the_stored_credential() {
     let provider = AuthProvider::new();
     let store = Arc::new(MemoryStore::default());

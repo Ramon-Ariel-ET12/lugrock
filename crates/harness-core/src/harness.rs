@@ -1230,6 +1230,13 @@ async fn reload_extensions(inner: &Arc<Inner>) -> Result<harness_api::ReloadRepo
     let previous = inner.agent.snapshot().model;
 
     inner.extensions.reload().await;
+    // A reloaded extension is a fresh provider (a hosted one is a new process),
+    // so the stored credential has to reach it again before anything asks for a
+    // catalog. Without this a signed-in provider comes back anonymous after
+    // `/reload` and reports an auth error.
+    if let Some(credentials) = inner.credentials.clone() {
+        adopt_stored_credentials(&inner.registry, &credentials).await;
+    }
     refresh_prompt_sections(inner);
     refresh_policy(inner);
     inner

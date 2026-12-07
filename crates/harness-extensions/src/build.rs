@@ -11,7 +11,7 @@
 //! * **Compiling is code execution**, so a user package must be approved first
 //!   (see [`crate::trust`]); a system package is trusted by provenance.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::discovery::Roots;
@@ -20,6 +20,9 @@ use crate::manifest::{Manifest, Origin, Source};
 
 /// Name of the marker that says a build directory is complete.
 const MARKER: &str = ".built";
+
+/// Most compiler output kept in memory for the error message.
+const MAX_BUILD_OUTPUT: usize = 1024 * 1024;
 
 /// Variables a build needs. Everything else is dropped, so a package inherits
 /// the user's shell environment only through this list.
@@ -59,8 +62,8 @@ pub struct Prepared {
 pub enum BuildError {
     /// A user package's sources were never approved.
     #[error(
-        "extension `{id}` is not trusted: it compiles before it runs. \
-         Approve it with `/extensions trust {id}` (source {hash})"
+        "extension `{id}` is not trusted: a user package may run code (and a source one compiles \
+         before it runs). Approve it with `/extensions trust {id}` (source {hash})"
     )]
     Untrusted {
         /// The package.
@@ -208,39 +211,32 @@ impl Builder {
                 unreachable!("the manifest guarantees exactly one origin");
             };
             let executable = package.dir.join(binary);
+            // A prebuilt binary is code too: a *user* package must be approved
+            // before it runs, exactly like a source one. The distribution
+            // package's files are trusted by provenance.
+            let fingerprint = if package.source == Source::User {
+                let fingerprint = self.fingerprint(package)?;
+                require_trust(package, &fingerprint, trust)?;
+                Some(fingerprint)
+            } else {
+                None
+            };
             return Ok(Prepared {
                 executable,
-                fingerprint: None,
+                fingerprint,
                 built: false,
             });
         };
 
         let fingerprint = self.fingerprint(package)?;
-
         if package.source == Source::User {
-            let store = trust.ok_or_else(|| BuildError::Untrusted {
-                id: package.id.clone(),
-                hash: fingerprint.short().to_string(),
-            })?;
-            if !store.is_trusted(&package.id, &fingerprint.hash) {
-                return Err(
-                    if store.changed_since_approval(&package.id, &fingerprint.hash) {
-                        BuildError::ChangedSinceApproval {
-                            id: package.id.clone(),
-                            hash: fingerprint.short().to_string(),
-                        }
-                    } else {
-                        BuildError::Untrusted {
-                            id: package.id.clone(),
-                            hash: fingerprint.short().to_string(),
-                        }
-                    },
-                );
-            }
+            require_trust(package, &fingerprint, trust)?;
         }
 
         let build_dir = roots.build_dir(&package.id, fingerprint.short());
-        if let Some(executable) = cached(&build_dir) {
+        if let Some(executable) =
+            cached_executable(&build_dir, package.executable(), &fingerprint.hash)
+        {
             return Ok(Prepared {
                 executable,
                 fingerprint: Some(fingerprint),
@@ -322,10 +318,12 @@ impl Builder {
             id: package.id.clone(),
             output: format!("could not start `{}`: {error}", self.cargo.display()),
         })?;
-        let output = wait_with_timeout(child, self.timeout).ok_or_else(|| BuildError::Timeout {
-            id: package.id.clone(),
-            timeout: self.timeout,
-        })?;
+        let Some(output) = run_with_timeout(child, self.timeout) else {
+            return Err(BuildError::Timeout {
+                id: package.id.clone(),
+                timeout: self.timeout,
+            });
+        };
         if !output.status.success() {
             return Err(BuildError::Failed {
                 id: package.id.clone(),
@@ -338,17 +336,22 @@ impl Builder {
     /// The source identity a package would be built from right now.
     ///
     /// `/extensions trust` records exactly this hash, so an approval covers the
-    /// bytes that will be compiled and not a guess about them.
+    /// bytes that will be compiled and not a guess about them. A package that
+    /// ships a prebuilt binary is fingerprinted without a toolchain: nothing is
+    /// compiled, but the files the user approved are still covered.
     ///
     /// # Errors
     ///
-    /// Fails when a file in the package cannot be read.
+    /// Fails when a file in the package cannot be read, or when the package is
+    /// too large to hash whole.
     pub fn fingerprint(&self, package: &Manifest) -> Result<Fingerprint, BuildError> {
-        fingerprint::of(&package.dir, &self.rustc_version()).map_err(|error| {
-            BuildError::Unreadable {
-                path: package.dir.clone(),
-                message: error.to_string(),
-            }
+        let toolchain = match &package.origin {
+            Origin::Source { .. } => self.rustc_version(),
+            Origin::Prebuilt { .. } => String::new(),
+        };
+        fingerprint::of(&package.dir, &toolchain).map_err(|error| BuildError::Unreadable {
+            path: package.dir.clone(),
+            message: error.to_string(),
         })
     }
 
@@ -367,24 +370,56 @@ impl Builder {
     }
 }
 
-fn cached(build_dir: &Path) -> Option<PathBuf> {
-    if !build_dir.join(MARKER).is_file() {
+fn require_trust(
+    package: &Manifest,
+    fingerprint: &Fingerprint,
+    trust: Option<&crate::trust::TrustStore>,
+) -> Result<(), BuildError> {
+    let store = trust.ok_or_else(|| BuildError::Untrusted {
+        id: package.id.clone(),
+        hash: fingerprint.short().to_string(),
+    })?;
+    if store.is_trusted(&package.id, &fingerprint.hash) {
+        return Ok(());
+    }
+    Err(
+        if store.changed_since_approval(&package.id, &fingerprint.hash) {
+            BuildError::ChangedSinceApproval {
+                id: package.id.clone(),
+                hash: fingerprint.short().to_string(),
+            }
+        } else {
+            BuildError::Untrusted {
+                id: package.id.clone(),
+                hash: fingerprint.short().to_string(),
+            }
+        },
+    )
+}
+
+/// The executable of a completed build, when the marker names exactly this
+/// source. Both the decision (`readiness`) and the action (`prepare`) go through
+/// it, so a listing can never promise a binary a build would not use.
+fn cached_executable(build_dir: &Path, expected: &str, hash: &str) -> Option<PathBuf> {
+    let marker = std::fs::read_to_string(build_dir.join(MARKER)).ok()?;
+    if marker.trim() != hash {
         return None;
     }
-    let release = build_dir.join("target").join("release");
-    let mut candidates = std::fs::read_dir(&release)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| is_executable(path));
-    let first = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
-    Some(first)
+    let executable = build_dir.join("target").join("release").join(expected);
+    is_executable(&executable).then_some(executable)
+}
+
+/// The executable a *discovered* package already has, without building.
+#[must_use]
+pub fn cached_for(package: &Manifest, build_dir: &Path, hash: &str) -> Option<PathBuf> {
+    cached_executable(build_dir, package.executable(), hash)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), BuildError> {
+    copy_tree_from(from, from, to)
+}
+
+fn copy_tree_from(root: &Path, from: &Path, to: &Path) -> Result<(), BuildError> {
     let failure = |path: &Path, error: std::io::Error| BuildError::Copy {
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -400,18 +435,55 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), BuildError> {
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| failure(&path, error))?;
         let destination = to.join(&name);
         if metadata.is_symlink() {
-            // A link is recreated as a link, never followed: a package may not
-            // pull a file from outside itself into the build.
+            // A link is recreated as a link, never followed, but only when it
+            // stays inside the package: the build must not read a file the
+            // package does not own (or hash it as if it did).
             let target = std::fs::read_link(&path).map_err(|error| failure(&path, error))?;
+            if escapes(root, &path, &target) {
+                return Err(BuildError::Copy {
+                    path: path.clone(),
+                    message: format!(
+                        "the link points outside the package (`{}`); a build may only read \
+                         files the package owns",
+                        target.display()
+                    ),
+                });
+            }
             std::os::unix::fs::symlink(target, &destination)
                 .map_err(|error| failure(&destination, error))?;
         } else if metadata.is_dir() {
-            copy_tree(&path, &destination)?;
+            copy_tree_from(root, &path, &destination)?;
         } else if metadata.is_file() {
             std::fs::copy(&path, &destination).map_err(|error| failure(&path, error))?;
         }
     }
     Ok(())
+}
+
+/// True when a link at `link` pointing at `target` resolves outside `root`.
+fn escapes(root: &Path, link: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return true;
+    }
+    let mut depth = 0_i64;
+    let parent = link
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .unwrap_or(Path::new(""));
+    for component in parent.components().chain(target.components()) {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
 }
 
 /// Makes `sdk/harness-api` resolve to the installed contract.
@@ -450,14 +522,15 @@ fn which(program: &Path) -> Option<PathBuf> {
 }
 
 fn wait_with_timeout(
-    mut child: std::process::Child,
+    child: &mut std::process::Child,
     timeout: Duration,
-) -> Option<std::process::Output> {
+) -> Option<std::process::ExitStatus> {
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => return Some(status),
             Ok(None) => {}
+            Err(_) => return None,
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
@@ -466,6 +539,57 @@ fn wait_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Runs a child while draining its pipes.
+///
+/// Draining is not optional: a compiler that writes more than a pipe buffer
+/// would block on `write` while the parent waits for it to exit. The reader
+/// tasks keep only a bounded prefix, so a runaway build cannot exhaust memory.
+fn run_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let stdout = spawn_reader(child.stdout.take());
+    let stderr = spawn_reader(child.stderr.take());
+    let status = wait_with_timeout(&mut child, timeout)?;
+    let limit = Duration::from_secs(5);
+    let stdout = stdout
+        .and_then(|reader| reader.recv_timeout(limit).ok())
+        .unwrap_or_default();
+    let stderr = stderr
+        .and_then(|reader| reader.recv_timeout(limit).ok())
+        .unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_reader<R>(pipe: Option<R>) -> Option<std::sync::mpsc::Receiver<Vec<u8>>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let mut pipe = pipe?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if kept.len() < MAX_BUILD_OUTPUT {
+                        let room = MAX_BUILD_OUTPUT - kept.len();
+                        kept.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                }
+            }
+        }
+        let _ = sender.send(kept);
+    });
+    Some(receiver)
 }
 
 fn tail(text: &str, lines: usize) -> String {
@@ -533,16 +657,36 @@ mod tests {
 
     fn trust(roots: &Roots, id: &str) -> crate::trust::TrustStore {
         let mut store = crate::trust::TrustStore::load(&roots.config).unwrap();
-        let fingerprint = fingerprint::of(&roots.user.join(id), "").unwrap();
+        let dir = roots.user.join(id);
+        let manifest = manifest::load(&dir, id, Source::User, harness_api::API_VERSION).unwrap();
+        let fingerprint = Builder::new().fingerprint(&manifest).unwrap();
         store.trust(id, &fingerprint.hash).unwrap();
         store
     }
 
     #[test]
-    fn a_prebuilt_package_needs_no_build_and_no_trust() {
+    fn a_user_prebuilt_package_is_refused_until_it_is_trusted() {
         let root = scratch("prebuilt");
         let roots = roots(&root);
         let package = shell_package(&root, Source::User, "demo");
+        let error = Builder::new().prepare(&package, &roots, None).unwrap_err();
+        assert!(matches!(error, BuildError::Untrusted { .. }), "{error}");
+
+        let store = trust(&roots, "demo");
+        let prepared = Builder::new()
+            .prepare(&package, &roots, Some(&store))
+            .unwrap();
+        assert!(!prepared.built);
+        assert!(prepared.fingerprint.is_some());
+        assert!(prepared.executable.ends_with("bin/demo"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_system_prebuilt_package_needs_no_build_and_no_trust() {
+        let root = scratch("prebuilt-system");
+        let roots = roots(&root);
+        let package = shell_package(&root, Source::System, "demo");
         let prepared = Builder::new().prepare(&package, &roots, None).unwrap();
         assert!(!prepared.built);
         assert!(prepared.fingerprint.is_none());
@@ -634,6 +778,44 @@ mod tests {
         let copy = roots.build_dir("demo", hash.short());
         assert!(copy.join("src/main.rs").is_file());
         assert!(copy.join("sdk").is_symlink() || !roots.sdk.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_that_escapes_the_package_is_refused_before_cargo_runs() {
+        let root = scratch("link-escape");
+        let roots = roots(&root);
+        let package = package(&root, Source::System, "demo", "entry = \"Cargo.toml\"");
+        std::fs::write(package.dir.join("Cargo.toml"), "[package]").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", package.dir.join("secrets")).unwrap();
+        let error = Builder::new()
+            .with_cargo(root.join("no-such-cargo"))
+            .prepare(&package, &roots, None)
+            .unwrap_err();
+        assert!(matches!(error, BuildError::Copy { .. }), "{error}");
+        assert!(error.to_string().contains("outside the package"), "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_relative_link_inside_the_package_is_copied() {
+        let root = scratch("link-inside");
+        let roots = roots(&root);
+        let package = package(&root, Source::System, "demo", "entry = \"Cargo.toml\"");
+        std::fs::create_dir_all(package.dir.join("sub")).unwrap();
+        std::fs::write(package.dir.join("Cargo.toml"), "[package]").unwrap();
+        std::os::unix::fs::symlink("../Cargo.toml", package.dir.join("sub/alias")).unwrap();
+        let error = Builder::new()
+            .with_cargo(root.join("no-such-cargo"))
+            .prepare(&package, &roots, None)
+            .unwrap_err();
+        assert!(matches!(error, BuildError::NoCargo { .. }), "{error}");
+        let hash = fingerprint::of(&package.dir, &Builder::new().rustc_version()).unwrap();
+        let copy = roots.build_dir("demo", hash.short());
+        assert_eq!(
+            std::fs::read_link(copy.join("sub/alias")).unwrap(),
+            std::path::PathBuf::from("../Cargo.toml")
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

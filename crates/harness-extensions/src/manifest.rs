@@ -29,7 +29,7 @@ use serde::Deserialize;
 /// Where an extension package lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
-    /// `/usr/share/own-harness/extensions`, read-only, installed by the package.
+    /// `/usr/lib/own-harness/extensions`, read-only, installed by the package.
     System,
     /// `~/.config/own-harness/extensions`, owned by the user.
     User,

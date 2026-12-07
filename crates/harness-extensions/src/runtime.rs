@@ -141,8 +141,14 @@ impl ExtensionRuntime {
     }
 
     /// Every discovered package with its readiness, in id order. Never compiles.
+    ///
+    /// Both roots are re-read first: a package installed while the application is
+    /// running appears here without a restart, and `/extensions` answers with
+    /// what is on disk now. Reading directories and hashing sources is all that
+    /// happens — nothing is built or executed.
     #[must_use]
     pub fn states(&self) -> Vec<PackageState> {
+        self.rediscover();
         let Ok(discovery) = self.discovery.read() else {
             return Vec::new();
         };
@@ -167,49 +173,73 @@ impl ExtensionRuntime {
 
     /// Computes what would have to happen for a package to run — without doing
     /// it, and without writing anything.
+    ///
+    /// Approval comes before the build cache for a user package: forgetting an
+    /// approval must be visible as `needs trust` even when a build of exactly
+    /// those sources is still on disk, because it is the approval that decides
+    /// whether the package may run.
     #[must_use]
     pub fn readiness(&self, package: &Manifest) -> Readiness {
         match &package.origin {
-            Origin::Prebuilt { binary } => Readiness::Prebuilt(package.dir.join(binary)),
+            Origin::Prebuilt { binary } => {
+                if package.source == Source::System {
+                    return Readiness::Prebuilt(package.dir.join(binary));
+                }
+                let Ok(fingerprint) = self.builder.fingerprint(package) else {
+                    return Readiness::Invalid;
+                };
+                self.approval(package, &fingerprint)
+                    .unwrap_or(Readiness::Prebuilt(package.dir.join(binary)))
+            }
             Origin::Source { .. } => {
                 let Ok(fingerprint) = self.builder.fingerprint(package) else {
                     return Readiness::Invalid;
                 };
+                if let Some(readiness) = self.approval(package, &fingerprint) {
+                    return readiness;
+                }
                 if let Some(executable) = cached_executable(&self.roots, package, &fingerprint) {
                     return Readiness::Cached(executable);
-                }
-                if package.source == Source::User {
-                    let trust = self.trust.lock().ok();
-                    let trusted = trust
-                        .as_ref()
-                        .is_some_and(|store| store.is_trusted(&package.id, &fingerprint.hash));
-                    if trusted {
-                        return Readiness::NotBuilt;
-                    }
-                    let changed = trust.as_ref().is_some_and(|store| {
-                        store.changed_since_approval(&package.id, &fingerprint.hash)
-                    });
-                    return if changed {
-                        Readiness::ChangedSinceApproval {
-                            hash: fingerprint.short().to_string(),
-                        }
-                    } else {
-                        Readiness::Untrusted {
-                            hash: fingerprint.short().to_string(),
-                        }
-                    };
                 }
                 Readiness::NotBuilt
             }
         }
     }
 
+    /// `Some(why it is not approved)` for a user package without a current
+    /// approval; `None` when it may run (system provenance or a matching hash).
+    fn approval(&self, package: &Manifest, fingerprint: &Fingerprint) -> Option<Readiness> {
+        if package.source == Source::System {
+            return None;
+        }
+        let trust = self.trust.lock().ok();
+        if trust
+            .as_ref()
+            .is_some_and(|store| store.is_trusted(&package.id, &fingerprint.hash))
+        {
+            return None;
+        }
+        let changed = trust
+            .as_ref()
+            .is_some_and(|store| store.changed_since_approval(&package.id, &fingerprint.hash));
+        Some(if changed {
+            Readiness::ChangedSinceApproval {
+                hash: fingerprint.short().to_string(),
+            }
+        } else {
+            Readiness::Untrusted {
+                hash: fingerprint.short().to_string(),
+            }
+        })
+    }
+
     /// Makes a package runnable, compiling only when this source is new.
     ///
     /// # Errors
     ///
-    /// Fails when the package is unknown, untrusted, or does not build.
+    /// Fails when the package is unknown, unapproved, or does not build.
     pub fn prepare(&self, id: &str) -> Result<Prepared, BuildError> {
+        self.rediscover();
         let package = self.manifest(id).ok_or_else(|| BuildError::Unreadable {
             path: self.roots.user.join(id),
             message: format!("no extension `{id}` is discovered"),
@@ -219,16 +249,17 @@ impl ExtensionRuntime {
             .prepare(&package, &self.roots, trust.as_deref())
     }
 
-    /// Approves a user package's current sources, then prepares it.
+    /// Approves a user package (source or prebuilt), then prepares it.
     ///
     /// A system package needs no approval: it is installed by the distribution
     /// package. Approving one is refused rather than silently recorded, so the
-    /// trust file only ever means "the user read this source".
+    /// trust file only ever means "the user approved these files".
     ///
     /// # Errors
     ///
     /// Fails when the package is unknown, is a system package, or does not build.
     pub fn approve(&self, id: &str) -> Result<Prepared, TrustThenBuild> {
+        self.rediscover();
         let package = self.manifest(id).ok_or_else(|| TrustThenBuild {
             id: id.to_string(),
             error: format!("no extension `{id}` is discovered"),
@@ -240,12 +271,6 @@ impl ExtensionRuntime {
                     "extension `{id}` is installed system-wide by the package manager; \
                      it needs no approval"
                 ),
-            });
-        }
-        if matches!(package.origin, Origin::Prebuilt { .. }) {
-            return Err(TrustThenBuild {
-                id: id.to_string(),
-                error: format!("extension `{id}` ships a prebuilt binary; it needs no approval"),
             });
         }
         let fingerprint = self
@@ -300,12 +325,11 @@ impl ExtensionRuntime {
     pub fn listing(&self) -> String {
         let states = self.states();
         let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "extensions: {} system, {} user",
-            self.roots.system.display(),
-            self.roots.user.display()
-        );
+        let _ = writeln!(out, "system: {}", self.roots.system.display());
+        let _ = writeln!(out, "user:   {}", self.roots.user.display());
+        for extra in &self.roots.extra {
+            let _ = writeln!(out, "extra:  {}", extra.display());
+        }
         if states.is_empty() {
             out.push_str("no extension is installed in either directory\n");
         }
@@ -347,7 +371,8 @@ pub struct TrustThenBuild {
     pub error: String,
 }
 
-/// The build tree a fingerprint already has, when it is complete.
+/// The build tree a fingerprint already has, when it is complete and names this
+/// package's executable.
 fn cached_executable(
     roots: &Roots,
     package: &Manifest,
@@ -357,14 +382,7 @@ fn cached_executable(
         return None;
     }
     let build_dir = roots.build_dir(&package.id, fingerprint.short());
-    if !build_dir.join(".built").is_file() {
-        return None;
-    }
-    let executable = build_dir
-        .join("target")
-        .join("release")
-        .join(package.executable());
-    executable.is_file().then_some(executable)
+    crate::build::cached_for(package, &build_dir, &fingerprint.hash)
 }
 
 fn readiness_note(readiness: &Readiness, manifest: &Manifest) -> Option<String> {
@@ -386,4 +404,105 @@ fn readiness_note(readiness: &Readiness, manifest: &Manifest) -> Option<String> 
 #[must_use]
 pub fn is_within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{self, MANIFEST_FILE};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harness-runtime-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn roots(root: &Path) -> Roots {
+        Roots {
+            system: root.join("system"),
+            user: root.join("user"),
+            extra: Vec::new(),
+            cache: root.join("cache"),
+            config: root.join("config"),
+            sdk: root.join("sdk"),
+        }
+    }
+
+    /// A user source package whose build tree is already complete.
+    fn built_package(roots: &Roots) -> (Manifest, Fingerprint) {
+        let dir = roots.user.join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            format!(
+                "[extension]\nid = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\n\
+                 api_version = \"{}\"\ncapabilities = [\"provider\"]\n\n\
+                 [build]\nentry = \"Cargo.toml\"\n",
+                harness_api::API_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let package = manifest::load(&dir, "demo", Source::User, harness_api::API_VERSION).unwrap();
+        let fingerprint = Builder::new().fingerprint(&package).unwrap();
+        let build = roots.build_dir("demo", fingerprint.short());
+        let executable = build.join("target/release/demo");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(build.join(".built"), &fingerprint.hash).unwrap();
+        (package, fingerprint)
+    }
+
+    #[test]
+    fn a_forgotten_approval_hides_a_build_that_is_still_on_disk() {
+        let root = scratch("forget");
+        let roots = roots(&root);
+        let (package, fingerprint) = built_package(&roots);
+        let mut store = TrustStore::load(&roots.config).unwrap();
+        store.trust("demo", &fingerprint.hash).unwrap();
+
+        let runtime = ExtensionRuntime::load(roots.clone());
+        assert!(matches!(runtime.readiness(&package), Readiness::Cached(_)));
+
+        runtime.forget("demo").unwrap();
+        assert!(
+            matches!(runtime.readiness(&package), Readiness::Untrusted { .. }),
+            "the approval decides, not the directory in the cache"
+        );
+        assert!(matches!(
+            runtime.prepare("demo"),
+            Err(BuildError::Untrusted { .. })
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_listing_rediscovers_a_package_added_after_load() {
+        let root = scratch("rediscover");
+        let roots = roots(&root);
+        let runtime = ExtensionRuntime::load(roots.clone());
+        assert!(runtime.states().is_empty());
+
+        let dir = roots.user.join("late");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            format!(
+                "[extension]\nid = \"late\"\nname = \"Late\"\nversion = \"1.0.0\"\n\
+                 api_version = \"{}\"\ncapabilities = [\"provider\"]\n\n\
+                 [build]\nentry = \"Cargo.toml\"\n",
+                harness_api::API_VERSION
+            ),
+        )
+        .unwrap();
+        assert_eq!(runtime.states().len(), 1);
+        assert_eq!(runtime.states()[0].manifest.id, "late");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

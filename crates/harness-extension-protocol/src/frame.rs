@@ -344,30 +344,49 @@ impl Frame {
 
 /// Reads one frame, refusing a line longer than [`MAX_FRAME_BYTES`].
 ///
+/// The line is read incrementally and the cap is enforced while reading, so an
+/// extension that sends a gigabyte without a newline cannot make the host
+/// allocate it: the read stops at the limit and the caller stops the process.
+///
 /// # Errors
 ///
-/// Fails on a read error, on a line that is not JSON, and on a frame over the
-/// cap. A caller treats all three as "this extension is broken": the process is
-/// killed rather than half-trusted.
+/// Fails on a read error, on a line that is not UTF-8 or not JSON, and on a frame
+/// over the cap. A caller treats all of those as "this extension is broken".
 pub async fn read_frame<R>(reader: &mut R) -> Result<Option<Frame>, FrameError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
 {
     use tokio::io::AsyncBufReadExt as _;
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|error| FrameError::Io(error.to_string()))?;
-    if read == 0 {
-        return Ok(None);
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut any = false;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|error| FrameError::Io(error.to_string()))?;
+        if available.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let found = available.iter().position(|byte| *byte == b'\n');
+        let take = found.map_or(available.len(), |index| index + 1);
+        bytes.extend_from_slice(&available[..take.min(MAX_FRAME_BYTES + 1)]);
+        reader.consume(take);
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(FrameError::TooLarge {
+                bytes: bytes.len(),
+                limit: MAX_FRAME_BYTES,
+            });
+        }
+        if found.is_some() {
+            break;
+        }
     }
-    if line.len() > MAX_FRAME_BYTES {
-        return Err(FrameError::TooLarge {
-            bytes: line.len(),
-            limit: MAX_FRAME_BYTES,
-        });
-    }
+    let line = std::str::from_utf8(&bytes)
+        .map_err(|error| FrameError::Malformed(format!("not UTF-8: {error}")))?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Err(FrameError::Malformed("an empty line".to_string()));

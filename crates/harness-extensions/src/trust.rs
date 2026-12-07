@@ -162,23 +162,48 @@ impl TrustStore {
                 message: error.to_string(),
             })?;
         }
-        let temporary = self.path.with_extension("toml.tmp");
-        let mut file =
-            std::fs::File::create(&temporary).map_err(|error| TrustError::Unwritable {
-                path: temporary.clone(),
-                message: error.to_string(),
-            })?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
+        let temporary = unique_temporary(&self.path);
+        // `create_new` refuses a pre-existing path, so a link planted in the
+        // configuration directory cannot redirect the write.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
             .map_err(|error| TrustError::Unwritable {
                 path: temporary.clone(),
                 message: error.to_string(),
             })?;
-        std::fs::rename(&temporary, &self.path).map_err(|error| TrustError::Unwritable {
-            path: self.path.clone(),
-            message: error.to_string(),
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(TrustError::Unwritable {
+                path: temporary,
+                message: error.to_string(),
+            });
+        }
+        std::fs::rename(&temporary, &self.path).map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            TrustError::Unwritable {
+                path: self.path.clone(),
+                message: error.to_string(),
+            }
         })
     }
+}
+
+/// A sibling name that cannot collide with another writer or a planted link.
+fn unique_temporary(path: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |delta| delta.as_nanos());
+    let name = path.file_name().map_or_else(
+        || "extensions.toml".to_string(),
+        |name| name.to_string_lossy().to_string(),
+    );
+    path.with_file_name(format!(".{name}.{}.{nanos}.tmp", std::process::id()))
 }
 
 #[cfg(test)]
@@ -236,6 +261,24 @@ mod tests {
         let reloaded = TrustStore::load(&dir).unwrap();
         assert!(!reloaded.is_trusted("a", "1"));
         assert!(reloaded.is_trusted("b", "2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_leaves_no_temporary_file_behind() {
+        let dir = scratch("temporary");
+        let mut store = TrustStore::load(&dir).unwrap();
+        store.trust("demo", "abc").unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name != TRUST_FILE)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a temporary file was left behind: {leftovers:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

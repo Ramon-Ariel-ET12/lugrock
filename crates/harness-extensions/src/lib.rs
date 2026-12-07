@@ -16,6 +16,7 @@ pub mod discovery;
 pub mod fingerprint;
 pub mod host;
 pub mod manifest;
+pub mod provider_host;
 pub mod runtime;
 pub mod trust;
 
@@ -24,5 +25,6 @@ pub use discovery::{Diagnostic, Discovery, Roots, Severity, discover};
 pub use fingerprint::Fingerprint;
 pub use host::{HostError, ProcessExtension};
 pub use manifest::{Manifest, ManifestError, Origin, Permission, Source};
+pub use provider_host::ProviderHost;
 pub use runtime::{ExtensionRuntime, PackageState, Readiness, TrustThenBuild};
 pub use trust::{TrustError, TrustStore};

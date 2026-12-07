@@ -23,7 +23,12 @@ use harness_core::{Harness, HarnessBuilder, HarnessConfig};
 
 /// Terminal agent harness: composes the provider, TUI and guardrails extensions.
 #[derive(Debug, Parser)]
-#[command(name = "own-harness", version, about)]
+#[command(
+    name = "own-harness",
+    version,
+    about = "Provider-agnostic agent harness whose providers are extension packages",
+    long_about = None
+)]
 // The flags are independent switches a CLI is expected to have; a state machine
 // would be worse for the caller.
 #[allow(clippy::struct_excessive_bools)]
@@ -170,17 +175,19 @@ struct Args {
 
     /// Print the discovered extensions and their readiness, then exit.
     ///
-    /// Reads both roots (the package's `/usr/share/own-harness/extensions` and the
+    /// Reads both roots (the package's `/usr/lib/own-harness/extensions` and the
     /// user's `<config dir>/extensions`). Nothing is compiled: a source package
     /// that has never been built says `not built`, and a user package that was
     /// never approved says `needs trust`.
     #[arg(long)]
     list_extensions: bool,
 
-    /// Extra directory to discover extensions in, before the user's own.
+    /// Extra directory to discover extensions in, after the user's own.
     ///
-    /// The system directory is still read after it. Useful for developing a
-    /// package outside the configuration directory.
+    /// Both standard roots are still read first, so a package in the
+    /// configuration directory wins over one with the same id here. Useful for
+    /// developing a package outside the configuration directory; a package found
+    /// here is treated as the user's own and needs approval.
     #[arg(long = "extension-dir", value_name = "DIR")]
     extension_dirs: Vec<PathBuf>,
 
@@ -188,10 +195,12 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
 
-    /// Approve a user extension's sources so it may be compiled, then exit.
+    /// Approve a user extension so it may run (compiling it, when it is source).
     ///
     /// Repeatable. This is the same approval `/extensions trust <id>` records: it
-    /// binds the package's content hash, so editing the sources asks again.
+    /// binds the package's content hash, so editing the sources asks again. The
+    /// approval happens before the listing and before anything is hosted, so
+    /// `--trust-extension demo --list-extensions` shows the new state.
     #[arg(long = "trust-extension", value_name = "ID")]
     trust_extensions: Vec<String>,
 
@@ -212,11 +221,14 @@ async fn main() -> Result<()> {
     let config_dir = instructions::config_dir();
 
     // In TUI mode stdout/stderr belong to the interface, so logs go to a file.
+    // A relative path would write into whatever directory the user started the
+    // interface from — which may be read-only, or another user's. The log
+    // belongs beside the rest of the user's own state.
     let log_target = args.log_file.clone().or_else(|| {
         (!args.no_tui && !args.list_models && !args.list_extensions)
-            .then(|| PathBuf::from("own-harness.log"))
+            .then(|| config_dir.join("own-harness.log"))
     });
-    init_tracing(log_target.as_ref(), args.no_tui)?;
+    init_tracing(log_target.as_ref(), args.no_tui);
 
     // The extension set is discovered before anything opens, so a package that
     // cannot run is reported as a note rather than surfacing as a missing
@@ -237,10 +249,6 @@ async fn main() -> Result<()> {
                 eprintln!("extensions: {diagnostic}");
             }
         }
-        if args.list_extensions {
-            print!("{}", runtime.listing());
-            return Ok(());
-        }
         // Approving is explicit and happens where the user asked for it: it
         // compiles the package, which runs its build script.
         for id in &args.trust_extensions {
@@ -250,6 +258,10 @@ async fn main() -> Result<()> {
                 }
                 Err(error) => return Err(anyhow::anyhow!("{error}")),
             }
+        }
+        if args.list_extensions {
+            print!("{}", runtime.listing());
+            return Ok(());
         }
     } else if args.list_extensions {
         println!("extensions are disabled with --no-extensions");
@@ -518,17 +530,13 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
     config.credential_store = Some(credentials);
     let builder: HarnessBuilder = Harness::builder(config);
 
-    // A provider installed as a package wins: it is a process the runtime hosts,
-    // and it can be updated without rebuilding this binary. A checkout has no
-    // package installed, so the bundled provider is the fallback — the same code,
-    // linked in this time.
-    let hosted = match &extensions {
-        Some(runtime) => host_provider(runtime, config_dir).await,
-        None => None,
-    };
-    let provider = if hosted.is_some() {
-        None
-    } else {
+    // Provider packages run out of process. The host extension rediscovers the
+    // roots on every initialize, so `/reload` picks up a package that was
+    // installed or edited while the application was running. A checkout with no
+    // package installed gets the bundled provider — the same code, linked in
+    // this time — through the same host, so a bare `cargo run` behaves as
+    // before. `--no-extensions` registers the bundled provider directly.
+    let fallback: Option<Arc<dyn harness_api::HarnessExtension>> =
         match command_code_provider_no_official::CommandCodeExtension::from_env() {
             Ok(extension) => Some(extension),
             Err(error) => {
@@ -539,7 +547,17 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
                 );
                 None
             }
-        }
+        };
+    let provider_host = extensions.as_ref().map(|runtime| {
+        Arc::new(harness_extensions::ProviderHost::new(
+            runtime.clone(),
+            config_dir.to_path_buf(),
+            fallback.clone(),
+        ))
+    });
+    let provider_extension: Option<Arc<dyn harness_api::HarnessExtension>> = match &provider_host {
+        Some(host) => Some(host.clone()),
+        None => fallback,
     };
 
     // The `bash` tool comes from the guardrails extension: the component that
@@ -554,13 +572,10 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
         })
     });
     let guardrails_policy = guardrails.clone();
-    let builder = match (provider, hosted) {
-        (Some(provider), _) => builder.extension(provider),
-        (None, Some(hosted)) => {
-            builder.extension(Arc::new(hosted) as Arc<dyn harness_api::HarnessExtension>)
-        }
-        (None, None) => builder,
-    };
+    let mut builder = builder;
+    if let Some(provider) = provider_extension {
+        builder = builder.extension(provider);
+    }
     let builder = match frontend {
         Some(frontend) => builder.extension(frontend),
         None => builder,
@@ -570,6 +585,14 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
         .build()
         .await
         .context("building the harness")?;
+
+    for error in provider_host
+        .as_ref()
+        .map(|host| host.errors())
+        .unwrap_or_default()
+    {
+        eprintln!("provider packages: {error}");
+    }
 
     // The mode and the kernel boundary are reported before the interface starts:
     // "an empty permission layer" must never be silent.
@@ -600,54 +623,6 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
         bail!("every extension failed to initialize");
     }
     Ok(harness)
-}
-
-/// Starts the installed provider package, when discovery found one.
-///
-/// A package that was found but cannot run is reported and the caller falls back
-/// to the bundled provider: a broken package must not leave the user without a
-/// provider, and the message says what to fix.
-async fn host_provider(
-    runtime: &Arc<harness_extensions::ExtensionRuntime>,
-    config_dir: &std::path::Path,
-) -> Option<harness_extensions::ProcessExtension> {
-    let state = runtime.states().into_iter().find(|state| {
-        state
-            .manifest
-            .capabilities
-            .contains(&harness_api::CapabilityKind::Provider)
-    })?;
-    let id = state.manifest.id.clone();
-    let prepared = {
-        let runtime = runtime.clone();
-        let id = id.clone();
-        tokio::task::spawn_blocking(move || runtime.prepare(&id))
-            .await
-            .ok()?
-    };
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            eprintln!("extension `{id}` cannot run: {error}");
-            return None;
-        }
-    };
-    tracing::info!(extension = %id, executable = %prepared.executable.display(), "hosting a provider package");
-    let settings = config_dir.join("extensions").join(&id);
-    match harness_extensions::ProcessExtension::start(
-        &prepared.executable,
-        &id,
-        harness_api::ExtensionConfig::default(),
-        settings.is_dir().then_some(settings),
-    )
-    .await
-    {
-        Ok(extension) => Some(extension),
-        Err(error) => {
-            eprintln!("extension `{id}` did not start: {error}");
-            None
-        }
-    }
 }
 
 /// The id the shipped terminal frontend registers under.
@@ -899,21 +874,45 @@ fn load_environment(args: &Args, config_dir: &Path) {
     }
 }
 
-fn init_tracing(file: Option<&PathBuf>, stderr: bool) -> Result<()> {
+/// Installs the subscriber.
+///
+/// A log file that cannot be opened is reported once and logging is dropped:
+/// starting the interface without a log is better than not starting it, and a
+/// read-only working directory must not be fatal.
+fn init_tracing(file: Option<&PathBuf>, stderr: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_env("HARNESS_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     match file {
         Some(path) => {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .with_context(|| format!("opening log file {}", path.display()))?;
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_writer(Arc::new(file))
-                .init();
+            let opened = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| Ok(()), std::fs::create_dir_all)
+                .and_then(|()| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                });
+            match opened {
+                Ok(file) => {
+                    tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_ansi(false)
+                        .with_writer(Arc::new(file))
+                        .init();
+                }
+                Err(error) => {
+                    eprintln!(
+                        "own-harness: could not write {}: {error}; continuing without a log file",
+                        path.display()
+                    );
+                    tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_writer(std::io::sink)
+                        .init();
+                }
+            }
         }
         None if stderr => {
             tracing_subscriber::fmt()
@@ -928,5 +927,4 @@ fn init_tracing(file: Option<&PathBuf>, stderr: bool) -> Result<()> {
                 .init();
         }
     }
-    Ok(())
 }

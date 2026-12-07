@@ -1,5 +1,5 @@
 # The package manifest, as it is installed under
-# /usr/share/own-harness/extensions/command-code/.
+# /usr/lib/own-harness/extensions/command-code/.
 #
 # The id equals the installed directory name: discovery uses the directory to
 # decide identity and precedence, so a package cannot claim to be another one.

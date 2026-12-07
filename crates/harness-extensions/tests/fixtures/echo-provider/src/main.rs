@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use futures_util::StreamExt as _;
 use harness_api::{
     ApiFormat, AssistantMessage, AuthInteraction, AuthMethod, AuthMethodKind, CompletionRequest,
     Credential, InteractionAnswer, InteractionOutcome, InteractionRequest, ModelId, ModelInfo,
@@ -16,10 +17,12 @@ use harness_api::{
 fn main() {
     let mut api_version = harness_api::API_VERSION.to_string();
     let mut exit_immediately = false;
+    let mut die_mid_stream = false;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "--api-version" => api_version = "99".to_string(),
             "--exit" => exit_immediately = true,
+            "--die-mid-stream" => die_mid_stream = true,
             _ => {}
         }
     }
@@ -36,7 +39,7 @@ fn main() {
         version: "0.1.0".to_string(),
         description: "streams from memory".to_string(),
     };
-    let provider: Arc<dyn Provider> = Arc::new(Echo);
+    let provider: Arc<dyn Provider> = Arc::new(Echo { die_mid_stream });
     let result = runtime.block_on(harness_extension_protocol::serve_with_api(
         identity,
         provider,
@@ -45,7 +48,11 @@ fn main() {
     std::process::exit(i32::from(result.is_err()));
 }
 
-struct Echo;
+struct Echo {
+    /// Exit after the first event, so the host has to synthesize a terminal
+    /// error for a stream that stopped without one.
+    die_mid_stream: bool,
+}
 
 impl Echo {
     fn model() -> ModelInfo {
@@ -119,6 +126,17 @@ impl Provider for Echo {
                 partial: Arc::new(message.clone()),
             },
         ];
+        if self.die_mid_stream {
+            let starting = events.into_iter().take(1).collect::<Vec<_>>();
+            let ending = futures_util::stream::once(async move {
+                // Give the protocol writer a moment to flush the start frame:
+                // this is a death *during* the stream, not before it.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                std::process::exit(0);
+            })
+            .filter_map(|()| async { None::<ProviderEvent> });
+            return Ok(Box::pin(futures_util::stream::iter(starting).chain(ending)));
+        }
         message.content = vec![harness_api::Content::text("hello world")];
         message.stop_reason = StopReason::Stop;
         message.model = model.id.model.clone();

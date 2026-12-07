@@ -201,6 +201,32 @@ fn a_broken_package_reports_the_compiler_error_and_leaves_no_marker() {
 }
 
 #[test]
+fn a_build_that_writes_more_than_a_pipe_buffer_does_not_deadlock() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo in PATH");
+        return;
+    }
+    let root = scratch("noisy");
+    let roots = roots(&root);
+    let dir = write_package(&root, Source::System, "noisy-pkg", "fn main() {}");
+    // A build script whose stderr is far larger than a pipe buffer. Reading the
+    // output only after the child exits would deadlock: the child blocks on
+    // `write` while the parent waits for it to exit.
+    std::fs::write(
+        dir.join("build.rs"),
+        "fn main() {\n    let line = \"x\".repeat(200);\n    for _ in 0..40_000 {\n        eprintln!(\"{line}\");\n    }\n}\n",
+    )
+    .unwrap();
+    let package = load(&dir, Source::System);
+    let prepared = Builder::new()
+        .with_timeout(std::time::Duration::from_secs(120))
+        .prepare(&package, &roots, None)
+        .expect("a noisy build still finishes");
+    assert!(prepared.built);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn a_package_that_uses_the_installed_contract_builds() {
     if !cargo_available() {
         eprintln!("skipped: no cargo in PATH");

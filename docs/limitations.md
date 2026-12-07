@@ -370,16 +370,29 @@ the template and the focus ask for; a detail nobody wrote down is gone from the
   frontends are still linked into the composition binary; their process adapters
   are the next stage. A package that announces one of them is refused at the
   handshake rather than started half-way.
-* **A user package needs approval before it compiles**, because compiling runs
-  its build script. The approval is bound to the source fingerprint, so editing
-  the package asks again. A system package is trusted by provenance.
+* **A user package needs approval before it runs**, because compiling runs its
+  build script and a binary is code either way. The approval is bound to the
+  content fingerprint, so editing the package asks again. A system package is
+  trusted by provenance.
 * **`cargo` is needed only for user packages.** Bundled extensions ship prebuilt,
   which is why `rust` is an optdepend of the package rather than a dependency.
-* **One process per extension.** A crash is a failed extension, not a failed
+* **One process per package.** A crash is a failed extension, not a failed
   session, and a hung one is killed on shutdown — but each package costs a process
   and its memory.
 * **The trust model is content, not identity.** Two packages with the same id from
   different sources are different approvals, and moving a trusted package to a new
   directory asks again.
-* **A prebuilt binary is trusted as delivered.** The package manager's signature
-  is the guarantee; nothing here verifies a binary against its sources.
+* **A system package is trusted as delivered.** The package manager's signature
+  is the guarantee; nothing here verifies its binary against its sources. A user
+  package is approved, but approval means "the user read/installed this", not a
+  build from source.
+* **The process boundary is isolation, not a sandbox.** The child gets a stripped
+  environment, its own working directory, a frame-size cap and call timeouts; it
+  does not get a private network, a confined file system or a cgroup. `network`
+  in a manifest is declarative; `credentials` and `interactions` are enforced
+  because the host is the one handing them over.
+* **Two instances building the same package** use the same cache directory; the
+  build is atomic per fingerprint (the marker is written last), so neither loads
+  a partial tree, but one may wait on the other's `cargo` and repeat the work.
+* **Only provider packages are hosted.** A package that also announces a tool, a
+  command or a frontend is refused at the handshake rather than half-started.

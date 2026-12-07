@@ -8,7 +8,7 @@
 | `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort, and the stream driver `wire::drive` every decoder plugs into. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
 | `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
 | `harness-extension-protocol` | The wire between the runtime and an extension process: the frames (hello/welcome/register/ready/call/event/reply/error/cancel/shutdown), the request and reply vocabulary, the provider state the runtime reads synchronously, and the `serve` helpers an extension binary calls. One JSON object per line; no Rust layout or ABI crosses it. | `harness-api`, tokio, serde, serde_json, futures-util, tokio-util, thiserror |
-| `harness-extensions` | Extension packages: `manifest.toml` validation, discovery in both roots with user-over-system precedence, a content fingerprint that includes the toolchain, the build cache under `~/.cache`, the trust store, and the process host that turns a package into an ordinary `Provider`. | `harness-api`, `harness-extension-protocol`, tokio, serde, toml, sha2, tokio-util, thiserror |
+| `harness-extensions` | Extension packages: `manifest.toml` validation, discovery in two independent roots (the package's `/usr/lib/own-harness/extensions` and the user's config directory) with user-over-system precedence, a content fingerprint that includes the toolchain, the build cache under `<cache home>/own-harness/extensions`, the trust store, the process host that turns a package into an ordinary `Provider`, and the `ProviderHost` extension that discovers, starts and re-starts them on reload. | `harness-api`, `harness-extension-protocol`, tokio, serde, toml, sha2, tokio-util, thiserror |
 | `command-code-provider-no-official` | A provider extension: catalog discovery, model → route selection, the three wire formats' encoders and decoders, ZDR, the body limit, free-model cost safety and its preferred default model. | `harness-api`, `provider-protocols`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
@@ -42,6 +42,12 @@ extensions never reference harness-core  clean
 process host produces `Arc<dyn Provider>`, and the runtime registers it exactly
 like a linked-in one. `crates/` still names no extension — the protocol and the
 host speak about capabilities, never about Command Code, Guardrails or a TUI.
+The composition layer registers one `ProviderHost`; on every `initialize` it
+re-reads both roots, prepares and starts each provider package, and registers the
+providers. That is why `/reload` means the same thing for a package as for a
+linked-in extension, and why a second provider package needs no code change. A
+checkout with no package installed gets the bundled provider through the same
+host, so the linked-in path stays a fallback rather than a second architecture.
 
 ### Where protocol code lives
 

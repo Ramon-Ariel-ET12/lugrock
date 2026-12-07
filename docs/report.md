@@ -271,26 +271,69 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   938 passed, 0 failed
+cargo test --workspace                                   954 passed, 0 failed, 1 ignored
 cargo build --workspace                                  clean
 ```
 
 Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 78, `harness-core` 271 (59 unit + 212 integration),
+binary): `harness-api` 78, `harness-core` 272 (65 unit + 207 integration),
 `provider-protocols` 32 (22 unit + 10 transport over wiremock),
-`harness-extension-protocol` 10, `harness-extensions` 48 (35 unit + 5 build-cache
-against a real cargo + 8 host tests against a real extension binary),
-`command-code-provider-no-official` 85 (49 unit + 5 cross-protocol equivalence +
-30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2 launcher unit + 8
-real-Landlock integration), `agent-tui` 239, `own-harness` 54 (41 + 3 environment
-source + 10 end-to-end through the real runtime and the `bash` tool registered by
-guardrails).
+`harness-extension-protocol` 10, `harness-extensions` 63 (44 unit + 6 build-cache
+against a real cargo + 11 host tests against a real extension binary + 2 provider
+host tests), `command-code-provider-no-official` 85 (49 unit + 5 cross-protocol
+equivalence + 30 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2
+launcher unit + 8 real-Landlock integration), `agent-tui` 239 (plus 1 ignored
+measurement), `own-harness` 54 (41 + 3 environment source + 10 end-to-end through
+the real runtime and the `bash` tool registered by guardrails).
+
+### Packaging and the installed layout
+
+```text
+makepkg (PKGBUILD, VCS source)                          own-harness 0.1.0-1, exit 0
+Package contents                                        1 runtime, 1 launcher, 1 extension package, SDK, licence
+Test suite in check()                                   954 passed, 0 failed, 1 ignored
+Dynamic dependencies                                    glibc + gcc-libs only (checked with ldd)
+$srcdir references in the binaries                      none (RUSTFLAGS --remap-path-prefix)
+```
+
+The build above used the recipe's documented `OWN_HARNESS_SOURCE_DIR` override so
+the package was built from the release tree rather than from `master` (the
+branch is the recipe's default until the v0.1.0 GitHub release publishes the
+checksummed tarball and the source line is switched). `options=('!lto')` is
+deliberate: makepkg's CFLAGS otherwise carry `-flto`, and rust-lld cannot link
+the GCC LTO objects aws-lc-sys produces. `AWS_LC_SYS_USE_SYSTEM=0` makes the
+recipe build and statically link its own AWS-LC: without it a clean build picks
+up the build host's `libcrypto-awslc.so.1`, an undeclared runtime dependency.
+
+The package installs `/usr/bin/own-harness`, the Landlock launcher at
+`/usr/lib/own-harness/own-harness-sandbox` (a helper, not a command in `$PATH`),
+the bundled provider at `/usr/lib/own-harness/extensions/command-code/`, and the
+SDK at `/usr/share/own-harness/sdk/`. It has no install script and touches
+nothing under `/home`.
+
+Installation and runtime were verified in a sandbox where the extracted package
+is mounted at those paths with `$HOME` pointed at a fresh directory: discovery
+found the system package and executed its binary from its installed location;
+a user source package was refused until approved, built in
+`~/.cache/own-harness/extensions/<id>/<hash>/` against the packaged SDK, started
+as a process, and streamed through both `--no-tui` and the TUI; `/extensions`,
+`/reload`, `--extension-dir`, `--cache-dir`, `--frontend` diagnostics and
+`--no-extensions` were exercised; a malformed manifest, an incompatible API
+version, an untrusted prebuilt package and a failing build were each reported
+without disturbing the working provider. Re-extracting the package (upgrade) and
+deleting it (removal) left the user configuration and build cache byte-identical,
+and the installed tree stayed byte-identical across runs and refused writes.
+
+Environment limits: no `devtools`/`namcap` on the build host and no `devtools`
+chroot, so the build used `makepkg` on an Arch-family host (CachyOS) and
+installation was simulated with bubblewrap rather than a clean chroot or a
+system-wide `pacman -U`.
 
 ### Sessions and the selector
 
 ```text
 cargo test -p harness-core --test sessions             19 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                234 passed (picker chrome, selector rows, Ctrl+S and /resume flow, masked secret fields)
+cargo test -p agent-tui                                239 passed (picker chrome, selector rows, Ctrl+S and /resume flow, masked secret fields)
 ./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 

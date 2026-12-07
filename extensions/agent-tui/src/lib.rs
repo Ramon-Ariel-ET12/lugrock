@@ -2024,7 +2024,10 @@ mod tests {
         );
         // Claude-Code-style chrome: banner, landing panel, prompt marker, hints.
         assert!(
-            screen.contains("own-harness 0.1.0 · Command Code · Glyph Cluster"),
+            screen.contains(&format!(
+                "own-harness {} · Command Code · Glyph Cluster",
+                env!("CARGO_PKG_VERSION")
+            )),
             "{screen}"
         );
         assert!(

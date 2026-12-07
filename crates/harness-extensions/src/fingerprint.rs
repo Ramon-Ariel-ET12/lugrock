@@ -7,20 +7,27 @@
 //!
 //! A package that changes without its fingerprint changing would run a stale
 //! build, so the content is hashed and not only the metadata; a file added at
-//! the same second with the same size still changes the hash.
+//! the same second with the same size still changes the hash. The walk refuses a
+//! package that is too large to hash whole rather than returning a digest over
+//! only part of it — an approval must cover every byte that will be compiled.
+//!
+//! A symlink is hashed as the link (its target text), never as its target: a
+//! package could otherwise point at `/dev/zero`, at a file it does not own, or at
+//! something that changes after the user approved it.
 
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Most files a package may contain before the walk stops hashing content.
+/// Most files a package may contain.
 ///
-/// A generous bound that a real extension never reaches, so the cap only ever
-/// fires on a mistakenly vendored dependency tree.
+/// A real extension is a crate; the cap only ever fires on a mistakenly vendored
+/// dependency tree. It is a refusal, not a truncation: a digest over part of a
+/// package would let the rest change after it was approved.
 pub const MAX_FILES: usize = 4096;
 
-/// Most bytes hashed per package. Above it, paths and metadata still hash, so a
-/// change of file set is still detected.
+/// Most bytes hashed per package. Above it the package is refused for the same
+/// reason as [`MAX_FILES`].
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Directories that are build output or version control, never source.
@@ -33,8 +40,6 @@ pub struct Fingerprint {
     pub hash: String,
     /// Files visited.
     pub files: usize,
-    /// True when the walk stopped hashing file contents at [`MAX_BYTES`].
-    pub truncated: bool,
 }
 
 impl Fingerprint {
@@ -55,6 +60,18 @@ pub enum FingerprintError {
         path: PathBuf,
         /// What the operating system said.
         message: String,
+    },
+    /// The package holds more files than [`MAX_FILES`].
+    #[error("the package contains more than {limit} files; it is too large to fingerprint whole")]
+    TooManyFiles {
+        /// The cap.
+        limit: usize,
+    },
+    /// The package holds more bytes than [`MAX_BYTES`].
+    #[error("the package contains more than {limit} bytes; it is too large to fingerprint whole")]
+    TooLarge {
+        /// The cap.
+        limit: u64,
     },
 }
 
@@ -80,15 +97,15 @@ pub fn of(dir: &Path, toolchain: &str) -> Result<Fingerprint, FingerprintError> 
     files.sort();
 
     let mut consumed = 0_u64;
-    let mut truncated = false;
     for path in &files {
         let relative = path.strip_prefix(dir).unwrap_or(path);
         hasher.update(relative.to_string_lossy().as_bytes());
         hasher.update([0]);
-        let metadata = std::fs::metadata(path).map_err(|error| FingerprintError::Unreadable {
-            path: path.clone(),
-            message: error.to_string(),
-        })?;
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|error| FingerprintError::Unreadable {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
         hasher.update(metadata.len().to_le_bytes());
         let modified = metadata
             .modified()
@@ -98,23 +115,33 @@ pub fn of(dir: &Path, toolchain: &str) -> Result<Fingerprint, FingerprintError> 
                 u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX)
             });
         hasher.update(modified.to_le_bytes());
-        if consumed <= MAX_BYTES {
-            let bytes = std::fs::read(path).map_err(|error| FingerprintError::Unreadable {
-                path: path.clone(),
-                message: error.to_string(),
-            })?;
-            consumed += bytes.len() as u64;
-            hasher.update(&bytes);
+        if metadata.is_symlink() {
+            // The link is the package's content; following it would hash a file
+            // the package does not own, and could block on a device or a pipe.
+            let target =
+                std::fs::read_link(path).map_err(|error| FingerprintError::Unreadable {
+                    path: path.clone(),
+                    message: error.to_string(),
+                })?;
+            hasher.update(target.to_string_lossy().as_bytes());
             hasher.update([0]);
-        } else {
-            truncated = true;
+            continue;
         }
+        let bytes = std::fs::read(path).map_err(|error| FingerprintError::Unreadable {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
+        consumed += bytes.len() as u64;
+        if consumed > MAX_BYTES {
+            return Err(FingerprintError::TooLarge { limit: MAX_BYTES });
+        }
+        hasher.update(&bytes);
+        hasher.update([0]);
     }
 
     Ok(Fingerprint {
         hash: hex(&hasher.finalize()),
         files: files.len(),
-        truncated,
     })
 }
 
@@ -140,22 +167,14 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), FingerprintError> {
                 path: path.clone(),
                 message: error.to_string(),
             })?;
-        if metadata.is_symlink() {
-            // A package may not reach outside itself through a link: the link
-            // itself is what is hashed, never the file it points at.
-            files.push(path);
-            continue;
-        }
         if metadata.is_dir() {
-            if files.len() >= MAX_FILES {
-                return Ok(());
-            }
             walk(&path, files)?;
-        } else if metadata.is_file() {
+        } else if metadata.is_file() || metadata.is_symlink() {
             files.push(path);
-            if files.len() >= MAX_FILES {
-                return Ok(());
-            }
+        }
+        // A socket, a FIFO or a device node is not source and is not counted.
+        if files.len() > MAX_FILES {
+            return Err(FingerprintError::TooManyFiles { limit: MAX_FILES });
         }
     }
     Ok(())
@@ -195,7 +214,6 @@ mod tests {
         let second = of(&dir, "rustc 1.88").unwrap();
         assert_eq!(first, second);
         assert_eq!(first.files, 2);
-        assert!(!first.truncated);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -253,8 +271,32 @@ mod tests {
         std::os::unix::fs::symlink("/etc/hostname", dir.join("link")).unwrap();
         let with_link = of(&dir, "rustc 1.88").unwrap();
         std::fs::remove_file(dir.join("link")).unwrap();
-        let without = of(&dir, "rustc 1.88").unwrap();
-        assert_ne!(with_link.hash, without.hash);
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("link")).unwrap();
+        let other_target = of(&dir, "rustc 1.88").unwrap();
+        assert_ne!(with_link.hash, other_target.hash);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_a_device_is_never_opened() {
+        let dir = scratch("device-link");
+        std::fs::write(dir.join("a.rs"), "a").unwrap();
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero")).unwrap();
+        // Reading the target would never return; hashing the link text does.
+        assert!(of(&dir, "rustc 1.88").is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_with_too_many_files_is_refused_instead_of_partly_hashed() {
+        let dir = scratch("too-many");
+        for index in 0..=MAX_FILES {
+            std::fs::write(dir.join(format!("file-{index}")), "").unwrap();
+        }
+        assert!(matches!(
+            of(&dir, "rustc 1.88"),
+            Err(FingerprintError::TooManyFiles { .. })
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

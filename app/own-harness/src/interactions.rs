@@ -499,7 +499,19 @@ impl Command for ExtensionsCommand {
         let words = context.args.tokens();
         match words {
             [] => {
-                let rows = crate::extensions_cmd::rows(&self.extensions.states());
+                // Reading the roots and hashing sources is file I/O, and one
+                // large package must not stall the interface's runtime.
+                let extensions = self.extensions.clone();
+                let rows = match tokio::task::spawn_blocking(move || {
+                    crate::extensions_cmd::rows(&extensions.states())
+                })
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        return CommandOutcome::error(format!("/extensions: {error}"));
+                    }
+                };
                 if rows.is_empty() {
                     return CommandOutcome::notice(
                         "no extension is installed in either directory".to_string(),
@@ -507,13 +519,20 @@ impl Command for ExtensionsCommand {
                 }
                 CommandOutcome::notice(rows.join("\n"))
             }
-            [trust, id] if trust == "trust" => match self.extensions.approve(id) {
-                Ok(prepared) => CommandOutcome::notice(format!(
-                    "approved `{id}` · built {}",
-                    prepared.executable.display()
-                )),
-                Err(error) => CommandOutcome::error(format!("/extensions: {error}")),
-            },
+            [trust, id] if trust == "trust" => {
+                // Approving compiles, which is minutes of work: it belongs off
+                // the runtime's worker threads.
+                let extensions = self.extensions.clone();
+                let approved_id = id.clone();
+                match tokio::task::spawn_blocking(move || extensions.approve(&approved_id)).await {
+                    Ok(Ok(prepared)) => CommandOutcome::notice(format!(
+                        "approved `{id}` · built {}",
+                        prepared.executable.display()
+                    )),
+                    Ok(Err(error)) => CommandOutcome::error(format!("/extensions: {error}")),
+                    Err(error) => CommandOutcome::error(format!("/extensions: {error}")),
+                }
+            }
             [forget, id] if forget == "forget" => match self.extensions.forget(id) {
                 Ok(()) => CommandOutcome::notice(format!(
                     "forgot the approval for `{id}`; it will not be compiled until it is trusted again"

@@ -4,3 +4,9 @@ target/
 .env.*
 crates/harness-extensions/tests/fixtures/*/Cargo.lock
 crates/harness-extensions/tests/fixtures/*/target/
+
+# makepkg
+/src/
+/pkg/
+/own-harness/
+/*.pkg.tar.*

@@ -354,7 +354,10 @@ own-harness-sandbox [--write PATH]… [--env K=V]… [--no-network] -- program a
   --probe   prints "landlock fully enforced" and exits 0, or 125
 ```
 
-The launcher is shipped beside the harness binary. It:
+The launcher sits beside the harness binary in a checkout (`target/debug/`)
+and at `/usr/lib/own-harness/own-harness-sandbox` in an installed package; it is
+a helper the runtime spawns, not a command a user runs. `HARNESS_SANDBOX_BIN`
+overrides both. It:
 
 1. queries the kernel's Landlock support and refuses without it,
 2. grants **read and execute everywhere**, **write only** under the workspace,

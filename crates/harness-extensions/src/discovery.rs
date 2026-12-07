@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 use crate::manifest::{self, Manifest, ManifestError, Source};
 
 /// Directories the extension system reads and writes.
+///
+/// The system root holds executables, so it lives under `/usr/lib`; the SDK a
+/// package compiles against is data, so it lives under `/usr/share`. They are
+/// resolved separately: one prefix with two children would force the SDK into
+/// the executable directory (or the other way round).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roots {
     /// Read-only packages installed by the distribution package.
@@ -25,7 +30,9 @@ pub struct Roots {
     /// treated exactly like the user's own, so a package found in one needs
     /// approval before it compiles.
     pub extra: Vec<PathBuf>,
-    /// Build trees and executables. Never inside either extension root.
+    /// Build trees and executables
+    /// (`<cache dir>/own-harness/extensions/<id>/<fingerprint>`). Never inside
+    /// either extension root.
     pub cache: PathBuf,
     /// The configuration directory (`credentials.json`, sessions, …).
     pub config: PathBuf,
@@ -42,8 +49,12 @@ pub const SYSTEM_EXTENSIONS_ENV: &str = "HARNESS_SYSTEM_EXTENSIONS";
 /// Contract source directory override.
 pub const SDK_DIR_ENV: &str = "HARNESS_SDK_DIR";
 
-/// Where the distribution package installs.
-pub const SYSTEM_PREFIX: &str = "/usr/share/own-harness";
+/// Where the distribution package installs its bundled extension packages.
+pub const SYSTEM_EXTENSIONS: &str = "/usr/lib/own-harness/extensions";
+
+/// Where the distribution package installs the contract and the protocol an
+/// extension compiles against.
+pub const SYSTEM_SDK: &str = "/usr/share/own-harness/sdk";
 
 impl Roots {
     /// Resolves the layout from the environment and the defaults.
@@ -52,17 +63,17 @@ impl Roots {
     /// environment file may have redirected it): one caller, one answer.
     #[must_use]
     pub fn resolve(config: PathBuf) -> Self {
-        let system_prefix = std::env::var_os(SYSTEM_EXTENSIONS_ENV)
+        let system = std::env::var_os(SYSTEM_EXTENSIONS_ENV)
             .filter(|value| !value.is_empty())
-            .map_or_else(|| PathBuf::from(SYSTEM_PREFIX), PathBuf::from);
+            .map_or_else(|| PathBuf::from(SYSTEM_EXTENSIONS), PathBuf::from);
         let cache = std::env::var_os(CACHE_DIR_ENV)
             .filter(|value| !value.is_empty())
             .map_or_else(default_cache_dir, PathBuf::from);
         let sdk = std::env::var_os(SDK_DIR_ENV)
             .filter(|value| !value.is_empty())
-            .map_or_else(|| system_prefix.join("sdk"), PathBuf::from);
+            .map_or_else(|| PathBuf::from(SYSTEM_SDK), PathBuf::from);
         Self {
-            system: system_prefix.join("extensions"),
+            system,
             user: config.join("extensions"),
             extra: Vec::new(),
             cache,
@@ -79,17 +90,18 @@ impl Roots {
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+    let base = if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
         && !dir.is_empty()
     {
-        return PathBuf::from(dir).join("own-harness");
-    }
-    if let Some(home) = std::env::var_os("HOME")
+        PathBuf::from(dir)
+    } else if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".cache").join("own-harness");
-    }
-    PathBuf::from("cache").join("own-harness")
+        PathBuf::from(home).join(".cache")
+    } else {
+        PathBuf::from("cache")
+    };
+    base.join("own-harness").join("extensions")
 }
 
 /// How much a diagnostic matters.
@@ -308,6 +320,19 @@ fn collect(
 }
 
 impl ManifestError {
+    /// The reason on its own.
+    ///
+    /// [`Diagnostic`] prints the path itself, so the message it carries must not
+    /// repeat it.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Unreadable { message, .. }
+            | Self::Malformed { message, .. }
+            | Self::Invalid { message, .. } => message,
+        }
+    }
+
     fn into_diagnostic(self, source: Source) -> Diagnostic {
         let path = match &self {
             Self::Unreadable { path, .. }
@@ -318,7 +343,7 @@ impl ManifestError {
             severity: Severity::Error,
             source: Some(source),
             path,
-            message: self.to_string(),
+            message: self.reason().to_string(),
         }
     }
 }
@@ -455,12 +480,24 @@ mod tests {
         let config = scratch("layout").join("cfg");
         let roots = Roots::resolve(config.clone());
         assert_eq!(roots.user, config.join("extensions"));
+        assert_eq!(roots.system, PathBuf::from(SYSTEM_EXTENSIONS));
+        assert_eq!(roots.sdk, PathBuf::from(SYSTEM_SDK));
         assert!(roots.build_dir("x", "abc").starts_with(&roots.cache));
         assert_eq!(
             roots.build_dir("x", "abc"),
             roots.cache.join("x").join("abc")
         );
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_cache_is_a_subdirectory_of_the_cache_home() {
+        let cache = default_cache_dir();
+        assert!(
+            cache.ends_with("own-harness/extensions"),
+            "the build cache is <cache home>/own-harness/extensions, got {}",
+            cache.display()
+        );
     }
 
     fn snapshot(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {

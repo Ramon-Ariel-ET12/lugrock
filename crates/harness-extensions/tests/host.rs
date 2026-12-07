@@ -14,6 +14,7 @@ use harness_api::{
     ExtensionRegistrar, Frontend, HarnessError, HarnessExtension, InteractionAnswer,
     InteractionKind, InteractionOutcome, InteractionRequest, Provider, ProviderId,
 };
+use harness_extensions::Permission;
 use harness_extensions::host::{HostError, ProcessExtension};
 use tokio_util::sync::CancellationToken;
 
@@ -77,8 +78,16 @@ impl Registrar {
     }
 }
 
+fn permissions() -> Vec<Permission> {
+    vec![
+        Permission::Network,
+        Permission::Credentials,
+        Permission::Interactions,
+    ]
+}
+
 async fn started(binary: &Path, id: &str) -> ProcessExtension {
-    ProcessExtension::start(binary, id, ExtensionConfig::default(), None)
+    ProcessExtension::start(binary, id, ExtensionConfig::default(), None, permissions())
         .await
         .expect("the extension starts")
 }
@@ -214,10 +223,15 @@ async fn a_package_built_against_another_contract_is_refused_with_both_versions(
     let Some(wrapper) = build_variant("--api-version") else {
         return;
     };
-    let error =
-        ProcessExtension::start(&wrapper, "echo-provider", ExtensionConfig::default(), None)
-            .await
-            .unwrap_err();
+    let error = ProcessExtension::start(
+        &wrapper,
+        "echo-provider",
+        ExtensionConfig::default(),
+        None,
+        permissions(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, HostError::Incompatible { .. }), "{error}");
     let text = error.to_string();
     assert!(text.contains("`99`"), "{text}");
@@ -229,10 +243,15 @@ async fn a_package_that_exits_before_introducing_itself_is_refused() {
     let Some(wrapper) = build_variant("--exit") else {
         return;
     };
-    let error =
-        ProcessExtension::start(&wrapper, "echo-provider", ExtensionConfig::default(), None)
-            .await
-            .unwrap_err();
+    let error = ProcessExtension::start(
+        &wrapper,
+        "echo-provider",
+        ExtensionConfig::default(),
+        None,
+        permissions(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, HostError::Handshake { .. }), "{error}");
     assert!(
         error.to_string().contains("without saying anything"),
@@ -243,13 +262,67 @@ async fn a_package_that_exits_before_introducing_itself_is_refused() {
 #[tokio::test]
 async fn a_package_that_announces_another_id_is_refused() {
     let Some(binary) = fixture() else { return };
-    let error = ProcessExtension::start(&binary, "somebody-else", ExtensionConfig::default(), None)
-        .await
-        .unwrap_err();
+    let error = ProcessExtension::start(
+        &binary,
+        "somebody-else",
+        ExtensionConfig::default(),
+        None,
+        permissions(),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, HostError::Handshake { .. }), "{error}");
     assert!(
         error.to_string().contains("somebody-else"),
         "the message names the directory: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_process_that_dies_mid_stream_owes_the_caller_a_terminal_error() {
+    let Some(wrapper) = build_variant("--die-mid-stream") else {
+        return;
+    };
+    let provider = registered(&wrapper).await;
+    let model = provider
+        .discover_models(CancellationToken::new())
+        .await
+        .expect("a catalog")
+        .remove(0);
+    let request = harness_api::CompletionRequest {
+        model,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        thinking_level: harness_api::ThinkingLevel::Off,
+        max_output_tokens: None,
+        session_id: None,
+    };
+    let mut stream = provider
+        .stream(request, CancellationToken::new())
+        .await
+        .expect("the stream starts");
+    let mut saw_start = false;
+    let mut terminal = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            harness_api::ProviderEvent::Start { .. } => saw_start = true,
+            harness_api::ProviderEvent::Error { message } => {
+                terminal = Some(message.error_message.clone());
+                break;
+            }
+            harness_api::ProviderEvent::Done { .. } => {
+                panic!("the process died before the stream ended");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_start, "the first frame arrived before the process died");
+    let message = terminal.expect("a stream that stops without a terminal event gets one");
+    assert!(
+        message
+            .as_ref()
+            .is_some_and(|message| message.contains("ended mid-stream")),
+        "the error says the process ended: {message:?}"
     );
 }
 
@@ -259,5 +332,67 @@ async fn shutdown_stops_the_process() {
     let extension = started(&binary, "echo-provider").await;
     extension.shutdown().await.unwrap();
     // A second shutdown is harmless: the child is already gone.
+    extension.shutdown().await.unwrap();
+    assert!(!extension.is_running().await);
+}
+
+#[tokio::test]
+async fn a_reload_starts_a_fresh_process_that_serves() {
+    let Some(binary) = fixture() else { return };
+    let extension = started(&binary, "echo-provider").await;
+    let registrar = Arc::new(Registrar::default());
+    let context = ExtensionContext::new(
+        "echo-provider",
+        ExtensionConfig::default(),
+        CancellationToken::new(),
+        registrar.clone(),
+    );
+    extension
+        .initialize(&context)
+        .await
+        .expect("first initialize");
+    extension.shutdown().await.unwrap();
+    assert!(!extension.is_running().await, "shutdown ended the process");
+
+    // `/reload` is shutdown followed by initialize on the same object.
+    extension
+        .initialize(&context)
+        .await
+        .expect("second initialize");
+    assert!(extension.is_running().await);
+    let models = registrar
+        .provider()
+        .discover_models(CancellationToken::new())
+        .await
+        .expect("the restarted process answers");
+    assert_eq!(models.len(), 1);
+    extension.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_rebuild_restarts_the_previous_binary() {
+    let Some(binary) = fixture() else { return };
+    let extension = started(&binary, "echo-provider")
+        .await
+        .with_refresh(|| Err("the rebuild failed".to_string()));
+    let registrar = Arc::new(Registrar::default());
+    let context = ExtensionContext::new(
+        "echo-provider",
+        ExtensionConfig::default(),
+        CancellationToken::new(),
+        registrar.clone(),
+    );
+    extension
+        .initialize(&context)
+        .await
+        .expect("first initialize");
+    extension.shutdown().await.unwrap();
+    // The source plan fails, but the binary that already worked is still there:
+    // a broken rebuild must not take the provider away.
+    extension
+        .initialize(&context)
+        .await
+        .expect("the previous build is reused");
+    assert!(extension.is_running().await);
     extension.shutdown().await.unwrap();
 }

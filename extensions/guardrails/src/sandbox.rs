@@ -24,8 +24,13 @@ use harness_api::{ExecutionContext, SandboxSpec};
 
 use crate::config::{SandboxMode, SandboxSettings};
 
-/// Name of the launcher binary, installed beside the harness.
+/// Name of the launcher binary, installed beside the harness or in its
+/// directory under `/usr/lib`.
 pub const LAUNCHER: &str = "own-harness-sandbox";
+
+/// Where the distribution package installs the launcher: a helper the runtime
+/// spawns, not a command a user runs.
+pub const LAUNCHER_DIR: &str = "/usr/lib/own-harness";
 
 /// How the boundary was resolved at load time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,16 +175,23 @@ fn write_roots(context: &ExecutionContext, extra: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
-/// The launcher shipped beside the running binary.
+/// The launcher shipped beside the running binary, or installed as a helper
+/// under [`LAUNCHER_DIR`].
 #[must_use]
 pub fn default_launcher() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("HARNESS_SANDBOX_BIN") {
         return Some(PathBuf::from(explicit));
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidate = dir.join(LAUNCHER);
-    candidate.exists().then_some(candidate)
+    if let Some(exe) = std::env::current_exe().ok()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(LAUNCHER);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    let installed = Path::new(LAUNCHER_DIR).join(LAUNCHER);
+    installed.exists().then(|| installed.clone())
 }
 
 #[cfg(unix)]
