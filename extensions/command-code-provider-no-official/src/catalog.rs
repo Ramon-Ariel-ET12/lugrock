@@ -1,17 +1,19 @@
-//! Model catalog: fetching, tolerant parsing, route resolution and the
-//! free-model classification the cost-safety rules depend on.
+//! The catalog half of the Command Code provider: the vendor's response shape,
+//! route resolution and the free-model classification.
 //!
-//! The live `GET /provider/v1/models` endpoint currently returns `id`, `name`,
-//! `context_length`, `supported_endpoints`, `created` and `owned_by`. The other
-//! fields read here are optional and documented by the official provider
-//! reference as future metadata; the parser prefers them the moment the API
-//! sends them, and never invents a value for an absent field.
+//! The engine owns the request, caching, freshness and errors; this module only
+//! normalizes `GET /provider/v1/models` into the canonical model descriptor.
+//! The live endpoint currently returns `id`, `name`, `context_length`,
+//! `supported_endpoints`, `created` and `owned_by`. The other fields read here
+//! are optional and documented as future metadata: the parser prefers them the
+//! moment the API sends them, and never invents a value for an absent field.
 
 use std::collections::{BTreeMap, HashSet};
 
+use harness_sdk::provider::generic::{CatalogEnvelope, CatalogParser};
 use harness_sdk::{
     ApiFormat, CostClass, Modality, ModelCapabilities, ModelId, ModelInfo, ModelPricing,
-    ProviderId, Support,
+    ProviderError, ProviderId, Support,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,9 +22,6 @@ use crate::config::{PROVIDER_ID, PROVIDER_NAME};
 
 /// Fallback context window when the catalog omits one.
 pub const FALLBACK_CONTEXT_WINDOW: u64 = 131_072;
-
-/// Fallback output cap for the Anthropic route, which requires `max_tokens`.
-pub const FALLBACK_MAX_OUTPUT_TOKENS: u64 = 8_192;
 
 /// One entry of `GET /provider/v1/models`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -187,28 +186,6 @@ impl Route {
     }
 }
 
-/// A catalog entry with its resolved route.
-#[derive(Debug, Clone)]
-pub struct CatalogModel {
-    /// Model metadata handed to the harness.
-    pub info: ModelInfo,
-    /// Route the extension prefers for this model.
-    pub route: Route,
-    /// Every endpoint the catalog advertises, including ones this version does
-    /// not speak.
-    pub endpoints: Vec<String>,
-}
-
-impl CatalogModel {
-    /// True when the catalog says `route` serves this model.
-    #[must_use]
-    pub fn serves(&self, route: Route) -> bool {
-        self.endpoints
-            .iter()
-            .any(|endpoint| endpoint == route.catalog_path())
-    }
-}
-
 /// Resolves the preferred route of a model from its advertised endpoints.
 ///
 /// The rules follow the documented route table and the official provider
@@ -337,11 +314,7 @@ fn modalities(list: Option<&Vec<String>>) -> Option<Vec<Modality>> {
 ///
 /// Returns `None` when the catalog advertises no route the extension speaks.
 #[must_use]
-pub fn to_catalog_model(
-    item: &RawModel,
-    api_base: &str,
-    anthropic_base: &str,
-) -> Option<CatalogModel> {
+pub fn to_model_info(item: &RawModel, api_base: &str, anthropic_base: &str) -> Option<ModelInfo> {
     if item.id.trim().is_empty() {
         return None;
     }
@@ -370,7 +343,7 @@ pub fn to_catalog_model(
         } else {
             reasoning
         },
-        reasoning_levels: reasoning_levels.clone(),
+        reasoning_levels,
         prompt_caching: Support::reported(item.prompt_caching),
         vision,
         extra: BTreeMap::new(),
@@ -397,7 +370,7 @@ pub fn to_catalog_model(
     } else {
         anthropic_base.to_string()
     };
-    let info = ModelInfo {
+    Some(ModelInfo {
         id: ModelId::new(PROVIDER_ID, item.id.clone()),
         display_name: item.name.clone().unwrap_or_else(|| item.id.clone()),
         api_format: route.api_format(),
@@ -416,21 +389,46 @@ pub fn to_catalog_model(
         capabilities,
         supported_protocols: supported_protocols(&endpoints),
         provider_metadata,
-    };
-    Some(CatalogModel {
-        info,
-        route,
-        endpoints,
     })
 }
 
-/// Provider metadata shared by every path.
-#[must_use]
-pub fn provider_metadata(version: &str) -> harness_sdk::ProviderMetadata {
-    harness_sdk::ProviderMetadata {
-        id: ProviderId::new(PROVIDER_ID),
-        display_name: PROVIDER_NAME.to_string(),
-        version: version.to_string(),
+/// The Command Code catalog normalizer.
+pub struct CommandCodeCatalog {
+    /// OpenAI-shaped base URL, recorded on the model for diagnostics.
+    pub openai_base: String,
+    /// Anthropic-shaped base URL, recorded on the model for diagnostics.
+    pub anthropic_base: String,
+}
+
+impl CommandCodeCatalog {
+    /// A parser for the configured bases.
+    #[must_use]
+    pub fn new(openai_base: impl Into<String>, anthropic_base: impl Into<String>) -> Self {
+        Self {
+            openai_base: openai_base.into(),
+            anthropic_base: anthropic_base.into(),
+        }
+    }
+}
+
+impl CatalogParser for CommandCodeCatalog {
+    fn parse(&self, body: &str) -> Result<Vec<ModelInfo>, ProviderError> {
+        let envelope: CatalogEnvelope<RawModel> = serde_json::from_str(body).map_err(|error| {
+            ProviderError::Protocol(format!(
+                "the Command Code catalog is not valid JSON: {error}"
+            ))
+        })?;
+        let raw = RawCatalog {
+            data: envelope.into_models(),
+        };
+        let parsed = parse_catalog(&raw, &self.openai_base, &self.anthropic_base);
+        log_parse(&parsed);
+        if parsed.models.is_empty() {
+            return Err(ProviderError::Protocol(
+                "the Command Code catalog returned no model with a supported endpoint".to_string(),
+            ));
+        }
+        Ok(parsed.models)
     }
 }
 
@@ -438,7 +436,7 @@ pub fn provider_metadata(version: &str) -> harness_sdk::ProviderMetadata {
 #[derive(Debug, Clone, Default)]
 pub struct ParsedCatalog {
     /// Routable models, in catalog order, first occurrence of an id kept.
-    pub models: Vec<CatalogModel>,
+    pub models: Vec<ModelInfo>,
     /// Model ids without a route the extension speaks.
     pub skipped: Vec<String>,
     /// Duplicate ids that were ignored.
@@ -451,9 +449,9 @@ pub fn parse_catalog(body: &RawCatalog, api_base: &str, anthropic_base: &str) ->
     let mut parsed = ParsedCatalog::default();
     let mut seen = HashSet::new();
     for item in &body.data {
-        match to_catalog_model(item, api_base, anthropic_base) {
+        match to_model_info(item, api_base, anthropic_base) {
             Some(model) => {
-                if seen.insert(model.info.id.model.clone()) {
+                if seen.insert(model.id.model.clone()) {
                     parsed.models.push(model);
                 } else {
                     parsed.duplicates.push(item.id.clone());
@@ -465,19 +463,29 @@ pub fn parse_catalog(body: &RawCatalog, api_base: &str, anthropic_base: &str) ->
     parsed
 }
 
-/// Model ids of every entry the provider verified as free.
-#[must_use]
-pub fn verified_free(model: &ModelInfo) -> bool {
-    model.cost_class == CostClass::VerifiedFree
+fn log_parse(parsed: &ParsedCatalog) {
+    if !parsed.skipped.is_empty() {
+        tracing::debug!(
+            skipped = %parsed.skipped.join(", "),
+            "models without a supported endpoint were ignored"
+        );
+    }
+    if !parsed.duplicates.is_empty() {
+        tracing::warn!(
+            duplicates = %parsed.duplicates.join(", "),
+            "the catalog repeated a model id; the first entry was kept"
+        );
+    }
 }
 
-/// Catalog indexed by model id, for request-time validation.
+/// Provider metadata shared by every path.
 #[must_use]
-pub fn index(models: &[CatalogModel]) -> BTreeMap<String, CatalogModel> {
-    models
-        .iter()
-        .map(|model| (model.info.id.model.clone(), model.clone()))
-        .collect()
+pub fn provider_metadata(version: &str) -> harness_sdk::ProviderMetadata {
+    harness_sdk::ProviderMetadata {
+        id: ProviderId::new(PROVIDER_ID),
+        display_name: PROVIDER_NAME.to_string(),
+        version: version.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -493,8 +501,8 @@ mod tests {
         }
     }
 
-    fn convert(item: &RawModel) -> Option<CatalogModel> {
-        to_catalog_model(
+    fn convert(item: &RawModel) -> Option<ModelInfo> {
+        to_model_info(
             item,
             "https://api.example/provider/v1",
             "https://api.example/provider",
@@ -551,11 +559,11 @@ mod tests {
     #[test]
     fn absent_capabilities_are_unknown_not_supported() {
         let model = convert(&raw("vendor/x", &["/chat/completions"])).expect("routable");
-        assert_eq!(model.info.capabilities.reasoning, Support::Unknown);
-        assert_eq!(model.info.capabilities.tool_calls, Support::Unknown);
-        assert_eq!(model.info.capabilities.vision, Support::Unknown);
-        assert_eq!(model.info.supported_modalities, vec![Modality::Text]);
-        assert!(!model.info.supports_reasoning);
+        assert_eq!(model.capabilities.reasoning, Support::Unknown);
+        assert_eq!(model.capabilities.tool_calls, Support::Unknown);
+        assert_eq!(model.capabilities.vision, Support::Unknown);
+        assert_eq!(model.supported_modalities, vec![Modality::Text]);
+        assert!(!model.supports_reasoning);
     }
 
     #[test]
@@ -594,37 +602,34 @@ mod tests {
             ..RawModel::default()
         };
         let model = convert(&item).expect("routable");
-        assert_eq!(model.route, Route::ChatCompletions);
-        assert_eq!(model.info.description.as_deref(), Some("does things"));
-        assert_eq!(model.info.family.as_deref(), Some("vendor"));
-        assert_eq!(model.info.version.as_deref(), Some("1.2.3"));
-        assert_eq!(model.info.max_input_tokens, Some(400_000));
-        assert_eq!(model.info.max_output_tokens, Some(64_000));
-        assert_eq!(model.info.capabilities.reasoning, Support::Supported);
+        assert_eq!(model.api_format, ApiFormat::OpenAiChatCompletions);
+        assert_eq!(model.description.as_deref(), Some("does things"));
+        assert_eq!(model.family.as_deref(), Some("vendor"));
+        assert_eq!(model.version.as_deref(), Some("1.2.3"));
+        assert_eq!(model.max_input_tokens, Some(400_000));
+        assert_eq!(model.max_output_tokens, Some(64_000));
+        assert_eq!(model.capabilities.reasoning, Support::Supported);
         assert_eq!(
-            model.info.capabilities.reasoning_levels,
+            model.capabilities.reasoning_levels,
             vec!["low".to_string(), "high".to_string()]
         );
-        assert_eq!(model.info.capabilities.tool_calls, Support::Supported);
+        assert_eq!(model.capabilities.tool_calls, Support::Supported);
+        assert_eq!(model.capabilities.parallel_tool_calls, Support::Unsupported);
+        assert_eq!(model.capabilities.vision, Support::Supported);
         assert_eq!(
-            model.info.capabilities.parallel_tool_calls,
-            Support::Unsupported
-        );
-        assert_eq!(model.info.capabilities.vision, Support::Supported);
-        assert_eq!(
-            model.info.supported_modalities,
+            model.supported_modalities,
             vec![Modality::Text, Modality::Image, Modality::Audio]
         );
-        assert_eq!(model.info.supported_output_modalities, vec![Modality::Text]);
+        assert_eq!(model.supported_output_modalities, vec![Modality::Text]);
         assert_eq!(
-            model.info.supported_protocols,
+            model.supported_protocols,
             vec![ApiFormat::OpenAiChatCompletions, ApiFormat::OpenAiResponses]
         );
-        let pricing = model.info.pricing.expect("priced");
+        let pricing = model.pricing.expect("priced");
         assert_eq!(pricing.currency, "USD");
         assert_eq!(pricing.input, Some(1.0));
         assert_eq!(pricing.cache_write, None, "unpublished is not zero");
-        let metadata = model.info.provider_metadata.expect("metadata");
+        let metadata = model.provider_metadata.expect("metadata");
         assert_eq!(metadata["created"], 42);
         assert_eq!(metadata["brand_new"]["x"], 1);
     }
@@ -641,8 +646,8 @@ mod tests {
             ..RawModel::default()
         };
         let model = convert(&item).expect("routable");
-        assert_eq!(model.info.cost_class, CostClass::Priced);
-        let pricing = model.info.pricing.expect("priced");
+        assert_eq!(model.cost_class, CostClass::Priced);
+        let pricing = model.pricing.expect("priced");
         assert_eq!(pricing.input, Some(0.5));
         assert_eq!(pricing.output, None);
     }
@@ -689,7 +694,7 @@ mod tests {
         };
         let parsed = parse_catalog(&body, "https://openai", "https://anthropic");
         assert_eq!(parsed.models.len(), 1);
-        assert_eq!(parsed.models[0].info.id.model, "a");
+        assert_eq!(parsed.models[0].id.model, "a");
         assert_eq!(parsed.duplicates, vec!["a".to_string()]);
         assert_eq!(parsed.skipped, vec!["b".to_string(), String::new()]);
     }
@@ -698,12 +703,34 @@ mod tests {
     fn unknown_endpoints_are_kept_in_metadata_but_not_routed() {
         let item = raw("vendor/x", &["/chat/completions", "/future"]);
         let model = convert(&item).expect("routable");
-        assert_eq!(model.endpoints, vec!["/chat/completions", "/future"]);
         assert_eq!(
-            model.info.supported_protocols,
+            model.supported_protocols,
             vec![ApiFormat::OpenAiChatCompletions]
         );
-        let metadata = model.info.provider_metadata.expect("metadata");
+        let metadata = model.provider_metadata.expect("metadata");
         assert_eq!(metadata["supported_endpoints"][1], "/future");
+    }
+
+    #[test]
+    fn the_parser_accepts_a_bare_array_or_an_envelope() {
+        let parser = CommandCodeCatalog::new("https://openai", "https://anthropic");
+        let bare = r#"[{"id":"x:free","supported_endpoints":["/chat/completions"]}]"#;
+        let enveloped = r#"{"data":[{"id":"y:free","supported_endpoints":["/responses"]}]}"#;
+        assert_eq!(parser.parse(bare).expect("bare").len(), 1);
+        assert_eq!(parser.parse(enveloped).expect("envelope").len(), 1);
+    }
+
+    #[test]
+    fn an_unroutable_catalog_is_a_protocol_error() {
+        let parser = CommandCodeCatalog::new("https://openai", "https://anthropic");
+        let body = r#"{"data":[{"id":"x","supported_endpoints":[]}]}"#;
+        assert!(matches!(
+            parser.parse(body),
+            Err(ProviderError::Protocol(_))
+        ));
+        assert!(matches!(
+            parser.parse("not json"),
+            Err(ProviderError::Protocol(_))
+        ));
     }
 }

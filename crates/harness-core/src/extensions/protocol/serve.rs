@@ -348,6 +348,7 @@ fn state_of(provider: &Arc<dyn Provider>) -> crate::extensions::protocol::frame:
     crate::extensions::protocol::frame::ProviderState {
         readiness: provider.readiness(),
         default_model: provider.default_model(),
+        selection: provider.selection_policy(),
         auth_methods: describe_methods(provider),
         credits_capability: provider.credits_capability(),
     }

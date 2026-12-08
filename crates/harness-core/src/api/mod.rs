@@ -89,8 +89,8 @@ pub use self::policy::{
     SandboxSpec, ToolPolicy, ToolRequest,
 };
 pub use self::provider::{
-    CompletionRequest, CreditsCapability, Provider, ProviderError, ProviderEvent, ProviderMetadata,
-    ProviderStream,
+    CompletionRequest, CreditsCapability, ModelSelection, Provider, ProviderError, ProviderEvent,
+    ProviderMetadata, ProviderStream,
 };
 pub use self::session::{
     ActiveSession, MAX_TITLE_CHARS, SESSION_META_VERSION, SessionMeta, SessionSummary, clamp_title,

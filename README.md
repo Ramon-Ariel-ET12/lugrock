@@ -480,7 +480,7 @@ For development in a checkout:
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 971 tests, no API key needed
+cargo test --workspace           # 978 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -517,9 +517,10 @@ and it could redirect the config directory, the sandbox launcher or the shell.
 Load another file on purpose with `--dotenv PATH`, or read none with
 `--no-dotenv`.
 
-The browser method runs the vendor CLI's own sign-in (`cmd login`) and reads the
-key it leaves in `~/.commandcode/auth.json`; if the CLI is not installed the
-interface says so and the pasted key still works. A key already sitting in that
+The external CLI method runs the vendor CLI's own sign-in (`cmd login`) and reads
+the key it leaves in `~/.commandcode/auth.json`; it is an `External` flow, not a
+browser callback this process receives. If the CLI is not installed the interface
+says so and the pasted key still works. A key already sitting in that
 file is used at startup, so a machine where the CLI is logged in needs no login
 here at all.
 
@@ -559,13 +560,18 @@ silently.
   Extensions can be **reloaded** (`/reload` in the TUI): the lifecycle re-runs,
   catalogs are re-fetched, capabilities are re-registered, and the model is
   re-resolved from the fresh catalog.
-* **Command Code provider** — live catalog discovery (no hardcoded models),
-  route selection per advertised endpoint for all three wire formats
-  (`/chat/completions`, `/responses`, `/messages`), real SSE streaming with
-  reasoning, tool calls, usage, errors and cancellation, a classified error
-  table (401/403/400/413/422/429/502/503), bounded retries for transient
-  failures, the documented 32 MiB body limit, ZDR (including the 422), live
-  catalog refresh, and free-model cost safety.
+* **Generic provider execution** — a standard provider declares a
+  `ProviderProfile` (endpoints, auth, catalog parser, cost and selection
+  policies) and the engine runs HTTP, SSE, retry, cancellation, credential
+  injection, the three protocol encoders/decoders, the catalog lifecycle and
+  the request-time cost check. A genuinely different wire can implement
+  `Provider` directly.
+* **Command Code provider** — a profile-driven integration: live catalog
+  discovery (no hardcoded models), route selection per advertised endpoint for
+  all three wire formats (`/chat/completions`, `/responses`, `/messages`), the
+  documented 32 MiB body limit, ZDR (including the 422), free-model cost safety,
+  and the external CLI sign-in. Streaming, retries, errors, credentials and the
+  catalog lifecycle come from the engine's generic pipeline.
 * **Provider-agnostic model catalog** — every provider publishes a normalized
   `ModelInfo` (identity, limits, input/output modalities, tri-state capabilities,
   protocols, optional pricing with currency/units, provider-specific metadata).
@@ -726,8 +732,9 @@ registered.
 crates/harness-core/                       the engine: contract, agent loop, providers,
                                            tools, sessions, commands, extension host
 crates/harness-sdk/                        extension development kit: contract facade,
-                                           provider protocols and transport
-extensions/command-code-provider-no-official/   provider extension: vendor facts, catalog, routes, auth
+                                           generic provider, protocols and transport
+extensions/command-code-provider-no-official/   provider extension: catalog parser, profile,
+                                           external CLI auth, vendor policies
 extensions/guardrails/                     security extension (policy, `bash` tool, modes, analyzer, sandbox)
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary

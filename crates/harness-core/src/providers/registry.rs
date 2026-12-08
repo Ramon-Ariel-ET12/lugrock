@@ -162,26 +162,34 @@ impl ProviderRegistry {
     }
 
     /// Provider-chosen default model, first registration wins.
+    ///
+    /// The catalog is loaded first, so a provider that derives its choice from
+    /// the models it just published (the verified-free rule) sees them. The
+    /// fallback to the first model honours [`Provider::is_auto_selectable`], so
+    /// an unattended selection cannot spend money a provider refused to spend.
     pub async fn default_model(&self) -> Option<ModelInfo> {
         let providers = self.lock().iter().cloned().collect::<Vec<_>>();
         for provider in providers {
-            if let Some(preferred) = provider.provider().default_model() {
-                if let Some(model) = provider
-                    .models()
-                    .await
-                    .into_iter()
-                    .find(|model| model.id == preferred)
-                {
-                    return Some(model);
-                }
+            let provider_impl = provider.provider();
+            let models = provider.models().await;
+            if let Some(preferred) = provider_impl.default_model()
+                && let Some(model) = models
+                    .iter()
+                    .find(|model| model.id == preferred && provider_impl.is_auto_selectable(model))
+            {
+                return Some(model.clone());
+            }
+            if let Some(first) = models
+                .iter()
+                .find(|model| provider_impl.is_auto_selectable(model))
+            {
+                return Some(first.clone());
+            }
+            if provider_impl.default_model().is_some() {
                 tracing::warn!(
                     provider = %provider.metadata().id,
-                    model = %preferred,
-                    "provider default model is not in its catalog; ignoring"
+                    "provider default model is not selectable; ignoring"
                 );
-            }
-            if let Some(first) = provider.models().await.first() {
-                return Some(first.clone());
             }
         }
         None

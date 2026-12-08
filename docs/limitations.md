@@ -225,7 +225,7 @@ their own limits are in [sessions.md](sessions.md),
 |---|---|---|---|
 | Prompt completion | `await agent.prompt()` resolves after the run | `prompt()` returns a `RunId` immediately; completion via `agent_end`/`wait_for_idle()` | a frontend event loop must stay responsive while streaming |
 | Unreported usage fields | `cacheWrite`/`reasoning` are numbers, `0` when absent; `cost` is always a number | `Option<u64>` / `Option<Cost>` | "never represent unavailable pricing as zero" (brief §13); a `0` cache-write or cost would be a fabrication |
-| Provider dispatch | `pi-ai` keys adapters by `api` and owns the encoders | the provider extension owns its protocols; `ApiFormat` is metadata only | keeps HTTP and serialization out of the core |
+| Provider dispatch | `pi-ai` keys adapters by `api` and owns the encoders | the core owns the adapters and a `GenericProvider`; a standard extension declares a profile, a nonstandard one implements `Provider` | vendor facts stay out of the engine, and generic HTTP/serialization stay out of extensions |
 | Block events | nine variants (`text_start`, `thinking_delta`, `toolcall_end`, …) | six variants with a `BlockKind` | identical observable behaviour, less matching code |
 | `convertToLlm` | converts custom `AgentMessage` roles | not implemented | the transcript is always LLM-shaped; there are no custom roles |
 | `transformContext` | used for pruning/compaction | not implemented | compaction is out of scope |

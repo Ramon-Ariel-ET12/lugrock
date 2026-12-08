@@ -77,6 +77,36 @@ shows the failure and its message.
 
 ## 3. Providers
 
+A standard provider does not implement this trait. It builds a
+`ProviderProfile` and lets the engine's `GenericProvider` run the pipeline:
+
+```rust
+use harness_sdk::provider::generic::{
+    AuthSpec, CatalogSpec, CostPolicy, GenericProvider, ProviderProfile, RouteDefinition,
+    SelectionPolicy,
+};
+use harness_sdk::ApiFormat;
+
+let profile = ProviderProfile::new(metadata, CatalogSpec::new(url, parser))
+    .with_route(RouteDefinition::new(ApiFormat::OpenAiChatCompletions, chat_url))
+    .with_route(RouteDefinition::new(ApiFormat::OpenAiResponses, responses_url))
+    .with_auth(
+        AuthSpec::bearer(["VENDOR_API_KEY"])
+            .with_pasted_key(PastedKey::new("Sign in with an API key")),
+    )
+    .with_cost(CostPolicy::strict().permissive(allow_paid))
+    .with_selection(
+        SelectionPolicy::verified_free_only()
+            .with_preferred("vendor/free-model")
+            .with_allow_paid(allow_paid),
+    );
+let provider = GenericProvider::new(profile);
+provider.preload().await?;                 // fetch + validate the pinned model
+context.register_provider(Arc::new(provider))?;
+```
+
+The trait remains the escape hatch for a genuinely different wire:
+
 ```rust
 #[async_trait]
 trait Provider: Send + Sync {
@@ -86,6 +116,7 @@ trait Provider: Send + Sync {
         self.discover_models(cancel).await
     }
     fn default_model(&self) -> Option<ModelId> { None }
+    fn selection_policy(&self) -> Option<ModelSelection> { None }
     async fn stream(&self, request: CompletionRequest, cancel: CancellationToken)
         -> Result<ProviderStream, ProviderError>;
     async fn account_credits(&self, cancel: CancellationToken) -> Option<AccountCredits> { None }
@@ -95,7 +126,6 @@ trait Provider: Send + Sync {
     fn auth_methods(&self) -> Vec<AuthMethod> { Vec::new() }
     fn set_credential(&self, credential: Credential) {}
     fn readiness(&self) -> Option<String> { None }
-    async fn verify_credential(&self, credential: &Credential) -> Result<(), String> { Ok(()) }
 }
 ```
 
@@ -123,24 +153,30 @@ Rules that matter:
   refresh's previous models and reports the error per provider.
 * Emit `Arc<AssistantMessage>` partials that reflect the message so far. The
   runtime forwards them; it never reconstructs provider output.
-* Model policy belongs here: `default_model()` is how a provider expresses "use
-  the verified-free model unless told otherwise".
+* Model policy is declared, not executed: `selection_policy()` says whether an
+  automatic choice must be verified free, and `default_model()` names the
+  preferred model. The registry applies the policy to the default and to its
+  first-model fallback; the same value travels over the process wire.
 
 ### Signing in
 
-A provider that needs an account declares `auth_methods()` and runs each flow
-itself. The runtime only routes the dialogs (`AuthInteraction::ask`), verifies
-what came back, stores it and refreshes the catalog — so a browser flow and a
-pasted token are one code path in the core and one shape in an interface.
+A standard provider declares its authentication in the profile: the environment
+variables, the header scheme and, optionally, a stock pasted-key method
+(`PastedKey`). The engine builds the dialog, reads the environment, injects the
+secret into every request and keeps the credential in place across `/login`.
 
-* `AuthMethodKind` is `ApiKey` (paste one value), `Browser` (approve in a
-  browser; the provider starts whatever it needs) or `External` (the user runs a
-  vendor command; the provider then finds the credential). An interface renders
-  three shapes, never one dialog per vendor.
-* The flow returns a `Credential`, whose `Debug` is redacted. `verify_credential`
-  runs before anything is stored, so a bad key is reported inside the flow.
-* `set_credential` is called at startup for a stored credential and again after a
-  login: a provider swaps its key in place instead of requiring a restart.
+* `AuthMethodKind` is `ApiKey` (paste one value), `Browser` (a callback this
+  process receives) or `External` (the user runs a vendor command and the
+  provider later finds the credential). An external CLI login is `External`, not
+  `Browser`; the Command Code flow is `cli` for exactly that reason.
+* The flow returns a `Credential`, whose `Debug` is redacted. `set_credential` is
+  called at startup for a stored credential and again after a login, so the key
+  swaps in place without a rebuild.
+* Do not add a preflight `verify_credential`: a public catalog does not prove a
+  key valid. Authentication errors from the real request are already typed as
+  `ProviderError::Auth`. A provider with a genuine validation endpoint may
+  override it, but a success there is only a hint — the first request is the
+  proof.
 * `readiness()` is how a provider says "registered, not usable yet". The
   interface shows it, and `/login` is the fix. Initializing without a credential
   must therefore **succeed** — an extension that fails to initialize has nothing
@@ -148,15 +184,19 @@ pasted token are one code path in the core and one shape in an interface.
 * Where the credential lives is the composition layer's business
   (`harness_sdk::CredentialStore`); a provider must not read or write the store's
   file. The Command Code extension additionally reads the vendor CLI's
-  `~/.commandcode/auth.json`, which is a vendor fact, not a store.
+  `~/.commandcode/auth.json`; that is an optional vendor-specific external
+  credential source, not an OAuth implementation and not a parallel store.
 
-The Command Code extension is a full worked example: it reuses the engine's three
-wire adapters through the SDK and keeps only its vendor facts
+The Command Code extension is a full worked example: `config.rs` reads the
+vendor's documented environment, `catalog.rs` parses the response into
+`ModelInfo`, `provider.rs` builds the profile plus the external CLI method and
+the ZDR classifier, and `lib.rs`/`main.rs` register or serve it
 (`extensions/command-code-provider-no-official/src`).
 
 ### What you do not have to write
 
-Two shared layers keep a provider to its own facts.
+The `GenericProvider` plus the shared transport/protocol layers keep a provider
+to its own facts.
 
 **The contract** — pure pieces over the contract types, re-exported at the SDK
 root:
@@ -228,30 +268,32 @@ Usage comes from `ChatUsage`/`ResponsesUsage`/`AnthropicUsage`, each with a
 `normalize`/`merge_into` that keeps an unreported field `None` rather than zero.
 
 The Command Code crate is the worked example: `catalog.rs` parses the vendor's
-catalog and picks a route, `config.rs` reads the key and the endpoints,
-`provider.rs` holds the vendor facts and dispatches to the engine's adapters, and
-`lib.rs`/`main.rs` register or serve it. The frame loop, the transport, the error
-table, the usage mapping and the three protocol vocabularies are not in the crate.
+catalog and picks a route, `config.rs` reads the documented environment,
+`provider.rs` declares the profile plus the external CLI method and the ZDR
+classifier, and `lib.rs`/`main.rs` register or serve it. The HTTP client, SSE
+loop, credential injection, request encoder, stream decoder, error table, usage
+mapping and catalog lifecycle are not in the crate.
 
 ### Adding a provider: what is left to write
 
 For a vendor that serves OpenAI Chat Completions, OpenAI Responses or Anthropic
-Messages, the engine already provides the transport (`open_sse_with`), the retry
-policy, the error table, the usage mapping, the stream frame (`wire::drive`) and
-the adapter for that wire format. A provider therefore writes:
+Messages, `GenericProvider` already owns the HTTP request, SSE, retry, retry
+after, cancellation during setup, credential injection, body limit, error table,
+usage mapping, stream frame (`wire::drive`) and the adapter for the wire format.
+A provider therefore declares:
 
-1. **Configuration** — the key's source, the base URLs, any header.
-2. **Catalog discovery** — the models endpoint, parsed into `ModelInfo`. Capability
-   metadata it does not publish stays `Support::Unknown`; a price it does not
-   publish is `pricing: None` and `CostClass::Unknown`.
-3. **Route selection** — which endpoint serves which model, from the catalog's
-   own `supported_endpoints`, never a hardcoded guess.
-4. **`Quirks`** — the handful of wire differences: where reasoning deltas live,
-   whether usage arrives without an opt-in flag, the default `max_tokens`, which
-   thinking shape the model takes.
-5. **Vendor policy** — a cost rule, a refusal code, a body limit. Each is stated
-   where it belongs and reaches the shared layer through a closure, so it cannot
-   widen the retry policy.
+1. **A catalog parser** — the models endpoint's own response shape, normalized
+   into `ModelInfo`. Capability metadata it does not publish stays
+   `Support::Unknown`; a price it does not publish is `pricing: None` and
+   `CostClass::Unknown`.
+2. **Endpoints** — one `RouteDefinition` per supported protocol, with the base
+   URL and any vendor header (`anthropic-version`, a ZDR flag).
+3. **Authentication** — the environment variables, the header scheme, the stock
+   pasted key and any genuinely provider-specific method (an external CLI).
+4. **Policies** — the cost opt-in and the automatic-selection rule, plus a
+   `ClassifyFn` for a status the vendor owns (the Command Code ZDR refusal).
+5. **Model naming** — the catalog's own `supported_endpoints` decide the
+   preferred `ApiFormat`; the engine checks compatibility and picks the route.
 
 The three adapters live in `crates/harness-core/src/providers/protocols/`
 (`chat.rs`, `responses.rs`, `messages.rs`); each owns its request body and event

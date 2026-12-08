@@ -83,6 +83,11 @@ pub struct ProviderState {
     pub readiness: Option<String>,
     /// The provider's own default model.
     pub default_model: Option<ModelId>,
+    /// How automatic model selection is restricted, when the provider sets a
+    /// rule. It travels with the state so a packaged provider is selected with
+    /// the same spending policy as a linked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::api::ModelSelection>,
     /// The ways a user can sign in.
     pub auth_methods: Vec<AuthMethodDescriptor>,
     /// Whether credits can ever be reported.
@@ -94,6 +99,7 @@ impl Default for ProviderState {
         Self {
             readiness: None,
             default_model: None,
+            selection: None,
             auth_methods: Vec::new(),
             credits_capability: CreditsCapability::Unavailable,
         }
@@ -519,6 +525,24 @@ mod tests {
         assert_eq!(json["op"], "refresh");
         let json = serde_json::to_value(Request::DefaultModel).unwrap();
         assert_eq!(json["op"], "default_model");
+    }
+
+    #[test]
+    fn a_selection_rule_crosses_with_the_provider_state() {
+        let state = ProviderState {
+            selection: Some(crate::api::ModelSelection::verified_free_only()),
+            ..ProviderState::default()
+        };
+        let json = serde_json::to_value(&state).expect("serializes");
+        assert_eq!(json["selection"]["require_verified_free"], true);
+        let back: ProviderState = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back.selection, state.selection);
+
+        // An older package that never heard of the field still registers.
+        let legacy = serde_json::json!({"readiness": null, "default_model": null,
+            "auth_methods": [], "credits_capability": "unavailable"});
+        let legacy: ProviderState = serde_json::from_value(legacy).expect("legacy parses");
+        assert!(legacy.selection.is_none());
     }
 
     #[test]

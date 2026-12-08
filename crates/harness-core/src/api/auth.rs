@@ -68,6 +68,7 @@ impl fmt::Display for AuthMethodKind {
 ///
 /// Defined as a struct of data plus one closure rather than a trait, because a
 /// method has no identity of its own: the provider id and the method id name it.
+#[derive(Clone)]
 pub struct AuthMethod {
     /// Stable id, unique within the provider (`"api-key"`, `"browser"`).
     pub id: String,

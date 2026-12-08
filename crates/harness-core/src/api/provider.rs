@@ -16,7 +16,7 @@ use crate::api::message::{AssistantMessage, Message};
 use crate::api::model::{ModelId, ModelInfo};
 use crate::api::thinking::ThinkingLevel;
 use crate::api::tools::ToolDeclaration;
-use crate::api::usage::AccountCredits;
+use crate::api::usage::{AccountCredits, CostClass};
 
 /// Static provider metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +234,56 @@ pub enum ProviderError {
     Other(String),
 }
 
+/// How a provider wants an unattended model choice restricted.
+///
+/// A provider that publishes no prices needs no rule. One that does can say that
+/// only a verified-free model may be chosen without the user's explicit opt-in;
+/// the runtime applies the same rule whether the provider is linked in or runs
+/// behind the process wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelection {
+    /// Only a model the catalog proves free may be chosen automatically.
+    #[serde(default)]
+    pub require_verified_free: bool,
+    /// The user opted in to paid or unknown models.
+    #[serde(default)]
+    pub allow_paid: bool,
+}
+
+impl Default for ModelSelection {
+    fn default() -> Self {
+        Self {
+            require_verified_free: false,
+            allow_paid: true,
+        }
+    }
+}
+
+impl ModelSelection {
+    /// No restriction: every model may be chosen automatically.
+    #[must_use]
+    pub fn any() -> Self {
+        Self::default()
+    }
+
+    /// A provider's rule that automatic choices must stay verified free.
+    #[must_use]
+    pub fn verified_free_only() -> Self {
+        Self {
+            require_verified_free: true,
+            allow_paid: false,
+        }
+    }
+
+    /// True when `model` may be chosen without the user pinning it.
+    #[must_use]
+    pub fn allows(&self, model: &ModelInfo) -> bool {
+        !self.require_verified_free
+            || self.allow_paid
+            || model.cost_class == CostClass::VerifiedFree
+    }
+}
+
 /// A model provider contributed by an extension.
 ///
 /// Implementations own their protocol details (endpoints, auth headers,
@@ -269,6 +319,27 @@ pub trait Provider: Send + Sync {
     /// Provider-selected default model, for example a model it verified as free.
     fn default_model(&self) -> Option<ModelId> {
         None
+    }
+
+    /// How the runtime must restrict an unattended model choice.
+    ///
+    /// `None` (the default) means every model may be chosen. A provider with a
+    /// spending rule returns its [`ModelSelection`], which the registry applies
+    /// before falling back to the first model. The process wire carries the same
+    /// value, so a packaged provider cannot be selected more loosely than a
+    /// linked one.
+    fn selection_policy(&self) -> Option<ModelSelection> {
+        None
+    }
+
+    /// Whether the runtime may choose `model` automatically when the user has
+    /// not pinned one.
+    ///
+    /// Derived from [`Provider::selection_policy`]; a provider overrides the
+    /// policy, not this predicate.
+    fn is_auto_selectable(&self, model: &ModelInfo) -> bool {
+        self.selection_policy()
+            .is_none_or(|policy| policy.allows(model))
     }
 
     /// Starts one streaming completion.

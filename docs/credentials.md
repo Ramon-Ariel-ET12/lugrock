@@ -57,8 +57,10 @@ layer, but it names no provider and no variable:
 3. It hands over: the provider runs the flow, asking for anything it needs
    through the interaction contract (`AuthInteraction::ask`), so the same
    dialogs — picker, text, confirm — serve every provider.
-4. The runtime calls `Provider::verify_credential()` **before** storing anything,
-   so a rejected key is reported inside the flow rather than on the next request.
+4. If the provider overrides `verify_credential()`, the runtime calls it before
+   storing anything. It is deliberately not required: a public catalog does not
+   prove a key valid, and a redundant preflight only delays the real answer. The
+   first request reports `ProviderError::Auth` with the provider's own message.
 5. It stores the `Credential`, calls `Provider::set_credential()` so the live
    provider uses it immediately, refreshes that provider's catalog, and picks a
    default model if none is selected yet.
@@ -71,13 +73,14 @@ field is rendered as `•` so a pasted key cannot be read off the screen.
 
 | Method | Kind | What happens |
 |---|---|---|
-| Sign in with a browser | `Browser` | Starts the vendor CLI's own login (`command-code login`, `cmd login`, `cmdc login`), which opens the browser and writes the key to `~/.commandcode/auth.json`; the flow waits up to two minutes for the file and then reports either the key or exactly what to install. |
-| Sign in with an API key | `ApiKey` | Asks for one concealed value — a key from the Studio, or the one `cmd login` stored — and verifies it against the catalog before saving. |
+| Sign in through the Command Code CLI | `External` | Starts the vendor CLI's own login (`command-code login`, `cmd login`, `cmdc login`), which opens the browser and writes the key to `~/.commandcode/auth.json`; the flow waits up to two minutes for the file and then reports either the key or exactly what to install. It is external, not a browser callback this process receives. |
+| Sign in with an API key | `ApiKey` | The engine's stock concealed-field flow: a key from the Studio, or the one `cmd login` stored. It is not preflighted against the public catalog; a rejected key is reported by the first request as a typed auth error. |
 
-The browser method delegates to the vendor CLI on purpose: Command Code's
+The external method delegates to the vendor CLI on purpose: Command Code's
 authorization endpoint is not public, so inventing one here would produce a flow
 that cannot work. When the CLI is absent, the method says so and the pasted key
-still works.
+still works. The CLI login is a provider-specific credential source; the engine
+still owns storing, adopting and injecting the result.
 
 ## What is stored
 
@@ -102,12 +105,16 @@ deletes the entry.
 
 See [`extensions.md`](extensions.md#signing-in). The short version:
 
-* `auth_methods()` — what the user can do, with the flow attached.
-* `verify_credential()` — refuse a bad credential before it is stored.
+* A `ProviderProfile` declares the environment variables, the header scheme and
+  the stock pasted-key method; the engine reads and injects the secret.
+* A provider-specific method (`AuthMethod`) is only for behaviour the stock flow
+  cannot express, such as an external CLI. Use `External` for it.
 * `set_credential()` — adopt it; startup calls this for a stored credential too.
 * `readiness()` — why the provider cannot serve yet, phrased for the status line.
 * Never read or write the store itself; where credentials live is the
   composition layer's decision.
+* Do not add a preflight unless the provider exposes a genuine validation
+  endpoint; report real request failures as `ProviderError::Auth`.
 
 ## Limits
 

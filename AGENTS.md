@@ -12,9 +12,10 @@ Two primary architectural crates, and no others:
   - `runtime/` — agent loop, harness facade, state, queues, interaction hub,
     context dump.
   - `providers/` — provider registry, catalog cache, credential routing, the
-    HTTP/SSE transport, and the reusable wire protocol adapters (Chat
-    Completions, Responses, Anthropic Messages) with their usage shapes and the
-    shared stream driver.
+    HTTP/SSE transport, the reusable wire protocol adapters (Chat Completions,
+    Responses, Anthropic Messages) with their usage shapes and the shared stream
+    driver, and `generic/` — the engine-owned `GenericProvider` that executes a
+    declarative provider profile.
   - `tools/`, `policies/`, `hooks/`, `events/`, `skills/`, `storage/` — the
     mandatory tool gateway, policy merge/ask flow, pipeline hooks, event bus,
     skill runtime and filesystem primitives.
@@ -29,11 +30,14 @@ Two primary architectural crates, and no others:
     provider host that reloads packages.
 - `crates/harness-sdk` — the extension development kit. Depends on the engine and
   re-exports the contract plus extension-facing modules: `provider` (including
-  `protocols` and `transport`), `tool`, `command`, `policy`, `hook`, `config`,
+  `generic`, `protocols` and `transport`), `tool`, `command`, `policy`, `hook`,
+  `config`,
   `context`, `logging`, `extension` (including the process `serve`).
-- `extensions/command-code-provider-no-official` — provider: vendor facts,
-  catalog schema, auth, cost safety; it reuses the engine's protocol adapters via
-  the SDK.
+- `extensions/command-code-provider-no-official` — provider: a
+  `ProviderProfile` (endpoints, catalog parser, auth, cost/selection policies)
+  plus the external CLI login and the gateway refusal status; the engine's
+  `GenericProvider` owns HTTP, SSE, credentials, protocols and the catalog
+  lifecycle.
 - `extensions/guardrails` — the mandatory tool-call policy and the `bash` tool
   it governs: modes, rules, Bash analysis, the sensitive floor, output
   redaction and the Landlock launcher. The component that decides whether a
@@ -67,6 +71,11 @@ install, inspect, then `/skills remove`.
 - New capabilities go through the extension contract (`register_provider`,
   `register_frontend`, `register_tool`, `register_policy`, `register_command`,
   `register_capability`), never by editing the loop.
+- A standard provider declares a `ProviderProfile`; it does not implement a
+  second HTTP client, SSE loop, credential store, protocol encoder or catalog
+  lifecycle. Implementing `Provider` directly is the escape hatch for a
+  genuinely different wire. Selection rules travel as `ModelSelection`, so a
+  packaged provider cannot be chosen more loosely than a linked one.
 - A command alias is a name on the same `CommandDescriptor`, never a second
   command object: `index_commands` and the registry map every alias to the one
   implementation. `/session` and `/resume` are one command.

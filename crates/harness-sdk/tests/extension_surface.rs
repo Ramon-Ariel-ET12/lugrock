@@ -8,9 +8,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_sdk::Provider as _;
 use harness_sdk::command::{Command, CommandContext, CommandDescriptor, CommandOutcome};
 use harness_sdk::hook::{AgentHooks, BeforeToolCallContext, BeforeToolCallResult};
 use harness_sdk::policy::{ExecutionContext, PolicyDecision, ToolPolicy, ToolRequest};
+use harness_sdk::provider::generic::{
+    AuthSpec, CatalogParser, CatalogSpec, CostPolicy, GenericProvider, ProviderProfile,
+    RouteDefinition, SelectionPolicy,
+};
 use harness_sdk::provider::protocols::{chat, wire};
 use harness_sdk::provider::transport::{SseEvent, SseStream, open_sse};
 use harness_sdk::provider::{
@@ -75,6 +80,38 @@ fn a_provider_builds_and_decodes_with_the_shared_adapters() {
         Some(ProviderEvent::Start { .. })
     ));
     assert!(matches!(collected.last(), Some(ProviderEvent::Done { .. })));
+}
+
+/// A catalog parser written against the SDK only.
+struct DemoCatalog;
+
+impl CatalogParser for DemoCatalog {
+    fn parse(&self, _body: &str) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(vec![model()])
+    }
+}
+
+#[test]
+fn a_standard_provider_is_declared_as_a_profile() {
+    let metadata = harness_sdk::ProviderMetadata {
+        id: ProviderId::new("demo"),
+        display_name: "Demo".into(),
+        version: "0.1.0".into(),
+    };
+    let profile = ProviderProfile::new(
+        metadata,
+        CatalogSpec::new("http://localhost/models", Arc::new(DemoCatalog)),
+    )
+    .with_route(RouteDefinition::new(
+        ApiFormat::OpenAiChatCompletions,
+        "http://localhost/chat",
+    ))
+    .with_auth(AuthSpec::bearer(["DEMO_API_KEY"]))
+    .with_cost(CostPolicy::strict())
+    .with_selection(SelectionPolicy::verified_free_only());
+    let provider = GenericProvider::new(profile);
+    assert_eq!(provider.metadata().id.as_str(), "demo");
+    assert!(provider.auth_methods().is_empty() || !provider.is_signed_in());
 }
 
 /// A provider implemented against the SDK only.

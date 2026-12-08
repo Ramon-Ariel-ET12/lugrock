@@ -7,9 +7,9 @@ the composition binary.
 
 | Crate | Role | May depend on |
 |---|---|---|
-| `harness-core` | The engine and the contract. `api/` is the vocabulary (messages, content, events, provider/tool/command/policy/hook/extension traits, models, usage, catalog, auth, interactions, skills, sessions, compaction, settings). `runtime/` is the loop, the `Harness` facade and `AgentHandle`, state, queues, the interaction hub, context dump and compaction. `providers/` is the registry, the per-provider catalog cache, credential adoption, the HTTP/SSE transport and the reusable Chat Completions, Responses and Anthropic Messages adapters (plus their usage shapes and `wire::drive`). `tools/`, `policies/`, `hooks/`, `events/`, `skills/`, `storage/` are the gateway, hooks, event bus, skill runtime and filesystem primitives. `sessions/` is the store, the naming tool and the private scratch workspace. `commands/` are the built-ins. `config/` is `HarnessConfig`, `SettingsStore` and frontend resolution. `extensions/` is the in-process host, package discovery, trust/build cache, process wire and reload. Speaks HTTP; names no extension and no UI. | tokio, futures, reqwest, eventsource-stream, serde, serde_json, toml, sha2, uuid, tracing, thiserror |
-| `harness-sdk` | The extension development kit. Re-exports the contract and curates the extension-facing modules: `provider` (the trait, its vocabulary, and the engine's `protocols`/`transport` re-exports), `tool`, `command`, `policy`, `hook`, `config`, `context`, `logging` and `extension` (the trait, manifest, lifecycle states and the process `serve`). Runtime state, the loop and the host stay unreachable. | `harness-core`, tokio, serde, serde_json, tracing, tracing-subscriber |
-| `command-code-provider-no-official` | A provider extension: vendor facts only — catalog discovery, model → route selection, auth, ZDR, the body limit, free-model cost safety and its preferred default model. The wire encoders and decoders come from the SDK's re-export of the engine's adapters. | `harness-sdk`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
+| `harness-core` | The engine and the contract. `api/` is the vocabulary (messages, content, events, provider/tool/command/policy/hook/extension traits, models, usage, catalog, auth, interactions, skills, sessions, compaction, settings). `runtime/` is the loop, the `Harness` facade and `AgentHandle`, state, queues, the interaction hub, context dump and compaction. `providers/` is the registry, the per-provider catalog cache, credential adoption, the HTTP/SSE transport, the reusable Chat Completions, Responses and Anthropic Messages adapters (plus their usage shapes and `wire::drive`), and `generic/` — the engine-owned `GenericProvider` that executes a declarative profile (endpoints, auth, catalog parser, cost and selection policies). `tools/`, `policies/`, `hooks/`, `events/`, `skills/`, `storage/` are the gateway, hooks, event bus, skill runtime and filesystem primitives. `sessions/` is the store, the naming tool and the private scratch workspace. `commands/` are the built-ins. `config/` is `HarnessConfig`, `SettingsStore` and frontend resolution. `extensions/` is the in-process host, package discovery, trust/build cache, process wire and reload. Speaks HTTP; names no extension and no UI. | tokio, futures, reqwest, eventsource-stream, serde, serde_json, toml, sha2, uuid, tracing, thiserror |
+| `harness-sdk` | The extension development kit. Re-exports the contract and curates the extension-facing modules: `provider` (the trait, its vocabulary, the engine's `generic` execution pipeline and its `protocols`/`transport` re-exports), `tool`, `command`, `policy`, `hook`, `config`, `context`, `logging` and `extension` (the trait, manifest, lifecycle states and the process `serve`). Runtime state, the loop and the host stay unreachable. | `harness-core`, tokio, serde, serde_json, tracing, tracing-subscriber |
+| `command-code-provider-no-official` | A provider extension: vendor facts only — the catalog parser, model → route selection, endpoints, ZDR, the body limit, the free-model cost rule, the external CLI login and the gateway refusal status. It builds a `ProviderProfile`; the engine's `GenericProvider` owns HTTP, SSE, credentials, encoding, decoding and the catalog lifecycle. | `harness-sdk`, serde, serde_json, tokio, tokio-util, tracing |
 | `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-sdk`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
 | `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-sdk`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
 | `own-harness` | Composition layer: wires the engine and the extensions together, discovers packages, and opens the chosen frontend. | `harness-core`, `harness-sdk`, the extensions, clap, anyhow, dotenvy, tracing-subscriber |
@@ -63,8 +63,8 @@ through the same host, so the linked-in path stays a fallback rather than a
 second architecture.
 
 `harness-sdk` is what an extension author sees: the contract at the crate root,
-and the engine's own protocol adapters and transport re-exported under
-`harness_sdk::provider`. The SDK is a curated facade, not a second copy — a
+and the engine's generic provider pipeline, protocol adapters and transport
+re-exported under `harness_sdk::provider`. The SDK is a curated facade, not a second copy — a
 message an extension builds is the type the loop stores.
 
 ### Where protocol code lives
@@ -75,15 +75,18 @@ Three layers, and each one has a rule:
 |---|---|---|
 | `harness-core/src/api` | pure transformations over the contract types: block assembly (`PartialResponse`), argument salvage, the system-section merge rule, one wording for an unterminated stream | gain I/O, `reqwest`, an extension, or a vendor fact |
 | `harness-core/src/providers` (`transport/`, `protocols/`) | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort, the three protocol adapters, and the stream driver (`wire::drive` plus the `Format` trait) | gain an extension, a UI, or any vendor fact |
-| the provider extension | vendor facts only: endpoints, auth, catalog, route choice, cost policy, ZDR, body limit, quirks, its preferred default model | grow back a second copy of the layer above |
+| `harness-core/src/providers/generic` | the execution pipeline a standard provider declares into: HTTP request, credential injection, catalog fetch, protocol selection, body limit, cost check, cancellation and the synchronous selection snapshot | gain a vendor fact or replace the engine's cache |
+| the provider extension | a `ProviderProfile`: identity, endpoints, auth requirements, catalog parser, cost and selection policy, vendor headers, a vendor classifier, its preferred default model | own HTTP, SSE, a credential store, a protocol encoder, a catalog lifecycle or a second selection system |
 
 Vendor policy never moves down. A provider that owns one status passes its own
 classifier into `open_sse_with`, and one that needs its own wording for a 413
 spells it out in its own crate; the shared table keeps the generic mapping and the
 retry decision, so a vendor rule cannot make the transport retry what it must not.
-A second provider on an existing protocol therefore reuses the transport, the
-error table, the usage mapping and the adapter for that wire format, and writes
-only its vendor facts.
+A second provider on an existing protocol declares a `ProviderProfile` — the
+same transport, error table, usage mapping, adapter and catalog lifecycle run in
+the engine — and writes only its vendor facts. A provider with a genuinely
+different wire implements `Provider` directly; that is the explicit escape
+hatch, not the expected path.
 
 The stream frame is shared. Every protocol decoder implements
 `harness_core::providers::protocols::wire::Format` (re-exported as
@@ -452,21 +455,24 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
 
 ## Design decisions
 
-1. **The engine owns the reusable protocol layer; the provider owns its vendor
-   facts.** The engine provides the transport (SSE, retry, error table), the three
-   wire adapters (Chat Completions, Responses, Messages), their usage shapes and
-   the stream driver, and it sees `CompletionRequest`, `ProviderEvent` and
-   `ModelInfo`. A provider supplies endpoints, auth, catalog, route choice, cost
-   policy, ZDR, the body limit and its preferred default model. Vendor policy
-   never moves down: a provider passes its own classifier into `open_sse_with`
-   instead of the engine learning a gateway's status.
+1. **The engine owns the execution pipeline; the provider owns its vendor
+   facts.** A standard provider declares a `ProviderProfile` — endpoints,
+   authentication, a catalog parser and cost/selection policies — and the
+   engine's `GenericProvider` performs the HTTP request, credential injection,
+   catalog fetch, protocol encoding and decoding, SSE streaming, retry,
+   cancellation and error classification. Vendor policy never moves down: a
+   profile carries its own classifier (the Command Code ZDR status) instead of
+   the engine learning a gateway's status. A nonstandard wire implements
+   `Provider` directly.
 2. **Partial messages are shared, not recomputed.** Provider events carry
    `Arc<AssistantMessage>` snapshots, mirroring Pi's `partial` field. Forwarding a
    delta costs one refcount bump, and the engine never accumulates protocol
    details beyond the shared adapters.
-3. **Model policy lives with the provider.** The provider decides its default
-   model (Command Code picks a verified-free one); the composition layer only
-   overrides it when the user asks. The TUI therefore works with any provider.
+3. **Model policy is declared, applied by the engine.** A profile names its
+   preferred model and whether only a verified-free model may be chosen
+   automatically; the registry applies that `ModelSelection` to the default and
+   to its first-model fallback. The same selection crosses the process wire, so
+   a packaged provider cannot be selected more loosely than a linked one.
 4. **Prompt returns a `RunId`, not the final message.** A frontend's event loop
    must stay responsive while a run streams, so the run executes in its own task
    and completion is observed through `agent_end` / `wait_for_idle()`.

@@ -25,12 +25,13 @@ there rather than softened.
 ### Workspace
 
 ```text
-crates/harness-core/                            45.9k LOC  engine: contract, runtime, providers,
-                                                            tools, sessions, extension host, tests
+crates/harness-core/                            47.8k LOC  engine: contract, runtime, providers,
+                                                            generic execution, tools, sessions,
+                                                            extension host, tests
 crates/harness-sdk/                              0.5k LOC   extension kit: contract facade, provider
-                                                            adapters, lifecycle, process wire
-extensions/command-code-provider-no-official/    3.6k LOC   provider extension: vendor facts, catalog,
-                                                            routes, auth, tests
+                                                            profile, protocols, lifecycle, wire
+extensions/command-code-provider-no-official/    3.2k LOC   provider extension: catalog parser,
+                                                            profile, external CLI auth, tests
 extensions/guardrails/                           8.8k LOC   security extension: policy, bash tool,
                                                             analyzer, launcher, tests
 extensions/agent-tui/                           14.8k LOC  frontend, designs, layout, render cache, tests
@@ -42,8 +43,11 @@ The engine is the current shape of the consolidation: the former contract,
 shared provider protocols, extension packages and wire now live inside
 `harness-core` as `api/`, `providers/protocols`, `providers/transport`,
 `extensions/loading`, `extensions/discovery`, `extensions/lifecycle` and
-`extensions/protocol`. `harness-sdk` is the extension-facing facade over that
-engine, and the extensions import only `harness_sdk::…`. This is the architecture
+`extensions/protocol`. Provider execution is now engine-owned too:
+`providers/generic` runs a declarative `ProviderProfile`, so the Command Code
+extension is a catalog parser and vendor policies rather than a second HTTP,
+SSE, credential and catalog stack. `harness-sdk` is the extension-facing facade
+over that engine, and the extensions import only `harness_sdk::…`. This is the architecture
 recorded by the rest of this document and enforced by `scripts/check.sh`; the
 sections that describe the build at an earlier date keep their measurements.
 
@@ -283,19 +287,19 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   971 passed, 0 failed, 1 ignored
+cargo test --workspace                                   978 passed, 0 failed, 1 ignored
 cargo build --workspace                                  clean
 ```
 
 Test distribution after the consolidation (measured with `cargo test -p <crate>`,
-summing every test binary): `harness-core` 493 plus 1 doc test — the contract,
-runtime, provider transport, protocol equivalence and package suites are now one
-crate; `harness-sdk` 3 plus 2 doc tests (the surface test proves a provider,
-tool, command, policy and hook are implementable from the SDK alone);
-`command-code-provider-no-official` 62 (29 unit + 1 registration + 32 HTTP
-integration, plus the opt-in live test); `guardrails` 121 (111 unit + 2 launcher
-unit + 8 real-Landlock integration); `agent-tui` 239 (plus 1 ignored measurement);
-`own-harness` 48.
+summing every test binary): `harness-core` 507 (including its doc test) — the
+contract, runtime, provider transport, generic provider pipeline, protocol
+equivalence and package suites are now one crate; `harness-sdk` 6 (4 plus 2 doc
+tests; the surface test proves a provider, tool, command, policy and hook are
+implementable from the SDK alone); `command-code-provider-no-official` 57 (24
+unit + 1 registration + 32 HTTP integration, plus the opt-in live test);
+`guardrails` 121 (111 unit + 2 launcher unit + 8 real-Landlock integration);
+`agent-tui` 239 (plus 1 ignored measurement); `own-harness` 48.
 
 ### Packaging and the installed layout
 

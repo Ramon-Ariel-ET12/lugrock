@@ -414,7 +414,6 @@ dependencies = [
  "dotenvy",
  "futures",
  "harness-sdk",
- "reqwest",
  "serde",
  "serde_json",
  "tokio",

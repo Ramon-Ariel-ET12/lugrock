@@ -12,8 +12,9 @@ the SDK. The extension wire protocol has its own version
 
 - The workspace is now exactly two primary crates. `harness-core` is the engine
   and owns the contract (`api/`), the agent runtime (`runtime/`), providers
-  (`providers/`: registry, catalog, auth, transport and the three reusable wire
-  adapters), tools, sessions, commands, configuration, events, policies, hooks,
+  (`providers/`: registry, catalog, auth, transport, the three reusable wire
+  adapters and the generic execution pipeline), tools, sessions, commands,
+  configuration, events, policies, hooks,
   skills, storage and the extension host (in-process lifecycle, package loading,
   discovery, the process wire and reload). `harness-sdk` is the extension
   development kit: it re-exports the contract and curates the provider, tool,
@@ -25,15 +26,29 @@ the SDK. The extension wire protocol has its own version
   direction is `harness-sdk → harness-core`, extensions → `harness-sdk`, and the
   composition binary → engine + extensions. `scripts/check.sh` also rejects the
   obsolete crate names and directories.
-- Extensions import only `harness_sdk::…`. The Command Code provider dropped its
-  own `protocol/` modules and now reuses
-  `harness_sdk::provider::protocols::{chat, messages, responses}` and
-  `harness_sdk::provider::transport`; what remains in the crate is vendor facts,
-  catalog parsing and auth. The SDK surface test proves a provider, tool, command,
-  policy and hook are implementable without naming the engine.
+- Extensions import only `harness_sdk::…`. The Command Code provider is now a
+  declarative integration: it parses the vendor catalog, builds a
+  `ProviderProfile` and keeps only the external CLI login and the gateway refusal
+  classifier. HTTP, SSE, credential injection, request/response protocols, the
+  catalog lifecycle and model selection are the engine's `GenericProvider`. The
+  SDK surface test proves a provider, tool, command, policy and hook are
+  implementable without naming the engine.
 
 ### Added
 
+- `harness_core::providers::generic` and its SDK re-export: a profile-driven
+  `GenericProvider` that owns the HTTP request, SSE streaming, retry and
+  cancellation, credential injection, catalog fetch, protocol encoding and
+  decoding, body limit, cost check and the synchronous selection snapshot. A
+  provider with a genuinely different wire can still implement `Provider`
+  directly.
+- Generic model selection: `Provider::selection_policy()` travels with the
+  provider state, so a verified-free rule is applied to the default and the
+  registry fallback, and crosses the process wire. `Provider::is_auto_selectable`
+  is derived from it.
+- The engine's stock pasted API-key flow (`PastedKey` /
+  `harness_sdk::provider::generic::api_key_method`), so a provider declares its
+  key field instead of building a form.
 - Native `/settings` for the persisted `<config dir>/config.toml`, backed by the
   engine's `SettingsStore`.
 - `/session` (aliases `/resume`, `/sessions`, `/switch`) with `list`, `new`,
@@ -44,6 +59,15 @@ the SDK. The extension wire protocol has its own version
   workspace kept in a per-process map, and creating or resuming a session installs
   it into the execution context and rebuilds the policy gateway, so temporary data
   and tool context never cross sessions.
+
+### Changed
+
+- The Command Code CLI login is an `External` method, not `Browser`: it starts
+  the vendor command and adopts the credential the CLI writes. A key is no
+  longer preflighted against the public catalog; a rejected key surfaces as
+  `ProviderError::Auth` from the actual request.
+- A packaged provider no longer swallows a configured initialization failure: it
+  exits so the host reports it, matching the linked extension path.
 
 ### Packaging
 

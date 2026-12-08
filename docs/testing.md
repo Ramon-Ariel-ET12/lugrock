@@ -1,6 +1,6 @@
 # Testing
 
-971 tests, no API key required. Live validation is separate and explicit.
+978 tests, no API key required. Live validation is separate and explicit.
 
 Per-file counts are deliberately absent: they drift within a release and cost
 more to maintain than they inform. Per-crate totals are measured with
@@ -104,6 +104,7 @@ the same id never share a temp file, and `/guardrails` is registered and answers
 | `src/providers/protocols/usage.rs` | chat usage maps cache-read, reasoning and a provider-reported zero cache-write, responses usage leaves an unreported cache-write `None`, and Anthropic usage merges its two events |
 | `src/providers/protocols/{chat,responses,messages}.rs` | each adapter encodes its request body and decodes its stream vocabulary; the shared `wire::drive` owns the frame loop, the terminal event and `NOT_TERMINATED` |
 | `tests/provider_transport.rs` | over a real wiremock gateway: a stream decodes, a 429 is retried with the hint and then succeeds, a 400 is never retried, the retry budget is bounded and surfaces the classified error, an exhausted rate limit keeps its `Retry-After` in ms, cancellation during connect returns `Cancelled`, a vendor classifier sees the failed response, a vendor classifier cannot change which statuses retry |
+| `tests/provider_generic.rs` | a declarative profile loads and parses the catalog, injects the bearer credential, selects the preferred verified-free model and streams; a keyless provider reports readiness; a 401 is `ProviderError::Auth`; priced and unknown models require the opt-in; an unknown model and a wrong route are refused before the request; cancellation during catalog setup is `Cancelled`; discovery reuses the loaded snapshot; a pinned model is validated; the stock pasted-key method and the unavailable credits capability are declared |
 | `tests/protocol_equivalence.rs` | one logical response expressed in all three wire shapes decodes to the same message, so an adapter that drifts fails immediately |
 
 ### `harness-core` — packages and the wire

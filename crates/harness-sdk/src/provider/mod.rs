@@ -1,11 +1,20 @@
 //! Building a model provider.
 //!
-//! An extension implements [`Provider`] and registers it through
-//! [`crate::context::ExtensionContext::register_provider`]. Everything generic —
-//! HTTP, SSE, retry, error classification, usage mapping, the request encoders and
-//! the stream decoders for the three supported wire formats — comes from here, so
-//! a provider crate is vendor facts plus a profile, not a second protocol
-//! implementation.
+//! A standard provider declares a [`generic::ProviderProfile`]: identity,
+//! endpoints, authentication, a catalog parser and its cost/selection policies.
+//! The engine then runs HTTP, SSE, retry, cancellation, credential injection,
+//! protocol encoding/decoding, error classification and the request-time cost
+//! check. A provider with a genuinely different wire implements [`Provider`]
+//! directly.
+//!
+//! ```text
+//! let profile = ProviderProfile::new(metadata, CatalogSpec::new(url, parser))
+//!     .with_route(RouteDefinition::new(ApiFormat::OpenAiChatCompletions, url))
+//!     .with_auth(AuthSpec::bearer(["VENDOR_API_KEY"]));
+//! let provider = GenericProvider::new(profile);
+//! ```
+//!
+//! The lower-level adapters remain available for a custom provider:
 //!
 //! ```text
 //! harness_sdk::provider::protocols::chat::body(&request, true)   // encode
@@ -21,6 +30,9 @@ pub use harness_core::api::{
     ProviderMetadata, ProviderStream, StopReason, Support, ThinkingContent, ThinkingLevel,
     ToolCall, Usage, UsageTotals,
 };
+
+/// The engine-owned execution pipeline driven by a declarative profile.
+pub use harness_core::providers::generic;
 
 /// The reusable wire protocol adapters.
 pub use harness_core::providers::protocols;

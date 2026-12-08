@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use command_code_provider_no_official::{CommandCodeProvider, Config};
+use command_code_provider_no_official::Config;
 
 fn main() {
     // Logs go to stderr, which the host relays; stdout is the wire.
@@ -43,17 +43,22 @@ fn main() {
 /// needs a provider to reach so `/login` can fix it, and refusing to start would
 /// take that away.
 async fn load() -> Arc<dyn harness_sdk::Provider> {
-    let config = Config::from_env().unwrap_or_else(|error| {
-        eprintln!("command-code: {error}; starting without a key");
-        // `from_env` validates the environment; when it refuses, the provider
-        // still starts so the interface can report why and `/login` can run.
-        Config::from_lookup(|_| None).expect("a keyless configuration is valid")
-    });
-    match command_code_provider_no_official::provider(config.clone()).await {
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("command-code: {error}");
+            std::process::exit(1);
+        }
+    };
+    // The same rule as the linked extension: a keyless provider starts and waits
+    // for `/login`, and a configured-but-unusable provider fails initialization
+    // so the host reports it instead of hiding the failure behind a registered
+    // provider that cannot serve.
+    match command_code_provider_no_official::provider(config).await {
         Ok(provider) => Arc::new(provider),
         Err(error) => {
             eprintln!("command-code: {error}");
-            Arc::new(CommandCodeProvider::unavailable(config, error.to_string()))
+            std::process::exit(1);
         }
     }
 }

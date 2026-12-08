@@ -2,9 +2,11 @@
 //!
 //! This crate is an external extension: the harness core imports nothing from
 //! it, it depends only on `harness-sdk`, and it registers its provider through
-//! the public extension contract. The three wire protocols — request encoding and
-//! stream decoding — come from the SDK, so this crate is vendor facts: catalog
-//! parsing, route choice, auth and the gateway's own policy.
+//! the public extension contract. It declares a provider profile — endpoints,
+//! catalog parser, authentication, cost and selection policies — and the engine's
+//! `GenericProvider` runs HTTP, SSE, credentials, protocols and the catalog
+//! lifecycle. This crate keeps only the vendor facts: catalog interpretation,
+//! route choice, the external CLI login and the gateway's own refusal status.
 //!
 //! Cost safety is part of the contract, not a nicety: the live catalog publishes
 //! no prices, so a model is treated as free only when the provider says so (a
@@ -73,9 +75,11 @@ impl CommandCodeExtension {
 ///
 /// # Errors
 ///
-/// Fails when a key **is** configured but unusable (a wrong key, an unknown
-/// pinned model, an outage): that is a real configuration problem, not a
-/// sign-in state.
+/// Fails when a configured run cannot establish its catalog (an outage), or when
+/// the pinned model is absent or outside the free-model rule — real
+/// configuration problems. A key that the catalog accepts but the request
+/// rejects is reported by that request as `ProviderError::Auth`, not here: the
+/// public catalog is not a validation endpoint.
 pub async fn provider(mut config: Config) -> Result<CommandCodeProvider, ExtensionError> {
     let mut source = config.key().map(|_| "environment");
     if config.key().is_none()
@@ -155,19 +159,19 @@ mod auth_tests {
     use harness_sdk::{AuthMethodKind, Provider};
 
     fn provider(config: Config) -> Arc<CommandCodeProvider> {
-        Arc::new(CommandCodeProvider::new(config, &[], None))
+        Arc::new(CommandCodeProvider::new_unpreloaded(config))
     }
 
     #[test]
-    fn the_extension_offers_a_browser_flow_and_a_pasted_key() {
+    fn the_extension_offers_an_external_cli_flow_and_a_pasted_key() {
         let provider = provider(Config::new("key", "https://api.example"));
         let methods = provider.auth_methods();
         let ids = methods
             .iter()
             .map(|method| method.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["oauth", "api-key"], "browser first, then paste");
-        assert_eq!(methods[0].kind, AuthMethodKind::Browser);
+        assert_eq!(ids, ["cli", "api-key"], "the CLI flow first, then paste");
+        assert_eq!(methods[0].kind, AuthMethodKind::External);
         assert_eq!(methods[1].kind, AuthMethodKind::ApiKey);
         for method in &methods {
             assert!(!method.label.is_empty());
@@ -219,7 +223,7 @@ mod auth_tests {
             "api-key",
             "second",
         ));
-        assert_eq!(provider.key().as_deref(), Some("second"));
+        assert!(provider.is_signed_in());
         assert!(provider.readiness().is_none());
     }
 
@@ -231,7 +235,7 @@ mod auth_tests {
             "api-key",
             "   ",
         ));
-        assert_eq!(provider.key().as_deref(), Some("key"));
+        assert!(provider.is_signed_in());
     }
 
     #[test]

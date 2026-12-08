@@ -764,6 +764,13 @@ impl Provider for RemoteProvider {
             .and_then(|state| state.default_model.clone())
     }
 
+    fn selection_policy(&self) -> Option<crate::api::ModelSelection> {
+        self.state()
+            .try_lock()
+            .ok()
+            .and_then(|state| state.selection)
+    }
+
     async fn stream(
         &self,
         request: crate::api::CompletionRequest,
