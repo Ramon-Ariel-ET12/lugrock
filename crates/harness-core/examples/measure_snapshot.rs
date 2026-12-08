@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use harness_api::{ModelId, ModelInfo, ToolDescriptor};
+use harness_core::api::{ModelId, ModelInfo, ToolDescriptor};
 
 fn main() {
     let descriptors: Vec<ToolDescriptor> = (0..10)

@@ -1,8 +1,8 @@
 //! Terminal frontend extension for the Rust agent harness.
 //!
-//! This crate is an external frontend: it links only `harness-api`, never
+//! This crate is an external frontend: it links only `harness-sdk`, never
 //! `harness-core`, and it drives the runtime exclusively through
-//! [`harness_api::FrontendApi`] — snapshots, events, and public commands. It
+//! [`harness_sdk::FrontendApi`] — snapshots, events, and public commands. It
 //! computes no metrics of its own: token counts, context usage, cost, and
 //! credits all come from the snapshot.
 
@@ -34,7 +34,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use harness_api::{
+use harness_sdk::{
     CancellationReason, CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest,
     Frontend, FrontendApi, FrontendError, FrontendManifest, HarnessEvent, HarnessExtension,
     InteractionEventKind, InteractionKind, InteractionResponse,
@@ -639,7 +639,7 @@ async fn submit(
                 // abort): it has no drain point left, so a steering message
                 // would vanish. Give the line back with an explanation
                 // instead of losing the prompt silently.
-                Err(harness_api::HarnessError::AlreadyRunning) if app.is_running() => {
+                Err(harness_sdk::HarnessError::AlreadyRunning) if app.is_running() => {
                     app.input.set(text);
                     app.record_notice(
                         "the previous run is still finishing — press ⏎ again in a moment",
@@ -711,37 +711,6 @@ pub async fn handle_command(
                 show_help(app, api);
                 return Ok(false);
             }
-            // `/resume` (and its aliases) is the interface's own: it presents the
-            // picker, and the runtime still lists, claims and loads the session.
-            // With no argument it lists; with one it follows that id or prefix.
-            if command::is_local(&name) {
-                let typed = arguments.trim();
-                if typed.is_empty() {
-                    if !sessions::open(app, api) {
-                        app.record_error("a prompt is already open; answer or close it first");
-                    }
-                    return Ok(false);
-                }
-                let sessions = api.sessions();
-                let matches: Vec<String> = sessions
-                    .iter()
-                    .filter(|session| session.id().starts_with(typed))
-                    .map(|session| session.id().to_string())
-                    .collect();
-                match matches.as_slice() {
-                    [] => app.record_error(format!(
-                        "no session matches `{typed}` — run /resume to list them"
-                    )),
-                    [id] => {
-                        sessions::resume(app, api, id).await;
-                    }
-                    _ => app.record_error(format!(
-                        "`{typed}` matches {} sessions — run /resume to pick one",
-                        matches.len()
-                    )),
-                }
-                return Ok(false);
-            }
             // A command may block on a user interaction, and this loop is what
             // presents and answers that interaction. So a command never runs
             // here: it runs on its own task and reports back. Without a channel
@@ -790,7 +759,7 @@ fn show_help(app: &mut AppState, api: &dyn FrontendApi) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{
+    use harness_sdk::{
         AccountCredits, AgentSnapshot, AgentStatus, AssistantMessage, Content, ContextUsage, Cost,
         CostClass, ExtensionStage, ExtensionState, Message, Modality, ModelId, ModelInfo,
         ProviderMetadata, QueueMode, RunId, Subscription, ThinkingLevel, UsageTotals,
@@ -805,29 +774,29 @@ mod tests {
         events: Mutex<Vec<HarnessEvent>>,
         prompts: Mutex<Vec<String>>,
         steers: Mutex<Vec<String>>,
-        prompt_error: Mutex<Option<harness_api::HarnessError>>,
+        prompt_error: Mutex<Option<harness_sdk::HarnessError>>,
         aborts: Mutex<usize>,
         reloads: Mutex<usize>,
-        reload_error: Mutex<Option<harness_api::HarnessError>>,
-        commands: Mutex<Vec<harness_api::CommandDescriptor>>,
+        reload_error: Mutex<Option<harness_sdk::HarnessError>>,
+        commands: Mutex<Vec<harness_sdk::CommandDescriptor>>,
         command_calls: Mutex<Vec<(String, String)>>,
-        command_outcomes: Mutex<std::collections::BTreeMap<String, harness_api::CommandOutcome>>,
-        marketplace_results: Mutex<Vec<harness_api::MarketplaceSkill>>,
-        installs: Mutex<Vec<(String, harness_api::InstallScope)>>,
-        remove_error: Mutex<Option<harness_api::HarnessError>>,
-        sender: Mutex<Option<tokio::sync::mpsc::Sender<harness_api::EventEnvelope>>>,
-        pending_interactions: Mutex<Vec<harness_api::PendingInteraction>>,
-        interaction_responses: Mutex<Vec<harness_api::InteractionResponse>>,
+        command_outcomes: Mutex<std::collections::BTreeMap<String, harness_sdk::CommandOutcome>>,
+        marketplace_results: Mutex<Vec<harness_sdk::MarketplaceSkill>>,
+        installs: Mutex<Vec<(String, harness_sdk::InstallScope)>>,
+        remove_error: Mutex<Option<harness_sdk::HarnessError>>,
+        sender: Mutex<Option<tokio::sync::mpsc::Sender<harness_sdk::EventEnvelope>>>,
+        pending_interactions: Mutex<Vec<harness_sdk::PendingInteraction>>,
+        interaction_responses: Mutex<Vec<harness_sdk::InteractionResponse>>,
         interaction_cancels:
-            Mutex<Vec<(harness_api::InteractionId, harness_api::CancellationReason)>>,
-        respond_error: Mutex<Option<harness_api::HarnessError>>,
-        sessions: Mutex<Vec<harness_api::SessionSummary>>,
+            Mutex<Vec<(harness_sdk::InteractionId, harness_sdk::CancellationReason)>>,
+        respond_error: Mutex<Option<harness_sdk::HarnessError>>,
+        sessions: Mutex<Vec<harness_sdk::SessionSummary>>,
         session_id: Mutex<Option<String>>,
         session_name: Mutex<Option<String>>,
         resume_calls: Mutex<Vec<String>>,
-        resume_error: Mutex<Option<harness_api::HarnessError>>,
-        modes: Mutex<Vec<harness_api::ModeInfo>>,
-        active_mode: Mutex<Option<harness_api::ModeInfo>>,
+        resume_error: Mutex<Option<harness_sdk::HarnessError>>,
+        modes: Mutex<Vec<harness_sdk::ModeInfo>>,
+        active_mode: Mutex<Option<harness_sdk::ModeInfo>>,
         mode_calls: Mutex<Vec<String>>,
     }
 
@@ -868,7 +837,7 @@ mod tests {
         fn with_modes(self: &Arc<Self>, modes: &[(&str, &str)]) -> Arc<Self> {
             let info = modes
                 .iter()
-                .map(|(id, name)| harness_api::ModeInfo::new(*id, *name))
+                .map(|(id, name)| harness_sdk::ModeInfo::new(*id, *name))
                 .collect::<Vec<_>>();
             *self.active_mode.lock().unwrap() = info.first().cloned();
             *self.modes.lock().unwrap() = info;
@@ -892,7 +861,7 @@ mod tests {
         }
 
         #[allow(dead_code)]
-        fn installs(&self) -> Vec<(String, harness_api::InstallScope)> {
+        fn installs(&self) -> Vec<(String, harness_sdk::InstallScope)> {
             self.installs.lock().unwrap().clone()
         }
 
@@ -900,7 +869,7 @@ mod tests {
             self.command_calls.lock().unwrap().clone()
         }
 
-        fn set_outcome(&self, name: &str, outcome: harness_api::CommandOutcome) {
+        fn set_outcome(&self, name: &str, outcome: harness_sdk::CommandOutcome) {
             self.command_outcomes
                 .lock()
                 .unwrap()
@@ -917,33 +886,33 @@ mod tests {
         }
 
         #[allow(dead_code)]
-        fn fail_reload(&self, error: harness_api::HarnessError) {
+        fn fail_reload(&self, error: harness_sdk::HarnessError) {
             *self.reload_error.lock().unwrap() = Some(error);
         }
 
-        fn fail_prompt(&self, error: harness_api::HarnessError) {
+        fn fail_prompt(&self, error: harness_sdk::HarnessError) {
             *self.prompt_error.lock().unwrap() = Some(error);
         }
 
-        fn interaction_responses(&self) -> Vec<harness_api::InteractionResponse> {
+        fn interaction_responses(&self) -> Vec<harness_sdk::InteractionResponse> {
             self.interaction_responses.lock().unwrap().clone()
         }
 
         fn interaction_cancels(
             &self,
-        ) -> Vec<(harness_api::InteractionId, harness_api::CancellationReason)> {
+        ) -> Vec<(harness_sdk::InteractionId, harness_sdk::CancellationReason)> {
             self.interaction_cancels.lock().unwrap().clone()
         }
 
-        fn set_pending(&self, pending: Vec<harness_api::PendingInteraction>) {
+        fn set_pending(&self, pending: Vec<harness_sdk::PendingInteraction>) {
             *self.pending_interactions.lock().unwrap() = pending;
         }
 
-        fn fail_respond(&self, error: harness_api::HarnessError) {
+        fn fail_respond(&self, error: harness_sdk::HarnessError) {
             *self.respond_error.lock().unwrap() = Some(error);
         }
 
-        fn set_sessions(&self, sessions: Vec<harness_api::SessionSummary>) {
+        fn set_sessions(&self, sessions: Vec<harness_sdk::SessionSummary>) {
             *self.sessions.lock().unwrap() = sessions;
         }
 
@@ -951,17 +920,17 @@ mod tests {
             self.resume_calls.lock().unwrap().clone()
         }
 
-        fn fail_resume(&self, error: harness_api::HarnessError) {
+        fn fail_resume(&self, error: harness_sdk::HarnessError) {
             *self.resume_error.lock().unwrap() = Some(error);
         }
     }
 
     #[async_trait]
-    impl harness_api::InteractionHost for MockRuntime {
+    impl harness_sdk::InteractionHost for MockRuntime {
         async fn respond_interaction(
             &self,
-            response: harness_api::InteractionResponse,
-        ) -> Result<(), harness_api::HarnessError> {
+            response: harness_sdk::InteractionResponse,
+        ) -> Result<(), harness_sdk::HarnessError> {
             if let Some(error) = self.respond_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -971,10 +940,10 @@ mod tests {
 
         async fn cancel_interaction(
             &self,
-            id: &harness_api::InteractionId,
-            reason: harness_api::CancellationReason,
+            id: &harness_sdk::InteractionId,
+            reason: harness_sdk::CancellationReason,
             _detail: Option<String>,
-        ) -> Result<(), harness_api::HarnessError> {
+        ) -> Result<(), harness_sdk::HarnessError> {
             self.interaction_cancels
                 .lock()
                 .unwrap()
@@ -982,15 +951,114 @@ mod tests {
             Ok(())
         }
 
-        fn pending_interactions(&self) -> Vec<harness_api::PendingInteraction> {
+        fn pending_interactions(&self) -> Vec<harness_sdk::PendingInteraction> {
             self.pending_interactions.lock().unwrap().clone()
         }
     }
 
     #[async_trait]
-    impl harness_api::CommandApi for MockRuntime {
+    impl harness_sdk::CommandApi for MockRuntime {
         fn command_snapshot(&self) -> AgentSnapshot {
             self.snapshot.lock().unwrap().clone()
+        }
+
+        fn skills(&self) -> Vec<harness_sdk::SkillState> {
+            self.snapshot.lock().unwrap().skills.clone()
+        }
+
+        async fn rename_session(
+            &self,
+            name: &str,
+        ) -> Result<harness_sdk::SessionSummary, harness_sdk::HarnessError> {
+            *self.session_name.lock().unwrap() = Some(name.to_string());
+            let meta = self.sessions.lock().unwrap().first().map_or_else(
+                || harness_sdk::SessionMeta {
+                    version: 1,
+                    id: "current".into(),
+                    name: String::new(),
+                    title: String::new(),
+                    workspace: std::env::current_dir().unwrap_or_default(),
+                    created_at: 0,
+                    updated_at: 0,
+                    model: None,
+                    messages: 1,
+                    active: None,
+                },
+                |session| session.meta.clone(),
+            );
+            let mut meta = meta;
+            meta.name = name.to_string();
+            Ok(harness_sdk::SessionSummary::new(meta, true))
+        }
+
+        async fn search_skills(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<Vec<harness_sdk::MarketplaceSkill>, harness_sdk::HarnessError> {
+            Ok(self.marketplace_results.lock().unwrap().clone())
+        }
+        async fn install_skill(
+            &self,
+            name: &str,
+            scope: harness_sdk::InstallScope,
+        ) -> Result<harness_sdk::InstallReport, harness_sdk::HarnessError> {
+            self.installs
+                .lock()
+                .unwrap()
+                .push((name.to_string(), scope));
+            Ok(harness_sdk::InstallReport {
+                skill: name.to_string(),
+                path: std::path::PathBuf::from("/skills").join(name),
+                source: Some(format!("owner/repo@{name}")),
+                files: Some(3),
+                updated: false,
+                output: String::new(),
+            })
+        }
+        async fn update_skill(
+            &self,
+            name: &str,
+            _scope: harness_sdk::InstallScope,
+        ) -> Result<harness_sdk::InstallReport, harness_sdk::HarnessError> {
+            Ok(harness_sdk::InstallReport {
+                skill: name.to_string(),
+                path: std::path::PathBuf::from("/skills").join(name),
+                source: None,
+                files: Some(3),
+                updated: true,
+                output: String::new(),
+            })
+        }
+        async fn remove_skill(
+            &self,
+            name: &str,
+            _scope: harness_sdk::InstallScope,
+        ) -> Result<harness_sdk::RemoveReport, harness_sdk::HarnessError> {
+            if let Some(error) = self.remove_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            Ok(harness_sdk::RemoveReport {
+                skill: name.to_string(),
+                paths: vec![std::path::PathBuf::from("/skills").join(name)],
+                output: String::new(),
+            })
+        }
+        async fn reload_extensions(
+            &self,
+        ) -> Result<harness_sdk::ReloadReport, harness_sdk::HarnessError> {
+            *self.reloads.lock().unwrap() += 1;
+            if let Some(error) = self.reload_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let snapshot = self.snapshot();
+            Ok(harness_sdk::ReloadReport {
+                extensions: snapshot.extensions.clone(),
+                models: vec![model_info("stealth/glyph-cluster:free".into())],
+                tools: snapshot.tools.clone(),
+                model: snapshot.model.map(|model| (*model).clone()),
+                duration_ms: 42,
+            })
         }
     }
 
@@ -999,18 +1067,18 @@ mod tests {
         fn snapshot(&self) -> AgentSnapshot {
             self.snapshot.lock().unwrap().clone()
         }
-        fn modes(&self) -> Vec<harness_api::ModeInfo> {
+        fn modes(&self) -> Vec<harness_sdk::ModeInfo> {
             self.modes.lock().unwrap().clone()
         }
 
-        fn active_mode(&self) -> Option<harness_api::ModeInfo> {
+        fn active_mode(&self) -> Option<harness_sdk::ModeInfo> {
             self.active_mode.lock().unwrap().clone()
         }
 
         async fn set_mode(
             &self,
             id: &str,
-        ) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+        ) -> Result<harness_sdk::ModeInfo, harness_sdk::HarnessError> {
             self.mode_calls.lock().unwrap().push(id.to_string());
             let found = self
                 .modes
@@ -1020,7 +1088,7 @@ mod tests {
                 .find(|mode| mode.id == id)
                 .cloned();
             let Some(mode) = found else {
-                return Err(harness_api::HarnessError::Message(format!(
+                return Err(harness_sdk::HarnessError::Message(format!(
                     "unknown mode `{id}`"
                 )));
             };
@@ -1039,7 +1107,7 @@ mod tests {
             let pending = self.events.lock().unwrap().clone();
             if let Some(sender) = self.sender.lock().unwrap().clone() {
                 for (index, event) in pending.into_iter().enumerate() {
-                    let envelope = harness_api::EventEnvelope {
+                    let envelope = harness_sdk::EventEnvelope {
                         seq: u64::try_from(index).unwrap_or(0) + 1,
                         event,
                     };
@@ -1049,7 +1117,7 @@ mod tests {
             subscription
         }
 
-        async fn prompt(&self, text: String) -> Result<RunId, harness_api::HarnessError> {
+        async fn prompt(&self, text: String) -> Result<RunId, harness_sdk::HarnessError> {
             if let Some(error) = self.prompt_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -1057,11 +1125,11 @@ mod tests {
             Ok(RunId::new("run-1"))
         }
 
-        async fn continue_run(&self) -> Result<RunId, harness_api::HarnessError> {
+        async fn continue_run(&self) -> Result<RunId, harness_sdk::HarnessError> {
             Ok(RunId::new("run-2"))
         }
 
-        fn steer(&self, text: String) -> Result<(), harness_api::HarnessError> {
+        fn steer(&self, text: String) -> Result<(), harness_sdk::HarnessError> {
             self.steers.lock().unwrap().push(text);
             Ok(())
         }
@@ -1084,7 +1152,7 @@ mod tests {
 
         fn set_follow_up_mode(&self, _mode: QueueMode) {}
 
-        async fn set_model(&self, id: ModelId) -> Result<ModelInfo, harness_api::HarnessError> {
+        async fn set_model(&self, id: ModelId) -> Result<ModelInfo, harness_sdk::HarnessError> {
             Ok(model_info(id.model))
         }
 
@@ -1099,20 +1167,15 @@ mod tests {
                 version: "0.1.0".into(),
             }]
         }
-
-        fn skills(&self) -> Vec<harness_api::SkillState> {
-            self.snapshot.lock().unwrap().skills.clone()
-        }
-
         async fn activate_skill(
             &self,
             name: &str,
             arguments: &str,
-        ) -> Result<harness_api::SkillActivation, harness_api::HarnessError> {
+        ) -> Result<harness_sdk::SkillActivation, harness_sdk::HarnessError> {
             let skills = self.snapshot.lock().unwrap().skills.clone();
             let Some(skill) = skills.iter().find(|skill| skill.name.as_str() == name) else {
-                return Err(harness_api::HarnessError::Skill(
-                    harness_api::SkillError::Unknown {
+                return Err(harness_sdk::HarnessError::Skill(
+                    harness_sdk::SkillError::Unknown {
                         name: name.to_string(),
                     },
                 ));
@@ -1120,7 +1183,7 @@ mod tests {
             let mut active = skill.clone();
             active.active = true;
             active.arguments = Some(arguments.to_string());
-            Ok(harness_api::SkillActivation {
+            Ok(harness_sdk::SkillActivation {
                 skill: active,
                 instructions: format!("INSTRUCTIONS for {name} with [{arguments}]"),
                 already_active: false,
@@ -1131,19 +1194,19 @@ mod tests {
         async fn deactivate_skill(
             &self,
             name: &str,
-        ) -> Result<harness_api::SkillState, harness_api::HarnessError> {
+        ) -> Result<harness_sdk::SkillState, harness_sdk::HarnessError> {
             let skills = self.snapshot.lock().unwrap().skills.clone();
             skills
                 .into_iter()
                 .find(|skill| skill.name.as_str() == name)
                 .ok_or_else(|| {
-                    harness_api::HarnessError::Skill(harness_api::SkillError::Unknown {
+                    harness_sdk::HarnessError::Skill(harness_sdk::SkillError::Unknown {
                         name: name.to_string(),
                     })
                 })
         }
 
-        fn sessions(&self) -> Vec<harness_api::SessionSummary> {
+        fn sessions(&self) -> Vec<harness_sdk::SessionSummary> {
             self.sessions.lock().unwrap().clone()
         }
 
@@ -1154,36 +1217,10 @@ mod tests {
         fn session_name(&self) -> Option<String> {
             self.session_name.lock().unwrap().clone()
         }
-
-        async fn rename_session(
-            &self,
-            name: &str,
-        ) -> Result<harness_api::SessionSummary, harness_api::HarnessError> {
-            *self.session_name.lock().unwrap() = Some(name.to_string());
-            let meta = self.sessions.lock().unwrap().first().map_or_else(
-                || harness_api::SessionMeta {
-                    version: 1,
-                    id: "current".into(),
-                    name: String::new(),
-                    title: String::new(),
-                    workspace: std::env::current_dir().unwrap_or_default(),
-                    created_at: 0,
-                    updated_at: 0,
-                    model: None,
-                    messages: 1,
-                    active: None,
-                },
-                |session| session.meta.clone(),
-            );
-            let mut meta = meta;
-            meta.name = name.to_string();
-            Ok(harness_api::SessionSummary::new(meta, true))
-        }
-
         async fn resume_session(
             &self,
             id: &str,
-        ) -> Result<harness_api::SessionSummary, harness_api::HarnessError> {
+        ) -> Result<harness_sdk::SessionSummary, harness_sdk::HarnessError> {
             if let Some(error) = self.resume_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -1194,12 +1231,12 @@ mod tests {
                 .iter()
                 .find(|session| session.id() == id)
                 .cloned()
-                .ok_or_else(|| harness_api::HarnessError::Message(format!("no session `{id}`")))?;
+                .ok_or_else(|| harness_sdk::HarnessError::Message(format!("no session `{id}`")))?;
             self.resume_calls.lock().unwrap().push(id.to_string());
             Ok(summary)
         }
 
-        fn commands(&self) -> Vec<harness_api::CommandDescriptor> {
+        fn commands(&self) -> Vec<harness_sdk::CommandDescriptor> {
             self.commands.lock().unwrap().clone()
         }
 
@@ -1207,7 +1244,7 @@ mod tests {
             &self,
             name: &str,
             args: &str,
-        ) -> Result<harness_api::CommandOutcome, harness_api::HarnessError> {
+        ) -> Result<harness_sdk::CommandOutcome, harness_sdk::HarnessError> {
             self.command_calls
                 .lock()
                 .unwrap()
@@ -1224,22 +1261,22 @@ mod tests {
                     let mut snapshot = self.snapshot.lock().unwrap().clone();
                     let system = snapshot.messages.first().cloned();
                     snapshot.messages = Arc::new(system.into_iter().collect());
-                    snapshot.usage = harness_api::UsageTotals::default();
+                    snapshot.usage = harness_sdk::UsageTotals::default();
                     self.set_snapshot(snapshot);
                     *self.session_id.lock().unwrap() = Some("session-c1e02".into());
-                    harness_api::CommandOutcome::notice(
+                    harness_sdk::CommandOutcome::notice(
                         "new session session-c1e02 — the previous one is stored; /resume lists it",
                     )
                 }
-                "reload" => harness_api::CommandOutcome::notice(
+                "reload" => harness_sdk::CommandOutcome::notice(
                     "reloaded 2 extension(s), 3 model(s), model Flint (12 ms)",
                 ),
                 "tools" => {
                     let tools = self.snapshot.lock().unwrap().tools.clone();
                     if tools.is_empty() {
-                        harness_api::CommandOutcome::notice("no tools registered")
+                        harness_sdk::CommandOutcome::notice("no tools registered")
                     } else {
-                        harness_api::CommandOutcome::notice(format!(
+                        harness_sdk::CommandOutcome::notice(format!(
                             "{} tool(s): {}",
                             tools.len(),
                             tools
@@ -1250,87 +1287,12 @@ mod tests {
                         ))
                     }
                 }
-                "quit" | "q" | "exit" => harness_api::CommandOutcome::quit(),
+                "quit" | "q" | "exit" => harness_sdk::CommandOutcome::quit(),
                 other => {
-                    return Err(harness_api::HarnessError::UnknownCommand(other.to_string()));
+                    return Err(harness_sdk::HarnessError::UnknownCommand(other.to_string()));
                 }
             })
         }
-
-        async fn search_skills(
-            &self,
-            _query: &str,
-            _limit: usize,
-        ) -> Result<Vec<harness_api::MarketplaceSkill>, harness_api::HarnessError> {
-            Ok(self.marketplace_results.lock().unwrap().clone())
-        }
-
-        async fn install_skill(
-            &self,
-            name: &str,
-            scope: harness_api::InstallScope,
-        ) -> Result<harness_api::InstallReport, harness_api::HarnessError> {
-            self.installs
-                .lock()
-                .unwrap()
-                .push((name.to_string(), scope));
-            Ok(harness_api::InstallReport {
-                skill: name.to_string(),
-                path: std::path::PathBuf::from("/skills").join(name),
-                source: Some(format!("owner/repo@{name}")),
-                files: Some(3),
-                updated: false,
-                output: String::new(),
-            })
-        }
-
-        async fn update_skill(
-            &self,
-            name: &str,
-            _scope: harness_api::InstallScope,
-        ) -> Result<harness_api::InstallReport, harness_api::HarnessError> {
-            Ok(harness_api::InstallReport {
-                skill: name.to_string(),
-                path: std::path::PathBuf::from("/skills").join(name),
-                source: None,
-                files: Some(3),
-                updated: true,
-                output: String::new(),
-            })
-        }
-
-        async fn remove_skill(
-            &self,
-            name: &str,
-            _scope: harness_api::InstallScope,
-        ) -> Result<harness_api::RemoveReport, harness_api::HarnessError> {
-            if let Some(error) = self.remove_error.lock().unwrap().clone() {
-                return Err(error);
-            }
-            Ok(harness_api::RemoveReport {
-                skill: name.to_string(),
-                paths: vec![std::path::PathBuf::from("/skills").join(name)],
-                output: String::new(),
-            })
-        }
-
-        async fn reload_extensions(
-            &self,
-        ) -> Result<harness_api::ReloadReport, harness_api::HarnessError> {
-            *self.reloads.lock().unwrap() += 1;
-            if let Some(error) = self.reload_error.lock().unwrap().clone() {
-                return Err(error);
-            }
-            let snapshot = self.snapshot();
-            Ok(harness_api::ReloadReport {
-                extensions: snapshot.extensions.clone(),
-                models: vec![model_info("stealth/glyph-cluster:free".into())],
-                tools: snapshot.tools.clone(),
-                model: snapshot.model.map(|model| (*model).clone()),
-                duration_ms: 42,
-            })
-        }
-
         fn set_thinking_level(&self, _level: ThinkingLevel) {}
 
         async fn credits(&self) -> Option<AccountCredits> {
@@ -1346,7 +1308,7 @@ mod tests {
         ModelInfo {
             id: ModelId::new("command-code", model),
             display_name: "Glyph Cluster".into(),
-            api_format: harness_api::ApiFormat::OpenAiChatCompletions,
+            api_format: harness_sdk::ApiFormat::OpenAiChatCompletions,
             context_window: 262_144,
             max_output_tokens: None,
             supports_reasoning: true,
@@ -1359,8 +1321,8 @@ mod tests {
     }
 
     /// The descriptors the mock runtime reports, mirroring the built-ins.
-    fn test_commands() -> Vec<harness_api::CommandDescriptor> {
-        use harness_api::CommandDescriptor;
+    fn test_commands() -> Vec<harness_sdk::CommandDescriptor> {
+        use harness_sdk::CommandDescriptor;
         vec![
             CommandDescriptor::new(
                 "reload",
@@ -1374,6 +1336,9 @@ mod tests {
             .with_alias("skill")
             .with_argument_hint("[search|info|update|remove] <name>"),
             CommandDescriptor::new("context", "write what is sent to the model"),
+            CommandDescriptor::new("session", "inspect or switch sessions")
+                .with_aliases(&["resume", "sessions", "switch"]),
+            CommandDescriptor::new("settings", "view and change application settings"),
             CommandDescriptor::new("help", "show this list"),
             CommandDescriptor::new("quit", "leave the interface").with_aliases(&["q", "exit"]),
         ]
@@ -1407,14 +1372,14 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut app = bootstrap(runtime.as_ref());
         app.icons = icons::IconPack::Ascii;
-        let mut messages = vec![Message::System(harness_api::SystemMessage::text("p", 0))];
+        let mut messages = vec![Message::System(harness_sdk::SystemMessage::text("p", 0))];
         for index in 0..400 {
-            messages.push(Message::User(harness_api::UserMessage::text(
+            messages.push(Message::User(harness_sdk::UserMessage::text(
                 format!("question {index} {}", "word ".repeat(30)),
                 0,
             )));
             let mut assistant = AssistantMessage::pending(
-                harness_api::ApiFormat::OpenAiChatCompletions,
+                harness_sdk::ApiFormat::OpenAiChatCompletions,
                 "command-code".into(),
                 "m",
                 ThinkingLevel::Off,
@@ -1458,7 +1423,7 @@ mod tests {
         // A streaming message whose one text block grows: same block count, new
         // content, so the frame must rebuild.
         let mut streaming = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
@@ -1535,7 +1500,7 @@ mod tests {
         // A new message does too.
         let mut snapshot = app.snapshot.clone();
         let mut messages = (*snapshot.messages).clone();
-        messages.push(Message::User(harness_api::UserMessage::text("again", 0)));
+        messages.push(Message::User(harness_sdk::UserMessage::text("again", 0)));
         snapshot.messages = Arc::new(messages);
         app.refresh(snapshot);
         render(&mut app, 60, 30);
@@ -1643,9 +1608,9 @@ mod tests {
         title: &str,
         workspace: &str,
         updated_at: i64,
-    ) -> harness_api::SessionSummary {
-        harness_api::SessionSummary::new(
-            harness_api::SessionMeta {
+    ) -> harness_sdk::SessionSummary {
+        harness_sdk::SessionSummary::new(
+            harness_sdk::SessionMeta {
                 version: 1,
                 id: id.into(),
                 name: String::new(),
@@ -1665,7 +1630,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tui-selector-{label}-{}-{}",
             std::process::id(),
-            harness_api::now_millis()
+            harness_sdk::now_millis()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir.display().to_string()
@@ -1781,7 +1746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slash_resume_opens_the_same_picker_as_ctrl_s() {
+    async fn slash_resume_is_dispatched_to_the_runtime_command() {
         let here = real_dir("slash-open");
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_sessions(vec![session("a", "in this project", &here, 10)]);
@@ -1789,49 +1754,46 @@ mod tests {
 
         submit(&mut app, runtime.as_ref(), "/resume").await;
 
-        let open = app.interactions.open().expect("the picker is open");
-        assert_eq!(open.request().title, "Resume a session");
-        assert_eq!(app.local_picker, Some(crate::app::LocalPicker::Sessions));
-        assert!(app.commands.iter().any(|command| command.name == "resume"));
-        assert!(runtime.resume_calls().is_empty(), "listing is not resuming");
+        // `/resume` is an alias on the runtime's one `/session` command: the
+        // interface does not register a second implementation for it.
+        assert!(
+            runtime
+                .command_calls()
+                .iter()
+                .any(|(name, args)| name == "resume" && args.is_empty()),
+            "{:?}",
+            runtime.command_calls()
+        );
+        assert!(app.local_picker.is_none());
     }
 
     #[tokio::test]
-    async fn slash_resume_follows_an_id_and_reports_an_unknown_one() {
+    async fn slash_resume_follows_an_id_through_the_runtime_command() {
         let here = real_dir("slash-id");
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_sessions(vec![
             session("keep-this", "in this project", &here, 10),
             session("keep-that", "in this project", &here, 20),
         ]);
+        runtime.set_outcome(
+            "resume",
+            harness_sdk::CommandOutcome::notice("resumed `in this project`"),
+        );
         let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
 
         submit(&mut app, runtime.as_ref(), "/resume keep-this").await;
-        assert_eq!(runtime.resume_calls(), vec!["keep-this".to_string()]);
+        assert!(
+            runtime
+                .command_calls()
+                .iter()
+                .any(|(name, args)| name == "resume" && args == "keep-this"),
+            "{:?}",
+            runtime.command_calls()
+        );
         assert!(
             app.notices
                 .iter()
                 .any(|notice| notice.contains("resumed `in this project`"))
-        );
-
-        // A prefix that names more than one session is refused, not guessed.
-        submit(&mut app, runtime.as_ref(), "/resume keep-").await;
-        assert!(
-            app.error
-                .as_deref()
-                .is_some_and(|error| error.contains("matches 2 sessions")),
-            "{:?}",
-            app.error
-        );
-        assert_eq!(runtime.resume_calls().len(), 1);
-
-        submit(&mut app, runtime.as_ref(), "/resume nope").await;
-        assert!(
-            app.error
-                .as_deref()
-                .is_some_and(|error| error.contains("no session matches")),
-            "{:?}",
-            app.error
         );
     }
 
@@ -1865,7 +1827,7 @@ mod tests {
         let here = real_dir("refused-home");
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_sessions(vec![session("a", "target", &here, 10)]);
-        runtime.fail_resume(harness_api::HarnessError::Message(
+        runtime.fail_resume(harness_sdk::HarnessError::Message(
             "session `a` is in use by process 42".into(),
         ));
         let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
@@ -1952,12 +1914,12 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_sessions(vec![session("a", "target", &here, 10)]);
         let mut app = bootstrap_at(runtime.as_ref(), std::path::PathBuf::from(&here));
-        app.interactions.requested(harness_api::PendingInteraction {
-            id: harness_api::InteractionId::new("policy-1"),
-            request: harness_api::InteractionRequest::text(
-                harness_api::InteractionOrigin::new("policy"),
+        app.interactions.requested(harness_sdk::PendingInteraction {
+            id: harness_sdk::InteractionId::new("policy-1"),
+            request: harness_sdk::InteractionRequest::text(
+                harness_sdk::InteractionOrigin::new("policy"),
                 "allow this?",
-                harness_api::TextSpec::new("Answer"),
+                harness_sdk::TextSpec::new("Answer"),
             ),
             session: None,
             created_at: 0,
@@ -2046,7 +2008,7 @@ mod tests {
         snapshot.run_id = Some(RunId::new("run-1"));
         snapshot.status = AgentStatus::Streaming;
         let mut partial = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "stealth/glyph-cluster:free",
             ThinkingLevel::Off,
@@ -2054,7 +2016,7 @@ mod tests {
         partial.content.push(Content::text("HARNESS_OK"));
         snapshot.streaming_message = Some(Arc::new(partial));
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("be terse", 0)),
+            Message::System(harness_sdk::SystemMessage::text("be terse", 0)),
             Message::user_text("Reply with exactly: HARNESS_OK"),
         ]);
 
@@ -2086,15 +2048,15 @@ mod tests {
         snapshot.status = AgentStatus::Error;
         snapshot.error_message = Some("Operation aborted".into());
         let mut assistant = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
         );
-        assistant.stop_reason = harness_api::StopReason::Aborted;
+        assistant.stop_reason = harness_sdk::StopReason::Aborted;
         assistant.error_message = Some("Operation aborted".into());
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
             Message::Assistant(assistant),
         ]);
         let mut app = bootstrap(runtime.as_ref());
@@ -2167,7 +2129,7 @@ mod tests {
 
         let mut running = runtime.snapshot();
         running.run_id = Some(RunId::new("run-1"));
-        running.status = harness_api::AgentStatus::Streaming;
+        running.status = harness_sdk::AgentStatus::Streaming;
         runtime.set_snapshot(running);
         app.refresh(runtime.snapshot());
 
@@ -2194,7 +2156,7 @@ mod tests {
         let mut app = bootstrap(runtime.as_ref());
         let mut settling = runtime.snapshot();
         settling.run_id = Some(RunId::new("run-1"));
-        settling.status = harness_api::AgentStatus::Error;
+        settling.status = harness_sdk::AgentStatus::Error;
         runtime.set_snapshot(settling);
         app.refresh(runtime.snapshot());
 
@@ -2213,11 +2175,11 @@ mod tests {
         // would be posted into a run that is past its last drain, so the text is
         // handed back with an explanation instead of vanishing.
         let runtime = MockRuntime::new(snapshot_with(true));
-        runtime.fail_prompt(harness_api::HarnessError::AlreadyRunning);
+        runtime.fail_prompt(harness_sdk::HarnessError::AlreadyRunning);
         let mut app = bootstrap(runtime.as_ref());
         let mut settling = runtime.snapshot();
         settling.run_id = Some(RunId::new("run-1"));
-        settling.status = harness_api::AgentStatus::Idle;
+        settling.status = harness_sdk::AgentStatus::Idle;
         runtime.set_snapshot(settling);
         app.refresh(runtime.snapshot());
 
@@ -2250,7 +2212,7 @@ mod tests {
 
         let mut running = runtime.snapshot();
         running.run_id = Some(RunId::new("run-1"));
-        running.status = harness_api::AgentStatus::Streaming;
+        running.status = harness_sdk::AgentStatus::Streaming;
         runtime.set_snapshot(running);
         app.refresh(runtime.snapshot());
         handle_key(
@@ -2287,14 +2249,14 @@ mod tests {
 
         let mut updated = runtime.snapshot();
         updated.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
             Message::user_text("hi"),
         ]);
         runtime.set_snapshot(updated);
         apply_harness_event(
             &mut app,
             runtime.as_ref(),
-            &HarnessEvent::Agent(harness_api::AgentEvent::MessageEnd {
+            &HarnessEvent::Agent(harness_sdk::AgentEvent::MessageEnd {
                 message: Arc::new(Message::user_text("hi")),
             }),
         );
@@ -2326,12 +2288,18 @@ mod tests {
     async fn commands_rejected_by_the_runtime_are_shown() {
         struct FailingRuntime(Arc<MockRuntime>);
 
-        impl harness_api::InteractionHost for FailingRuntime {}
+        impl harness_sdk::InteractionHost for FailingRuntime {}
 
         #[async_trait]
-        impl harness_api::CommandApi for FailingRuntime {
+        impl harness_sdk::CommandApi for FailingRuntime {
             fn command_snapshot(&self) -> AgentSnapshot {
                 self.0.snapshot()
+            }
+
+            async fn reload_extensions(
+                &self,
+            ) -> Result<harness_sdk::ReloadReport, harness_sdk::HarnessError> {
+                Err(harness_sdk::HarnessError::NoModel)
             }
         }
 
@@ -2346,14 +2314,14 @@ mod tests {
             fn subscribe_with_replay(&self) -> Subscription {
                 self.0.subscribe_with_replay()
             }
-            async fn prompt(&self, _text: String) -> Result<RunId, harness_api::HarnessError> {
-                Err(harness_api::HarnessError::NoModel)
+            async fn prompt(&self, _text: String) -> Result<RunId, harness_sdk::HarnessError> {
+                Err(harness_sdk::HarnessError::NoModel)
             }
-            async fn continue_run(&self) -> Result<RunId, harness_api::HarnessError> {
-                Err(harness_api::HarnessError::NoModel)
+            async fn continue_run(&self) -> Result<RunId, harness_sdk::HarnessError> {
+                Err(harness_sdk::HarnessError::NoModel)
             }
-            fn steer(&self, _text: String) -> Result<(), harness_api::HarnessError> {
-                Err(harness_api::HarnessError::NoModel)
+            fn steer(&self, _text: String) -> Result<(), harness_sdk::HarnessError> {
+                Err(harness_sdk::HarnessError::NoModel)
             }
             fn follow_up(&self, _text: String) {}
             fn abort(&self) {}
@@ -2366,19 +2334,14 @@ mod tests {
             async fn set_model(
                 &self,
                 _id: ModelId,
-            ) -> Result<ModelInfo, harness_api::HarnessError> {
-                Err(harness_api::HarnessError::NoModel)
+            ) -> Result<ModelInfo, harness_sdk::HarnessError> {
+                Err(harness_sdk::HarnessError::NoModel)
             }
             async fn models(&self) -> Vec<ModelInfo> {
                 Vec::new()
             }
             fn providers(&self) -> Vec<ProviderMetadata> {
                 Vec::new()
-            }
-            async fn reload_extensions(
-                &self,
-            ) -> Result<harness_api::ReloadReport, harness_api::HarnessError> {
-                Err(harness_api::HarnessError::NoModel)
             }
             fn set_thinking_level(&self, _level: ThinkingLevel) {}
             async fn credits(&self) -> Option<AccountCredits> {
@@ -2429,13 +2392,13 @@ mod tests {
         let mut messages = (*snapshot.messages).clone();
         // The transcript always starts with the system prompt; the renderer skips
         // it and draws everything after it.
-        messages.push(Message::System(harness_api::SystemMessage::text(
+        messages.push(Message::System(harness_sdk::SystemMessage::text(
             "system prompt",
             0,
         )));
         messages.push(Message::user_text("the earlier prompt"));
         messages.push(Message::Assistant(AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "stealth/glyph-cluster:free",
             ThinkingLevel::Off,
@@ -2526,7 +2489,7 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_outcome(
             "reload",
-            harness_api::CommandOutcome::error("/reload failed: agent is already processing a run"),
+            harness_sdk::CommandOutcome::error("/reload failed: agent is already processing a run"),
         );
         let mut app = bootstrap(runtime.as_ref());
 
@@ -2679,8 +2642,8 @@ mod tests {
 
         let mut snapshot = snapshot_with(true);
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
-            Message::User(harness_api::UserMessage {
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
+            Message::User(harness_sdk::UserMessage {
                 content: vec![Content::text(composed)],
                 timestamp: 0,
             }),
@@ -2828,8 +2791,8 @@ mod tests {
         assert!(!app.completion_open());
     }
 
-    fn tool_descriptor(name: &str, label: &str) -> harness_api::ToolDescriptor {
-        harness_api::ToolDescriptor {
+    fn tool_descriptor(name: &str, label: &str) -> harness_sdk::ToolDescriptor {
+        harness_sdk::ToolDescriptor {
             name: name.into(),
             label: label.into(),
             description: format!("{name} tool"),
@@ -2890,10 +2853,10 @@ mod tests {
     /// A snapshot carrying two skills, one of them already active.
     fn snapshot_with_skills() -> AgentSnapshot {
         let mut snapshot = snapshot_with(true);
-        let mut pdf = harness_api::SkillState {
-            name: harness_api::SkillName::new("pdf-tools").expect("name"),
+        let mut pdf = harness_sdk::SkillState {
+            name: harness_sdk::SkillName::new("pdf-tools").expect("name"),
             description: "Extract text from PDFs".into(),
-            source: harness_api::SkillSource::Project,
+            source: harness_sdk::SkillSource::Project,
             user_invocable: true,
             disable_model_invocation: false,
             allowed_tools: vec!["bash".into()],
@@ -2902,7 +2865,7 @@ mod tests {
             compatibility: None,
             root: Some(std::path::PathBuf::from("/skills/pdf-tools")),
             instructions_bytes: 120,
-            resources: harness_api::SkillResources::default(),
+            resources: harness_sdk::SkillResources::default(),
             diagnostics: Vec::new(),
             active: false,
             arguments: None,
@@ -2911,7 +2874,7 @@ mod tests {
         pdf.active = true;
         pdf.arguments = Some("report.pdf".into());
         let mut second = pdf.clone();
-        second.name = harness_api::SkillName::new("frontend-design").expect("name");
+        second.name = harness_sdk::SkillName::new("frontend-design").expect("name");
         second.description = "Distinctive visual design".into();
         second.active = false;
         second.arguments = None;
@@ -3094,12 +3057,19 @@ mod tests {
                 .map(|candidate| candidate.value.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "/context", "/help", "/quit", "/reload", "/resume", "/skills", "/tools"
+                "/context",
+                "/help",
+                "/quit",
+                "/reload",
+                "/session",
+                "/settings",
+                "/skills",
+                "/tools"
             ],
         );
         let screen = render_ascii(&mut app, 100, 30);
         assert!(
-            screen.contains("/command · 7"),
+            screen.contains("/command · 8"),
             "the menu has a header:\n{screen}"
         );
         assert!(screen.contains("re-run the extension lifecycle"));
@@ -3178,32 +3148,32 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut snapshot = runtime.snapshot();
         let mut assistant = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
         );
         assistant
             .content
-            .push(Content::Thinking(harness_api::ThinkingContent::new(
+            .push(Content::Thinking(harness_sdk::ThinkingContent::new(
                 "weighing the options",
             )));
         assistant
             .content
-            .push(Content::ToolCall(harness_api::ToolCall::new(
+            .push(Content::ToolCall(harness_sdk::ToolCall::new(
                 "1",
                 "bash",
                 serde_json::json!({"command": "ls"}),
             )));
         assistant.content.push(Content::text("here is the answer"));
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
-            Message::User(harness_api::UserMessage {
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
+            Message::User(harness_sdk::UserMessage {
                 content: vec![Content::text("do the thing")],
                 timestamp: 0,
             }),
             Message::Assistant(assistant),
-            Message::ToolResult(harness_api::ToolResultMessage {
+            Message::ToolResult(harness_sdk::ToolResultMessage {
                 tool_call_id: "1".into(),
                 tool_name: "bash".into(),
                 content: vec![Content::text("file-a\nfile-b")],
@@ -3264,8 +3234,8 @@ mod tests {
         // the conversation: a card with a failed footer, not a local-only band.
         let mut snapshot = conversation_snapshot();
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
-            Message::ToolResult(harness_api::ToolResultMessage {
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
+            Message::ToolResult(harness_sdk::ToolResultMessage {
                 tool_call_id: "1".into(),
                 tool_name: "bash".into(),
                 content: vec![Content::text("permission denied")],
@@ -3523,20 +3493,20 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut snapshot = runtime.snapshot();
         let mut assistant = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
         );
         assistant.content.push(Content::text("agent words"));
         let mut failed = assistant.clone();
-        failed.stop_reason = harness_api::StopReason::Error;
+        failed.stop_reason = harness_sdk::StopReason::Error;
         failed.content = Vec::new();
         failed.error_message = Some("boom happened".into());
 
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
-            Message::User(harness_api::UserMessage {
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
+            Message::User(harness_sdk::UserMessage {
                 content: vec![Content::text("user words")],
                 timestamp: 0,
             }),
@@ -3581,33 +3551,33 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         let mut snapshot = runtime.snapshot();
         let mut assistant = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
         );
         let _ = &mut assistant;
         snapshot.messages = Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
             Message::Assistant(assistant),
         ]);
         // Two tool calls on separate lines so each has its own color.
         let mut with_tools = AssistantMessage::pending(
-            harness_api::ApiFormat::OpenAiChatCompletions,
+            harness_sdk::ApiFormat::OpenAiChatCompletions,
             "command-code".into(),
             "m",
             ThinkingLevel::Off,
         );
         with_tools
             .content
-            .push(Content::ToolCall(harness_api::ToolCall::new(
+            .push(Content::ToolCall(harness_sdk::ToolCall::new(
                 "1",
                 "read",
                 serde_json::json!({}),
             )));
         with_tools
             .content
-            .push(Content::ToolCall(harness_api::ToolCall::new(
+            .push(Content::ToolCall(harness_sdk::ToolCall::new(
                 "2",
                 "mystery",
                 serde_json::json!({}),
@@ -3684,23 +3654,23 @@ mod tests {
 
     // -------------------------------------------------------- interactions
 
-    fn interaction_request(title: &str) -> harness_api::InteractionRequest {
-        harness_api::InteractionRequest::select_one(
-            harness_api::InteractionOrigin::new("test"),
+    fn interaction_request(title: &str) -> harness_sdk::InteractionRequest {
+        harness_sdk::InteractionRequest::select_one(
+            harness_sdk::InteractionOrigin::new("test"),
             title,
-            harness_api::SelectSpec::one(vec![
-                harness_api::InteractionOption::new("first", "First").described("the first one"),
-                harness_api::InteractionOption::new("second", "Second").default_selected(),
+            harness_sdk::SelectSpec::one(vec![
+                harness_sdk::InteractionOption::new("first", "First").described("the first one"),
+                harness_sdk::InteractionOption::new("second", "Second").default_selected(),
             ]),
         )
     }
 
     fn pending_request(
         id: &str,
-        request: harness_api::InteractionRequest,
-    ) -> harness_api::PendingInteraction {
-        harness_api::PendingInteraction {
-            id: harness_api::InteractionId::new(id),
+        request: harness_sdk::InteractionRequest,
+    ) -> harness_sdk::PendingInteraction {
+        harness_sdk::PendingInteraction {
+            id: harness_sdk::InteractionId::new(id),
             request,
             session: Some("session-1".into()),
             created_at: 0,
@@ -3708,11 +3678,11 @@ mod tests {
     }
 
     fn interaction_event(
-        kind: harness_api::InteractionEventKind,
-        pending: harness_api::PendingInteraction,
-        outcome: Option<harness_api::InteractionOutcome>,
+        kind: harness_sdk::InteractionEventKind,
+        pending: harness_sdk::PendingInteraction,
+        outcome: Option<harness_sdk::InteractionOutcome>,
     ) -> HarnessEvent {
-        HarnessEvent::Interaction(harness_api::InteractionEvent {
+        HarnessEvent::Interaction(harness_sdk::InteractionEvent {
             kind,
             pending,
             outcome,
@@ -3751,8 +3721,8 @@ mod tests {
         // history is seeded from the transcript the session restored.
         let mut snapshot = snapshot_with(true);
         snapshot.messages = std::sync::Arc::new(vec![
-            Message::System(harness_api::SystemMessage::text("p", 0)),
-            Message::User(harness_api::UserMessage {
+            Message::System(harness_sdk::SystemMessage::text("p", 0)),
+            Message::User(harness_sdk::UserMessage {
                 content: vec![Content::text("earlier prompt")],
                 timestamp: 0,
             }),
@@ -3941,7 +3911,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", request),
                 None,
             ),
@@ -4000,7 +3970,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", request),
                 None,
             ),
@@ -4028,7 +3998,7 @@ mod tests {
         assert_eq!(responses[0].id.as_str(), "int-1");
         assert_eq!(
             responses[0].answer,
-            harness_api::InteractionAnswer::selected("second"),
+            harness_sdk::InteractionAnswer::selected("second"),
             "enter answers the preselected option"
         );
         assert!(!app.interactions.is_open(), "the popup closes on an answer");
@@ -4042,7 +4012,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", interaction_request("pick")),
                 None,
             ),
@@ -4055,8 +4025,8 @@ mod tests {
         assert_eq!(
             runtime.interaction_cancels(),
             vec![(
-                harness_api::InteractionId::new("int-1"),
-                harness_api::CancellationReason::User
+                harness_sdk::InteractionId::new("int-1"),
+                harness_sdk::CancellationReason::User
             )]
         );
         assert!(!app.interactions.is_open());
@@ -4071,7 +4041,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", request),
                 None,
             ),
@@ -4099,7 +4069,7 @@ mod tests {
                 &mut app,
                 runtime.as_ref(),
                 &interaction_event(
-                    harness_api::InteractionEventKind::Requested,
+                    harness_sdk::InteractionEventKind::Requested,
                     pending_request(id, interaction_request(title)),
                     None,
                 ),
@@ -4134,19 +4104,19 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending.clone(),
                 None,
             ),
         );
-        let outcome = harness_api::InteractionOutcome::responded(
-            harness_api::InteractionAnswer::selected("first"),
+        let outcome = harness_sdk::InteractionOutcome::responded(
+            harness_sdk::InteractionAnswer::selected("first"),
         );
         apply_harness_event(
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Resolved,
+                harness_sdk::InteractionEventKind::Resolved,
                 pending,
                 Some(outcome),
             ),
@@ -4157,9 +4127,9 @@ mod tests {
     #[tokio::test]
     async fn a_rejected_answer_keeps_the_popup_open_with_the_reason() {
         let runtime = MockRuntime::new(snapshot_with(true));
-        runtime.fail_respond(harness_api::HarnessError::Interaction(
-            harness_api::InteractionError::AlreadyResolved {
-                id: harness_api::InteractionId::new("int-1"),
+        runtime.fail_respond(harness_sdk::HarnessError::Interaction(
+            harness_sdk::InteractionError::AlreadyResolved {
+                id: harness_sdk::InteractionId::new("int-1"),
             },
         ));
         let mut app = bootstrap(runtime.as_ref());
@@ -4167,7 +4137,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", interaction_request("pick")),
                 None,
             ),
@@ -4206,7 +4176,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", interaction_request("pick")),
                 None,
             ),
@@ -4230,7 +4200,7 @@ mod tests {
             &mut app,
             runtime.as_ref(),
             &interaction_event(
-                harness_api::InteractionEventKind::Requested,
+                harness_sdk::InteractionEventKind::Requested,
                 pending_request("int-1", interaction_request("pick")),
                 None,
             ),
@@ -4250,7 +4220,7 @@ mod tests {
         let runtime = MockRuntime::new(snapshot_with(true));
         runtime.set_outcome(
             "reload",
-            harness_api::CommandOutcome::notice("reloaded now"),
+            harness_sdk::CommandOutcome::notice("reloaded now"),
         );
         let mut app = bootstrap(runtime.as_ref());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

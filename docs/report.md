@@ -25,15 +25,27 @@ there rather than softened.
 ### Workspace
 
 ```text
-crates/harness-api/                             10.9k LOC  public contract, no I/O
-crates/harness-core/                            20.9k LOC  runtime, extension host, tests
-crates/provider-protocols/                      1.6k LOC   shared transport: SSE, the stream driver, retry, errors, usage, tests
-extensions/command-code-provider-no-official/    5.1k LOC   provider extension: catalog, routes, wire vocabularies, tests
-extensions/guardrails/                           8.8k LOC   security extension: policy, bash tool, analyzer, launcher, tests
-extensions/agent-tui/                           14.4k LOC  frontend, designs, layout, render cache, tests
-app/own-harness/                                 3.6k LOC   composition binary
-                                                65.3k lines of Rust (tests included)
+crates/harness-core/                            45.9k LOC  engine: contract, runtime, providers,
+                                                            tools, sessions, extension host, tests
+crates/harness-sdk/                              0.5k LOC   extension kit: contract facade, provider
+                                                            adapters, lifecycle, process wire
+extensions/command-code-provider-no-official/    3.6k LOC   provider extension: vendor facts, catalog,
+                                                            routes, auth, tests
+extensions/guardrails/                           8.8k LOC   security extension: policy, bash tool,
+                                                            analyzer, launcher, tests
+extensions/agent-tui/                           14.8k LOC  frontend, designs, layout, render cache, tests
+app/own-harness/                                 4.5k LOC   composition binary
+                                                ≈78k lines of Rust (tests included)
 ```
+
+The engine is the current shape of the consolidation: the former contract,
+shared provider protocols, extension packages and wire now live inside
+`harness-core` as `api/`, `providers/protocols`, `providers/transport`,
+`extensions/loading`, `extensions/discovery`, `extensions/lifecycle` and
+`extensions/protocol`. `harness-sdk` is the extension-facing facade over that
+engine, and the extensions import only `harness_sdk::…`. This is the architecture
+recorded by the rest of this document and enforced by `scripts/check.sh`; the
+sections that describe the build at an earlier date keep their measurements.
 
 ### Implemented features
 
@@ -250,7 +262,7 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 | Security | A workspace `guardrails/config.md` could set `redact: false`, `sandbox.mode: off`, `network: allow`, `launcher`, `sensitive.allow`, and redefine a built-in mode | `Source::may_weaken` gates every weakening key; built-in modes are immutable |
 | Security | `bash` children inherited the environment, so `printenv \| base64` reached the transcript | a constructed allowlist environment; `printenv`/`env` gained an `environment` mode effect |
 | Security | `Config` derived `Debug` over the API key; `/skills remove` joined an unvalidated name; `/context` wrote with the umask | manual `Debug`, one-segment validation, private atomic write |
-| Providers | ~1,020 of the three decoders' 1,118 lines were the same frame loop, retry, finish and fail sequences | `provider-protocols::wire` (`Format` + `drive`), with a cross-protocol equivalence test written first |
+| Providers | ~1,020 of the three decoders' 1,118 lines were the same frame loop, retry, finish and fail sequences | `harness_core::providers::protocols::wire` (`Format` + `drive`), with a cross-protocol equivalence test written first |
 | Providers | `ProviderError::ZdrUnavailable` named one vendor's feature in the shared contract | `ProviderError::Refused { code, model, message }` |
 | Providers | A second retry policy and an unused validator sat dead in the vendor crate | deleted |
 | Performance | `estimate_tokens` serialised the whole transcript per request | a length walk: 896 µs → 28 µs, and never under-counts |
@@ -259,7 +271,7 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 | Maintainability | `CommandContext` handed every command the whole 48-method frontend | a 12-method `CommandApi`; the two composition commands opt in to the full one |
 | Maintainability | The prompt caret and box counted characters, not columns | `Input::cursor_column`/`visible` over `unicode-width` |
 | Maintainability | Boxes, rules and popup sizes were built four ways; three key tables; two advertised bindings did nothing | `layout::FrameGlyphs`/`box_row`/`popup_size`; one `KEY_TABLE`; `Esc`×2 and `Ctrl+C`×2 implemented, `Alt+C` via OSC 52 |
-| Gates | The boundary check missed dev-deps, target tables, `--all-features`, table-form manifests and case; `harness-api` inherited `tokio`'s `rt-multi-thread`/`process`/`signal` | the gate covers all of it and asserts `harness-api` enables `sync` only |
+| Gates | The boundary check missed dev-deps, target tables, `--all-features`, table-form manifests and case | the gate covers all of it, rejects obsolete crate names and directories, and asserts the engine→SDK and extension→engine edges stay one-way |
 | Tests | The Landlock suite skipped silently; the retry tests slept 4 s; four failure paths untested | `GUARDRAILS_REQUIRE_LANDLOCK=1`, a paused clock, and `tests/failure_paths.rs` |
 | Usability | The binary refused to start without `CMD_API_KEY`, so there was no interface in which to sign in | a credential is a sign-in state: the provider registers itself as unavailable, and `/login` supplies it |
 | Usability | The provider hard-coded one credential source (two env vars) | env → stored credential → the official CLI's auth file, with `/login`/`/logout` and a `CredentialStore` contract |
@@ -271,20 +283,19 @@ The measured numbers are in [`docs/benchmarks/`](benchmarks/).
 ```text
 cargo fmt --all --check                                  clean
 cargo clippy --workspace --all-targets -- -D warnings    clean
-cargo test --workspace                                   957 passed, 0 failed, 1 ignored
+cargo test --workspace                                   971 passed, 0 failed, 1 ignored
 cargo build --workspace                                  clean
 ```
 
-Test distribution (measured with `cargo test -p <crate>`, summing every test
-binary): `harness-api` 78, `harness-core` 272 (65 unit + 207 integration),
-`provider-protocols` 32 (22 unit + 10 transport over wiremock),
-`harness-extension-protocol` 10, `harness-extensions` 63 (44 unit + 6 build-cache
-against a real cargo + 11 host tests against a real extension binary + 2 provider
-host tests), `command-code-provider-no-official` 88 (50 unit + 5 cross-protocol
-equivalence + 32 HTTP integration + 1 live), `guardrails` 121 (111 unit + 2
-launcher unit + 8 real-Landlock integration), `agent-tui` 239 (plus 1 ignored
-measurement), `own-harness` 54 (41 + 3 environment source + 10 end-to-end through
-the real runtime and the `bash` tool registered by guardrails).
+Test distribution after the consolidation (measured with `cargo test -p <crate>`,
+summing every test binary): `harness-core` 493 plus 1 doc test — the contract,
+runtime, provider transport, protocol equivalence and package suites are now one
+crate; `harness-sdk` 3 plus 2 doc tests (the surface test proves a provider,
+tool, command, policy and hook are implementable from the SDK alone);
+`command-code-provider-no-official` 62 (29 unit + 1 registration + 32 HTTP
+integration, plus the opt-in live test); `guardrails` 121 (111 unit + 2 launcher
+unit + 8 real-Landlock integration); `agent-tui` 239 (plus 1 ignored measurement);
+`own-harness` 48.
 
 ### Packaging and the installed layout
 
@@ -334,7 +345,7 @@ system-wide `pacman -U`.
 
 ```text
 cargo test -p harness-core --test sessions             19 passed (listing, filtering, liveness, resume)
-cargo test -p agent-tui                                239 passed (picker chrome, selector rows, Ctrl+S and /resume flow, masked secret fields)
+cargo test -p agent-tui                                239 passed (picker chrome, selector rows, Ctrl+S and /session flow, masked secret fields)
 ./scripts/e2e-sessions-zellij.sh                       16 passed, 0 failed (real TUI, scripted provider)
 ```
 
@@ -386,15 +397,17 @@ regions as indented rows.
 Architecture assertions in `scripts/check.sh`:
 
 ```text
-harness-core                        no reqwest eventsource-stream ratatui crossterm
-                                    command-code-provider-no-official agent-tui
-harness-api                         no harness-core reqwest ratatui crossterm
-agent-tui                           no harness-core reqwest command-code-provider-no-official
-command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
-guardrails                          no harness-core reqwest ratatui crossterm
-                                    command-code-provider-no-official agent-tui
+harness-core                        no ratatui crossterm command-code-provider-no-official
+                                    agent-tui guardrails harness-sdk
+harness-sdk                         no ratatui crossterm command-code-provider-no-official
+                                    agent-tui guardrails
+agent-tui                           no command-code-provider-no-official
+command-code-provider-no-official   no ratatui crossterm agent-tui
+guardrails                          no ratatui crossterm command-code-provider-no-official
+                                    agent-tui
 no extension names in crates/       clean
 extensions never reference harness-core  clean
+no obsolete crates                  clean
 no unsafe code                      clean
 ```
 
@@ -402,16 +415,17 @@ no unsafe code                      clean
 
 ```text
 cargo test -p harness-core --test interaction          22 passed (contract through plain frontends)
-cargo test -p harness-api --lib                        72 passed, including the interaction contract
-cargo test -p agent-tui                                231 passed (queue, block layout, keys, selector)
+cargo test -p harness-core --lib                       248 passed (contract + runtime unit tests, including interactions)
+cargo test -p agent-tui                                239 passed (queue, block layout, keys, selector)
 ```
 
 An interaction is a request the *runtime* makes and *a frontend* answers: one
 choice, many choices, a text field, a form, a confirmation, each with optional
-required notes. Validation lives in `harness-api` (a single choice accepts one
-enabled option, required notes are enforced, an impossible request is refused
-before it is offered); routing, replay for a late frontend, cancellation and
-timeouts live in the hub in `harness-core`; the terminal block is one component
+required notes. Validation lives in the contract (`harness-core/src/api`; a
+single choice accepts one enabled option, required notes are enforced, an
+impossible request is refused before it is offered); routing, replay for a late
+frontend, cancellation and timeouts live in the runtime hub; the terminal block
+is one component
 in `agent-tui` that any capability reuses — the Guardrails `ask` and the
 `/model` command are two callers of the same code, and the session picker is a
 third that the interface opens for itself (`Queue::open_local`).
@@ -459,9 +473,10 @@ run against the deterministic provider, so it does not depend on live quota.
 ### Guardrails
 
 ```text
-cargo test -p guardrails                              117 passed (107 unit, 2 launcher, 8 real Landlock)
+cargo test -p guardrails                              121 passed (111 unit, 2 launcher, 8 real Landlock)
 cargo test -p harness-core --test policy_gateway      12 passed (the gateway through the public API)
-cargo test -p harness-core --lib policy               10 passed (merge + session workspace)
+cargo test -p harness-core --lib policy               6 passed (decision merge and ask flow)
+cargo test -p harness-core --lib workspace            8 passed (session scratch isolation and ownership)
 cargo test -p own-harness --test guardrails_end_to_end 10 passed (real runtime + policy + bash + redaction)
 ./target/debug/own-harness-sandbox --probe            landlock fully enforced
 ```
@@ -852,12 +867,14 @@ Summarised from `docs/limitations.md`:
   and it is refused while a run is active.
 * One transcript per harness: sessions persist (opt-in `session_dir`) and
   compaction has one active checkpoint; branching is out of scope.
-* No dynamic extension loading; extensions are compile-time crates registered by
+* No dynamic library loading. Provider packages are separate processes speaking
+  the versioned wire; linked-in extensions are compile-time crates registered by
   the composition layer.
 * Tool arguments are validated as "must be a JSON object", not against their full
   JSON Schema.
-* Only provider and frontend capabilities are implemented; the registry is ready
-  for the rest.
+* Providers, frontends, tools, commands, policies, modes and skills are
+  implemented; storage, context, middleware and observability are reserved in the
+  capability registry.
 
 ## 6. Commands
 

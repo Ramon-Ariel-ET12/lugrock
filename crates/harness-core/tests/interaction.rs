@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult, CancellationReason, Frontend,
     FrontendApi, FrontendError, FrontendManifest, HarnessError, HarnessEvent, HarnessExtension,
     InteractionAnswer, InteractionError, InteractionEvent, InteractionEventKind, InteractionHost,
@@ -119,20 +119,20 @@ struct FrontendExtension {
 
 #[async_trait]
 impl HarnessExtension for FrontendExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new(
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new(
             format!("{}-extension", self.frontend.id),
             self.frontend.id,
             "0.1.0",
             "scripted test frontend",
         )
-        .with_capability(harness_api::CapabilityKind::Frontend)
+        .with_capability(harness_core::api::CapabilityKind::Frontend)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         let frontend: Arc<dyn Frontend> = self.frontend.clone();
         context.register_frontend(frontend)
     }
@@ -809,7 +809,7 @@ impl BeforeToolCallHook for PermissionHook {
             ]),
         )
         .with_description(format!("arguments: {}", context.args))
-        .with_severity(harness_api::InteractionSeverity::Danger)
+        .with_severity(harness_core::api::InteractionSeverity::Danger)
         .without_cancel();
         let outcome = interactions
             .request_interaction(request, cancel)
@@ -831,7 +831,7 @@ fn tool_scripts() -> Vec<TurnScript> {
     ]
 }
 
-fn tool_result_messages(harness: &Harness) -> Vec<harness_api::ToolResultMessage> {
+fn tool_result_messages(harness: &Harness) -> Vec<harness_core::api::ToolResultMessage> {
     harness
         .snapshot()
         .messages
@@ -861,7 +861,7 @@ async fn a_hook_can_deny_a_tool_call_through_an_interaction() {
     let text = results[0]
         .content
         .iter()
-        .filter_map(harness_api::Content::as_text)
+        .filter_map(harness_core::api::Content::as_text)
         .collect::<String>();
     assert!(text.contains("blocked by the permission prompt"), "{text}");
     assert!(!text.contains("the tool ran"), "the tool never executed");
@@ -889,7 +889,7 @@ async fn a_hook_can_allow_a_tool_call_through_an_interaction() {
     let text = results[0]
         .content
         .iter()
-        .filter_map(harness_api::Content::as_text)
+        .filter_map(harness_core::api::Content::as_text)
         .collect::<String>();
     assert_eq!(text, "the tool ran");
     assert_eq!(
@@ -905,8 +905,8 @@ struct AskingTool;
 
 #[async_trait]
 impl Tool for AskingTool {
-    fn descriptor(&self) -> harness_api::ToolDescriptor {
-        harness_api::ToolDescriptor {
+    fn descriptor(&self) -> harness_core::api::ToolDescriptor {
+        harness_core::api::ToolDescriptor {
             name: "ask".into(),
             label: "ask".into(),
             description: "asks the user".into(),
@@ -955,7 +955,7 @@ async fn a_tool_can_ask_the_user_and_use_the_answer() {
     let text = results[0]
         .content
         .iter()
-        .filter_map(harness_api::Content::as_text)
+        .filter_map(harness_core::api::Content::as_text)
         .collect::<String>();
     assert_eq!(text, "hello ramon");
     harness.shutdown().await;

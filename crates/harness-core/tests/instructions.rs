@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use harness_api::Message;
+use harness_core::api::Message;
 use harness_core::{Harness, HarnessConfig};
 
 use support::{MockProvider, MockProviderExtension, TurnScript};

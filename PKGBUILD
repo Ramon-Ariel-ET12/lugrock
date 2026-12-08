@@ -5,7 +5,7 @@
 #
 #   /usr/bin/own-harness                        the runtime
 #   /usr/lib/own-harness/own-harness-sandbox    the Landlock launcher the runtime spawns
-#   /usr/share/own-harness/sdk/                 the contract and the protocol, for compiling
+#   /usr/share/own-harness/sdk/                 the engine and the SDK, for compiling packages
 #   /usr/lib/own-harness/extensions/<id>/       one directory per bundled extension
 #
 # and nothing else. The system extension root is under /usr/lib because it holds
@@ -99,16 +99,16 @@ package() {
     install -Dm755 "target/release/own-harness-sandbox" \
         "$pkgdir/usr/lib/own-harness/own-harness-sandbox"
 
-    # The SDK, as source: the contract and the protocol an extension speaks. A
-    # package declares
-    #     harness-api = { path = "sdk/harness-api" }
-    #     harness-extension-protocol = { path = "sdk/harness-extension-protocol" }
-    # and the host links the install directory into the build tree, so the same
-    # manifest works for a system package (root-owned, read-only) and a user one.
-    # Only the manifests and sources are installed: no target directory, no
+    # The SDK, as source: the engine and its extension-facing facade. A package
+    # declares
+    #     harness-sdk = { path = "sdk/harness-sdk" }
+    # and the SDK's own manifest points at `../harness-core`, which is installed
+    # beside it. The host links the install directory into the build tree, so the
+    # same manifest works for a system package (root-owned, read-only) and a user
+    # one. Only the manifests and sources are installed: no target directory, no
     # examples, nothing that would make cargo write inside /usr/share.
     local crate sdk
-    for crate in harness-api harness-extension-protocol; do
+    for crate in harness-core harness-sdk; do
         sdk="$pkgdir/usr/share/own-harness/sdk/$crate"
         install -d "$sdk"
         install -Dm644 "crates/$crate/Cargo.toml" "$sdk/Cargo.toml"

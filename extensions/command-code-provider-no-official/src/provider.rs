@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     AccountCredits, AssistantMessage, AuthMethod, AuthMethodKind, CompletionRequest, CostClass,
     Credential, CreditsCapability, ExtensionError, HarnessError, InteractionRequest, ModelId,
     ModelInfo, Provider, ProviderError, ProviderMetadata, ProviderStream, TextSpec, Timestamp,
@@ -21,7 +21,8 @@ use crate::catalog::{
     verified_free,
 };
 use crate::config::{ANTHROPIC_VERSION, Config, ZDR_REFUSAL_CODE};
-use crate::protocol::{chat, messages, open_sse_with, responses};
+use harness_sdk::provider::protocols::{chat, messages, responses};
+use harness_sdk::provider::transport::{classify_with, open_sse_with};
 
 /// Extension version reported by provider metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,7 +33,8 @@ const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Cached catalog state, replaced atomically after a successful refresh.
 #[derive(Debug, Default)]
 struct CatalogState {
-    models: Vec<ModelInfo>,
+    /// One entry per model, with its route. This is the single cached copy: the
+    /// registry in the engine owns the presentation catalog.
     index: BTreeMap<String, CatalogModel>,
     fetched_at: Option<Timestamp>,
     loaded: bool,
@@ -248,7 +250,13 @@ impl CommandCodeProvider {
 
     fn cached_models(&self) -> Option<Vec<ModelInfo>> {
         let state = self.read();
-        state.loaded.then(|| state.models.clone())
+        state.loaded.then(|| {
+            state
+                .index
+                .values()
+                .map(|model| model.info.clone())
+                .collect()
+        })
     }
 
     /// Fetches the live catalog and replaces the cached one only on success.
@@ -278,18 +286,16 @@ impl CommandCodeProvider {
             self.write_state().error = Some(message.clone());
             return Err(ProviderError::Protocol(message));
         }
-        let models = parsed
-            .models
-            .iter()
-            .map(|model| model.info.clone())
-            .collect::<Vec<_>>();
         let mut state = self.write();
         state.index = index(&parsed.models);
-        state.models.clone_from(&models);
         state.fetched_at = Some(now_millis());
         state.loaded = true;
         state.error = None;
-        Ok(models)
+        Ok(state
+            .index
+            .values()
+            .map(|model| model.info.clone())
+            .collect())
     }
 
     fn endpoint(&self, route: Route) -> String {
@@ -334,7 +340,6 @@ impl CommandCodeProvider {
 
 fn state_from(catalog: &[CatalogModel]) -> CatalogState {
     CatalogState {
-        models: catalog.iter().map(|model| model.info.clone()).collect(),
         index: index(catalog),
         fetched_at: Some(now_millis()),
         loaded: true,
@@ -577,14 +582,14 @@ pub async fn fetch_catalog(
 
 /// Classifies a failed response, with this gateway's own rule first.
 ///
-/// The shared table in `provider-protocols` knows the generic statuses. A
+/// The shared table in the SDK's provider transport knows the generic statuses. A
 /// zero-data-retention refusal arrives as a 422 with a gateway-specific code;
 /// recognising that code is a fact about Command Code, so it is stated here
 /// rather than in the shared layer. The wording says what the user has to do,
 /// because the gateway refused for a policy reason rather than for a bad request.
 #[must_use]
 pub fn classify_failure(status: u16, body: &str) -> ProviderError {
-    provider_protocols::classify_with(status, body, |status, parsed| {
+    classify_with(status, body, |status, parsed| {
         (status == 422 && parsed.code.as_deref() == Some(ZDR_REFUSAL_CODE)).then(|| {
             ProviderError::Refused {
                 code: parsed.code.clone(),
@@ -683,17 +688,17 @@ fn api_key_method() -> AuthMethod {
                         "Paste a key from the Command Code Studio, or the one `cmd login` stored.",
                     );
                 let request = InteractionRequest::text(
-                    harness_api::InteractionOrigin::new("/login"),
+                    harness_sdk::InteractionOrigin::new("/login"),
                     "Command Code API key",
                     spec,
                 );
                 let outcome = interaction.ask(request).await?;
                 if let Some(answer) = outcome.answer()
-                    && let harness_api::InteractionAnswer::Text { value } = answer
+                    && let harness_sdk::InteractionAnswer::Text { value } = answer
                     && !value.trim().is_empty()
                 {
                     return Ok(Credential::new(
-                        harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+                        harness_sdk::ProviderId::new(crate::config::PROVIDER_ID),
                         "api-key",
                         value.trim(),
                     )
@@ -760,7 +765,7 @@ fn oauth_method() -> AuthMethod {
 
 fn oauth_credential(secret: String) -> Credential {
     Credential::new(
-        harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+        harness_sdk::ProviderId::new(crate::config::PROVIDER_ID),
         "oauth",
         secret,
     )
@@ -897,7 +902,11 @@ mod tests {
         let config = Config::new("key", "https://api.example");
         let catalog = catalog();
         let provider = CommandCodeProvider::new(config, &catalog, None);
-        let model = provider.catalog()[0].clone();
+        let model = provider
+            .catalog()
+            .into_iter()
+            .find(|model| model.id.model == "paid-model")
+            .expect("the paid model");
         let error = provider.check_cost_safety(&model).expect_err("refused");
         assert!(error.to_string().contains("CMD_ALLOW_PAID"));
     }
@@ -935,7 +944,7 @@ mod tests {
     /// declared its own bounds would advertise tuning that never happens.
     #[test]
     fn retry_delay_comes_from_the_shared_policy() {
-        use provider_protocols::sse::{MAX_RETRY_AFTER, retry_delay};
+        use harness_sdk::provider::transport::sse::{MAX_RETRY_AFTER, retry_delay};
         assert_eq!(retry_delay(0, None), std::time::Duration::from_millis(250));
         assert_eq!(
             retry_delay(2, Some(std::time::Duration::from_secs(60))),

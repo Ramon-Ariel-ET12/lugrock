@@ -1,8 +1,10 @@
 //! Command Code provider extension for the Rust agent harness.
 //!
 //! This crate is an external extension: the harness core imports nothing from
-//! it, it depends only on `harness-api`, and it registers its provider through
-//! the public extension contract.
+//! it, it depends only on `harness-sdk`, and it registers its provider through
+//! the public extension contract. The three wire protocols — request encoding and
+//! stream decoding — come from the SDK, so this crate is vendor facts: catalog
+//! parsing, route choice, auth and the gateway's own policy.
 //!
 //! Cost safety is part of the contract, not a nicety: the live catalog publishes
 //! no prices, so a model is treated as free only when the provider says so (a
@@ -14,13 +16,12 @@
 
 pub mod catalog;
 pub mod config;
-pub mod protocol;
 pub mod provider;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest, HarnessExtension,
 };
 
@@ -110,7 +111,7 @@ impl HarnessExtension for CommandCodeExtension {
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
-        use harness_api::Provider as _;
+        use harness_sdk::Provider as _;
         let provider = provider(self.config.clone()).await?;
         tracing::info!(
             models = provider.catalog().len(),
@@ -129,7 +130,7 @@ impl HarnessExtension for CommandCodeExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::ExtensionManifest;
+    use harness_sdk::ExtensionManifest;
 
     #[test]
     fn manifest_matches_the_required_identity() {
@@ -151,7 +152,7 @@ mod tests {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
-    use harness_api::{AuthMethodKind, Provider};
+    use harness_sdk::{AuthMethodKind, Provider};
 
     fn provider(config: Config) -> Arc<CommandCodeProvider> {
         Arc::new(CommandCodeProvider::new(config, &[], None))
@@ -213,8 +214,8 @@ mod auth_tests {
         config.api_key = None;
         let provider = provider(config);
         assert!(!provider.is_signed_in());
-        provider.set_credential(harness_api::Credential::new(
-            harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+        provider.set_credential(harness_sdk::Credential::new(
+            harness_sdk::ProviderId::new(crate::config::PROVIDER_ID),
             "api-key",
             "second",
         ));
@@ -225,8 +226,8 @@ mod auth_tests {
     #[test]
     fn an_empty_credential_is_ignored_rather_than_adopted() {
         let provider = provider(Config::new("key", "https://api.example"));
-        provider.set_credential(harness_api::Credential::new(
-            harness_api::ProviderId::new(crate::config::PROVIDER_ID),
+        provider.set_credential(harness_sdk::Credential::new(
+            harness_sdk::ProviderId::new(crate::config::PROVIDER_ID),
             "api-key",
             "   ",
         ));

@@ -2,7 +2,7 @@
 
 mod support;
 
-use harness_api::{AgentEvent, HarnessEvent};
+use harness_core::api::{AgentEvent, HarnessEvent};
 
 use support::{TestTool, TurnScript, collapsed_event_names, simple_call, start_default};
 
@@ -118,9 +118,11 @@ async fn turn_indices_increase_and_agent_end_is_last() {
 #[tokio::test]
 async fn provider_failure_produces_a_complete_sequence() {
     let ready = support::start(
-        vec![TurnScript::failing(harness_api::ProviderError::Auth {
-            message: "bad key".into(),
-        })],
+        vec![TurnScript::failing(
+            harness_core::api::ProviderError::Auth {
+                message: "bad key".into(),
+            },
+        )],
         |_| {},
     )
     .await;
@@ -140,7 +142,7 @@ async fn provider_failure_produces_a_complete_sequence() {
     assert_eq!(collapsed_event_names(&events), expected);
 
     let snapshot = ready.harness.snapshot();
-    assert_eq!(snapshot.status, harness_api::AgentStatus::Error);
+    assert_eq!(snapshot.status, harness_core::api::AgentStatus::Error);
     assert!(
         snapshot
             .error_message

@@ -4,8 +4,8 @@ mod support;
 
 use std::time::Duration;
 
-use harness_api::FrontendApi;
-use harness_api::{AgentStatus, HarnessEvent, StopReason};
+use harness_core::api::FrontendApi;
+use harness_core::api::{AgentStatus, HarnessEvent, StopReason};
 
 use support::{TurnScript, start_default, wait_until};
 
@@ -46,11 +46,13 @@ async fn abort_mid_stream_settles_the_run_as_aborted() {
     let end = events
         .iter()
         .find_map(|event| match event {
-            HarnessEvent::Agent(harness_api::AgentEvent::AgentEnd { reason, .. }) => Some(*reason),
+            HarnessEvent::Agent(harness_core::api::AgentEvent::AgentEnd { reason, .. }) => {
+                Some(*reason)
+            }
             _ => None,
         })
         .expect("agent_end");
-    assert_eq!(end, harness_api::RunEndReason::Aborted);
+    assert_eq!(end, harness_core::api::RunEndReason::Aborted);
 }
 
 #[tokio::test]
@@ -69,7 +71,7 @@ async fn abort_before_any_output_still_records_a_message() {
         .filter(|event| {
             matches!(
                 event,
-                HarnessEvent::Agent(harness_api::AgentEvent::MessageStart { message })
+                HarnessEvent::Agent(harness_core::api::AgentEvent::MessageStart { message })
                     if message.role() == "assistant"
             )
         })
@@ -79,7 +81,7 @@ async fn abort_before_any_output_still_records_a_message() {
         .filter(|event| {
             matches!(
                 event,
-                HarnessEvent::Agent(harness_api::AgentEvent::MessageEnd { message })
+                HarnessEvent::Agent(harness_core::api::AgentEvent::MessageEnd { message })
                     if message.role() == "assistant"
             )
         })

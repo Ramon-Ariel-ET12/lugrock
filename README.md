@@ -1,11 +1,15 @@
 # own-harness
 
-A native Rust AI agent harness: a provider-agnostic runtime with a first-class
+A native Rust AI agent harness: a provider-agnostic engine with a first-class
 extension system. Providers, user interfaces and **tools** are external
-extensions, not part of the core. The runtime is a structural port of Pi's
+extensions, not part of the engine. The runtime is a structural port of Pi's
 `@earendil-works/pi-agent-core`, reduced to the essential agent runtime — loop,
 observable state, events, tools, queues, cancellation — with the provider and
 frontend contracts moved out into the extension API.
+
+The workspace has exactly two library crates: `harness-core`, the engine and the
+contract it speaks, and `harness-sdk`, the curated extension development kit.
+Everything else is an extension or the composition binary.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
@@ -24,19 +28,20 @@ frontend contracts moved out into the extension API.
                 │  all depend only on           │
                 └───────────────┬───────────────┘
                      ┌──────────▼──────────┐
-                     │ crates/harness-api  │  public contract: state, events,
-                     │ (no I/O, no runtime)│  messages, provider + extension traits
+                     │ crates/harness-sdk  │  extension kit: the contract,
+                     │ (the public face)   │  provider protocols + transport
                      └──────────┬──────────┘
                      ┌──────────▼──────────┐
-                     │ crates/harness-core │  agent loop, state, events, tools,
-                     │ (no providers, no   │  queues, cancellation, extension host
-                     │  TUI, no HTTP)      │
+                     │ crates/harness-core │  engine: agent loop, state, events,
+                     │ (no UI, no          │  tools, sessions, providers, extension
+                     │  extension)         │  host, and the contract itself
                      └─────────────────────┘
 ```
 
-The core has no dependency on `reqwest`, `eventsource-stream`, `ratatui` or
-`crossterm`, and never names an extension. `scripts/check.sh` fails the build if
-that ever changes.
+The engine has no dependency on `ratatui` or `crossterm`, never depends on the
+SDK, and never names an extension. It may speak HTTP, because provider transport
+and the reusable protocol adapters are its responsibility. `scripts/check.sh`
+fails the build if any of that changes.
 
 ## Tools
 
@@ -46,10 +51,12 @@ tool came from. Tool names share one namespace, so two extensions cannot
 silently shadow each other, and a reload recomposes the set (the transcript keeps
 what the model was told, and the next request carries a delta system message).
 
-This build ships **one tool, `bash`**, because a shell is the tool models reach
-for most: reading and searching files, editing, running builds and tests all go
-through it. Another extension can add `web_search`, `ask_user`, `write_plan`, or
-anything else without touching the core.
+This build ships **one extension tool, `bash`**, because a shell is the tool
+models reach for most: reading and searching files, editing, running builds and
+tests all go through it. The runtime also registers its own `session_name` tool
+when a session store exists, so the model can name the work; that is a runtime
+utility, not an extension. Another extension can add `web_search`, `ask_user`,
+`write_plan`, or anything else without touching the core.
 
 ```bash
 # the bash tool reads its own tuning from the environment
@@ -283,15 +290,20 @@ request is mandatory).
 
 Every turn is persisted under `<sessions dir>/<id>/` (transcript, compaction
 checkpoint, model, workspace, activity time), so a restart continues where you
-left off and old work is recoverable. **`Ctrl+S`** or **`/resume`** opens the
-session selector (`/resume <id>` jumps straight to one session):
-one reusable picker with two tabs, **All** (every persisted session) and
-**Workspace** (only sessions whose recorded directory is exactly this one,
-canonical paths compared), a search line over titles, directories and ids, and
-`Enter` to resume. Resuming keeps the original session id and transcript, moves
-the working directory — and the tools, the policy and project instructions — to
-the session's own workspace, and refuses rather than redirect to a directory
-that no longer exists.
+left off and old work is recoverable. **`Ctrl+S`** opens the terminal picker.
+The runtime command is **`/session`** (aliases **`/resume`**, **`/sessions`**,
+**`/switch`**): `/session` describes the current one, `/session list` lists the
+stored ones, and `/session <id>` (or `/resume <id>`) jumps to a session by id or
+unambiguous prefix. `/resume` with no argument opens the same picker at the
+prompt and lists when headless; every alias is a name on one descriptor and one
+implementation.
+The picker has two tabs — **All** (every persisted session) and **Workspace**
+(only sessions whose recorded directory is exactly this one, canonical paths
+compared) — a search line over titles, directories and ids, and `Enter` to
+resume. Resuming keeps the original session id and transcript, moves the working
+directory — and the tools, the policy, the session's own scratch directory and
+project instructions — to the session's workspace, and refuses rather than
+redirect to a directory that no longer exists.
 
 ```bash
 ./target/debug/own-harness --session-dir ~/.config/own-harness/sessions   # default
@@ -301,7 +313,7 @@ that no longer exists.
 ```
 
 `--list-sessions` and `--resume` are the terminal-facing half of the same two
-operations (`/resume` and `Ctrl+S` are the other half): the list shows id,
+operations (`/session` and `Ctrl+S` are the other half): the list shows id,
 message count, age, workspace and title, and `--resume` accepts an id or a
 unique prefix, moves the process to the session's recorded directory before
 anything reads it (instructions, Guardrails paths, the session workspace all
@@ -316,7 +328,7 @@ the same workspace: the transcript it was writing is stored and released, a new
 session is created and claimed, and the conversation — messages, usage, the
 compaction checkpoint, the queues — is emptied. What describes the environment
 stays: model, reasoning effort, mode, tools. The prompt history belongs to the
-session, so the new one starts with none, and `/resume` lists both.
+session, so the new one starts with none, and `/session list` still shows both.
 [`docs/sessions.md`](docs/sessions.md) covers the on-disk format, workspace
 matching, concurrency and the limits.
 
@@ -468,7 +480,7 @@ For development in a checkout:
 
 ```bash
 cargo build --workspace          # build everything
-cargo test --workspace           # 957 tests, no API key needed
+cargo test --workspace           # 971 tests, no API key needed
 ./scripts/check.sh               # fmt + clippy -D warnings + tests + boundaries
 ./scripts/check.sh test          # one gate at a time (fmt, clippy, test, build, boundaries)
 ```
@@ -572,7 +584,8 @@ silently.
   rejects duplicate names, rolls a failed extension's tools back, and recomposes
   the set on `/reload`. This build registers `bash`: one `bash -c` per call,
   bounded head-and-tail output, a per-call timeout, kill on abort, and an exit
-  code in the result. The registered tools are announced in the system prompt
+  code in the result (the runtime adds `session_name` when a session store
+  exists). The registered tools are announced in the system prompt
   (name plus the first line of the description), so a model that ignores the wire
   `tools` array still knows what it can call; `/tools` shows the same list.
 * **Terminal frontend** — a transcript rendered through a design: `cards` by
@@ -585,9 +598,11 @@ silently.
   `@path` references attach files and directories, and typing `/` opens a
   command menu — both with completion (`⇥` fills, enter runs the highlighted
   command); slash commands cover `/reload`, `/tools`, `/skills`, `/compact`,
-  `/context`, `/clear`, `/resume`, `/model`, `/mode`, `/help` and `/quit`. `/clear`
-  starts a new session and keeps the current one stored. The transcript is
-  rendered through whichever design is selected with `--design`/`HARNESS_DESIGN`.
+  `/context`, `/session` (aliases `/resume`, `/sessions`, `/switch`), `/clear`,
+  `/rename`, `/settings`, `/model`, `/mode`, `/help` and `/quit`. `/clear` starts
+  a new session and keeps the current one stored; `/session` manages sessions and
+  `/resume` opens the picker. The transcript is rendered through whichever design
+  is selected with `--design`/`HARNESS_DESIGN`.
   An icon pack (Nerd Font by default, ASCII fallback) labels roles and metrics,
   and the empty screen is a landing panel rather than a void.
 * **Colors by semantic role.** Every cell is painted from a palette keyed by role
@@ -655,7 +670,7 @@ answers. The main ones:
 | [docs/interactions.md](docs/interactions.md) | the frontend-agnostic interaction contract, its lifecycle and the TUI component |
 | [docs/compaction.md](docs/compaction.md) | `/compact`, the automatic threshold, overflow recovery, checkpoints and what a summary keeps |
 | [docs/guardrails.md](docs/guardrails.md) | security gateway, modes, rules, Bash analysis, sandbox, limits |
-| [docs/sessions.md](docs/sessions.md) | persisted sessions, the Ctrl+S selector, the All/Workspace tabs, resuming across workspaces |
+| [docs/sessions.md](docs/sessions.md) | persisted sessions, `/session`/`/resume`, the Ctrl+S picker, the All/Workspace tabs, resuming across workspaces, per-session scratch isolation |
 | [docs/testing.md](docs/testing.md) | test matrix, live smoke, zellij end-to-end procedure |
 | [docs/limitations.md](docs/limitations.md) | deliberate deviations, scope exclusions, known gaps |
 | [docs/report.md](docs/report.md) | final report, including the zellij validation table |
@@ -683,11 +698,16 @@ own-harness --list-extensions        # what was found, and why it cannot run
 own-harness --trust-extension demo   # approve a user package's sources (it compiles)
 ```
 
-A user package is compiled only after it is approved, and the approval is bound
-to its content — editing it asks again. A prebuilt user package is approved the
-same way: it is code too. A package installed by the distribution package ships
-prebuilt, is trusted by provenance and needs no toolchain. Every provider package
-that is discovered is hosted, so two vendors are two packages; `/reload`
+A source package declares `harness-sdk = { path = "sdk/harness-sdk" }` and
+compiles against the installed SDK at
+`/usr/share/own-harness/sdk/{harness-core,harness-sdk}`; the host links that
+directory into the build tree, so the same manifest works for a root-owned system
+package and a user one. A user package is compiled only after it is approved, and
+the approval is bound to its content — editing it asks again. A prebuilt user
+package is approved the same way: it is code too. A package installed by the
+distribution package ships prebuilt, is trusted by provenance and needs no
+toolchain. Every provider package that is discovered is hosted, so two vendors
+are two packages; `/reload`
 re-reads both roots, so a package installed or edited while the application is
 running is picked up there. Today providers run as packages; tools, policies,
 commands and frontends are still linked in, and a package that announces one of
@@ -703,12 +723,11 @@ registered.
 ## Repository layout
 
 ```text
-crates/harness-api/                        public contract (+ the pure pieces providers share)
-crates/harness-core/                       runtime + extension host
-crates/provider-protocols/                 shared transport: SSE, retry, errors, usage shapes
-crates/harness-extension-protocol/         the wire between the runtime and an extension process
-crates/harness-extensions/                 package discovery, build cache, trust, process host
-extensions/command-code-provider-no-official/   provider extension: catalog, routes, encoders/decoders
+crates/harness-core/                       the engine: contract, agent loop, providers,
+                                           tools, sessions, commands, extension host
+crates/harness-sdk/                        extension development kit: contract facade,
+                                           provider protocols and transport
+extensions/command-code-provider-no-official/   provider extension: vendor facts, catalog, routes, auth
 extensions/guardrails/                     security extension (policy, `bash` tool, modes, analyzer, sandbox)
 extensions/agent-tui/                      frontend extension
 app/own-harness/                           composition binary

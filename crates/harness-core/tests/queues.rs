@@ -2,8 +2,8 @@
 
 mod support;
 
-use harness_api::FrontendApi;
-use harness_api::{HarnessError, Message, QueueMode};
+use harness_core::api::FrontendApi;
+use harness_core::api::{HarnessError, Message, QueueMode};
 
 use support::{TestTool, TurnScript, start, start_default};
 
@@ -123,7 +123,9 @@ async fn follow_ups_run_after_the_agent_would_stop() {
         .filter(|event| {
             matches!(
                 event,
-                harness_api::HarnessEvent::Agent(harness_api::AgentEvent::TurnStart { .. })
+                harness_core::api::HarnessEvent::Agent(
+                    harness_core::api::AgentEvent::TurnStart { .. }
+                )
             )
         })
         .count();
@@ -132,7 +134,7 @@ async fn follow_ups_run_after_the_agent_would_stop() {
     assert_eq!(
         assistant
             .last()
-            .map(harness_api::AssistantMessage::text_content),
+            .map(harness_core::api::AssistantMessage::text_content),
         Some("follow up answer".to_string())
     );
 }

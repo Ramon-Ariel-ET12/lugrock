@@ -10,12 +10,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::ExtensionRuntime;
+use harness_sdk::{
     Command, CommandContext, CommandDescriptor, CommandOutcome, InteractionOption,
     InteractionOrigin, InteractionOutcome, InteractionRequest, ModelId, NotesSpec, ProviderId,
     SelectSection, SelectSpec, ThinkingLevel,
 };
-use harness_extensions::ExtensionRuntime;
 
 /// Every command this module contributes, in `/help` order.
 ///
@@ -145,7 +145,7 @@ impl Command for ModelCommand {
 /// `None` means "leave it as it is": a dismissed prompt must not silently change
 /// how hard the model thinks.
 async fn ask_thinking_level(
-    api: &std::sync::Arc<dyn harness_api::FrontendApi + Send + Sync>,
+    api: &std::sync::Arc<dyn harness_sdk::FrontendApi + Send + Sync>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Option<ThinkingLevel> {
     let current = api.snapshot().thinking_level;
@@ -444,17 +444,17 @@ fn cancelled(outcome: &InteractionOutcome) -> CommandOutcome {
 
 fn notes_of(outcome: &InteractionOutcome) -> Option<&str> {
     match outcome.answer()? {
-        harness_api::InteractionAnswer::Selected { notes, .. }
-        | harness_api::InteractionAnswer::SelectedMany { notes, .. } => notes.as_deref(),
+        harness_sdk::InteractionAnswer::Selected { notes, .. }
+        | harness_sdk::InteractionAnswer::SelectedMany { notes, .. } => notes.as_deref(),
         _ => None,
     }
 }
 
-fn cost_label(cost: harness_api::CostClass) -> &'static str {
+fn cost_label(cost: harness_sdk::CostClass) -> &'static str {
     match cost {
-        harness_api::CostClass::VerifiedFree => "free",
-        harness_api::CostClass::Priced => "priced",
-        harness_api::CostClass::Unknown => "price unknown",
+        harness_sdk::CostClass::VerifiedFree => "free",
+        harness_sdk::CostClass::Priced => "priced",
+        harness_sdk::CostClass::Unknown => "price unknown",
     }
 }
 
@@ -547,7 +547,7 @@ impl Command for ExtensionsCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::InteractionKind;
+    use harness_sdk::InteractionKind;
 
     #[test]
     fn the_commands_are_registered_and_documented() {

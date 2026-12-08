@@ -6,7 +6,7 @@
 //! model rather than running a command. Unknown names are reported by the
 //! runtime, so an extension's command works exactly like a built-in one.
 
-use harness_api::{SkillCommand, parse_skill_command};
+use harness_sdk::{SkillCommand, parse_skill_command};
 
 /// A line the interface understands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub fn parse(input: &str) -> Option<Invocation> {
     if !first.starts_with('/') {
         return None;
     }
-    if first.starts_with(harness_api::SKILL_COMMAND_PREFIX) {
+    if first.starts_with(harness_sdk::SKILL_COMMAND_PREFIX) {
         return Some(match parse_skill_command(trimmed) {
             Some(Ok(command)) => Invocation::Skill(command),
             Some(Err(error)) => Invocation::InvalidSkill(error.to_string()),
@@ -55,29 +55,14 @@ pub const LOCAL_HELP_LINES: [&str; 2] = [
     "/help                       show this list",
 ];
 
-/// Commands the interface owns, appended to the runtime's registry.
-///
-/// A frontend command is one whose work only the frontend can do: `/resume`
-/// presents the session picker it draws (Ctrl+S does the same), while the
-/// runtime still owns listing, claiming and loading the session itself. They are
-/// descriptors like any other, so completion and `/help` never need a special
-/// case.
-#[must_use]
-pub fn local_commands() -> Vec<harness_api::CommandDescriptor> {
-    vec![
-        harness_api::CommandDescriptor::new("resume", "list the stored sessions and switch to one")
-            .with_aliases(&["sessions", "switch"])
-            .with_usage("/resume [id]")
-            .with_argument_hint("[id]"),
-    ]
-}
-
 /// Whether `name` reaches a frontend-owned command.
+///
+/// There are none today: `/resume`, `/session` and `/settings` are runtime
+/// commands, so they work the same in every frontend. The Ctrl+S chord still
+/// opens the session picker directly — a keybinding, not a command registration.
 #[must_use]
-pub fn is_local(name: &str) -> bool {
-    local_commands()
-        .iter()
-        .any(|command| command.name == name || command.aliases.iter().any(|alias| alias == name))
+pub fn is_local(_name: &str) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -122,8 +107,8 @@ mod tests {
         assert_eq!(
             parse("/skill:pdf-tools report.pdf summarize"),
             Some(Invocation::Skill(SkillCommand {
-                name: harness_api::SkillName::new("pdf-tools").expect("name"),
-                arguments: harness_api::SkillArguments::parse("report.pdf summarize"),
+                name: harness_sdk::SkillName::new("pdf-tools").expect("name"),
+                arguments: harness_sdk::SkillArguments::parse("report.pdf summarize"),
             }))
         );
     }

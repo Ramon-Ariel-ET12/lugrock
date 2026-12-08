@@ -14,8 +14,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use harness_api::SessionMeta;
-use harness_core::session::{self, SessionStore};
+use harness_core::sessions::store::{self as session, SessionStore};
+use harness_sdk::SessionMeta;
 
 /// A session the command line resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,7 @@ pub fn listing(store: &SessionStore) -> Result<String, String> {
             store.root().display()
         ));
     }
-    let now = harness_api::now_millis();
+    let now = harness_sdk::now_millis();
     let mut out = format!(
         "{} session(s) in {}\n",
         sessions.len(),
@@ -160,7 +160,7 @@ fn age(now: i64, then: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::ActiveSession;
+    use harness_sdk::ActiveSession;
 
     /// A throwaway store with one session per `(id, workspace)` pair, written in
     /// the given order so the activity order is explicit instead of clock-bound.
@@ -171,10 +171,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let store = SessionStore::new(&root);
-        let base = harness_api::now_millis();
+        let base = harness_sdk::now_millis();
         for (index, (id, workspace)) in entries.iter().enumerate() {
             let mut file = store.create(id, workspace.to_path_buf()).expect("create");
-            file.messages = vec![harness_api::Message::user_text("first question")];
+            file.messages = vec![harness_sdk::Message::user_text("first question")];
             // Later entries are more recent activity.
             file.updated_at = base + 1_000 * i64::try_from(index).unwrap_or(i64::MAX);
             store.save(&file).expect("save");
@@ -257,7 +257,7 @@ mod tests {
                 "held",
                 Some(ActiveSession {
                     pid: 1,
-                    started_at: harness_api::now_millis(),
+                    started_at: harness_sdk::now_millis(),
                 }),
             )
             .expect("claim");

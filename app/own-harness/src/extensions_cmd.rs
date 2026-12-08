@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_extensions::discovery::Roots;
-use harness_extensions::{ExtensionRuntime, PackageState};
+use harness_core::extensions::discovery::Roots;
+use harness_core::extensions::{ExtensionRuntime, PackageState};
 
 /// Builds the runtime, adding any `--extension-dir` roots.
 ///

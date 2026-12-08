@@ -1,6 +1,6 @@
 //! Where credentials live: one file, one entry per provider, owner-only.
 //!
-//! The store is the composition layer's job. `harness-api` says what a store is
+//! The store is the composition layer's job. `harness-sdk` says what a store is
 //! and `harness-core` passes credentials around, but neither knows a path: a
 //! different composition can put the same contract behind a keyring without
 //! touching either crate.
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use harness_api::{Credential, CredentialStore, ProviderId};
+use harness_sdk::{Credential, CredentialStore, ProviderId};
 
 /// File name inside the configuration directory.
 ///

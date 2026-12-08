@@ -1,6 +1,6 @@
 //! The harness is fully usable with no extensions installed.
 
-use harness_api::{AgentStatus, HarnessError};
+use harness_core::api::{AgentStatus, HarnessError};
 use harness_core::{Harness, HarnessConfig};
 
 #[tokio::test]
@@ -40,10 +40,10 @@ async fn events_are_observable_without_any_extension() {
     // The bus still delivers when something happens.
     harness
         .agent()
-        .dispatch_extension(harness_api::ExtensionEvent {
+        .dispatch_extension(harness_core::api::ExtensionEvent {
             extension_id: "none".into(),
-            kind: harness_api::ExtensionEventKind::Active,
-            stage: harness_api::ExtensionStage::Active,
+            kind: harness_core::api::ExtensionEventKind::Active,
+            stage: harness_core::api::ExtensionStage::Active,
             detail: None,
         })
         .await;

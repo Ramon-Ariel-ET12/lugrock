@@ -8,7 +8,7 @@
 //! of spending width on the word `unavailable`. The labelled forms stay for the
 //! places that must say it out loud.
 
-use harness_api::{AccountCredits, ContextUsage, Cost, CostClass, Usage, UsageTotals};
+use harness_sdk::{AccountCredits, ContextUsage, Cost, CostClass, Usage, UsageTotals};
 
 /// Formats an always-known token count.
 #[must_use]

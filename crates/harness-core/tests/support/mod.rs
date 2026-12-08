@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     AccountCredits, AgentEvent, ApiFormat, AssistantMessage, Content, CostClass, CreditsCapability,
     ExtensionContext, ExtensionError, ExtensionManifest, HarnessEvent, HarnessExtension, Message,
     Modality, ModelId, ModelInfo, Provider, ProviderError, ProviderEvent, ProviderMetadata,
@@ -44,7 +44,9 @@ pub fn model(id: &str) -> ModelInfo {
 #[must_use]
 pub fn priced_model(id: &str) -> ModelInfo {
     let mut model = model(id);
-    model.pricing = Some(harness_api::ModelPricing::per_mtok_usd(1.0, 2.0, 0.0, 0.0));
+    model.pricing = Some(harness_core::api::ModelPricing::per_mtok_usd(
+        1.0, 2.0, 0.0, 0.0,
+    ));
     model.cost_class = CostClass::Priced;
     model
 }
@@ -61,7 +63,7 @@ pub struct TurnScript {
     /// Tool calls emitted at the end of the message.
     pub tool_calls: Vec<ToolCall>,
     /// Stop reason of the final message.
-    pub stop_reason: harness_api::StopReason,
+    pub stop_reason: harness_core::api::StopReason,
     /// Usage attached to the final message.
     pub usage: Usage,
     /// Return this error from `stream()` instead of producing a stream.
@@ -80,7 +82,7 @@ impl Default for TurnScript {
             thinking: Vec::new(),
             text: Vec::new(),
             tool_calls: Vec::new(),
-            stop_reason: harness_api::StopReason::Stop,
+            stop_reason: harness_core::api::StopReason::Stop,
             usage: Usage::new(10, 5, 15),
             fail_with: None,
             hang: false,
@@ -124,7 +126,7 @@ impl TurnScript {
     pub fn tools(calls: Vec<ToolCall>) -> Self {
         Self {
             tool_calls: calls,
-            stop_reason: harness_api::StopReason::ToolUse,
+            stop_reason: harness_core::api::StopReason::ToolUse,
             ..Self::default()
         }
     }
@@ -134,7 +136,7 @@ impl TurnScript {
     pub fn truncated(calls: Vec<ToolCall>) -> Self {
         Self {
             tool_calls: calls,
-            stop_reason: harness_api::StopReason::Length,
+            stop_reason: harness_core::api::StopReason::Length,
             ..Self::default()
         }
     }
@@ -184,7 +186,7 @@ pub struct MockProvider {
     models: Vec<ModelInfo>,
     default_model: Option<ModelId>,
     scripts: Mutex<Vec<TurnScript>>,
-    requests: Mutex<Vec<harness_api::CompletionRequest>>,
+    requests: Mutex<Vec<harness_core::api::CompletionRequest>>,
     credits: Option<AccountCredits>,
 }
 
@@ -229,13 +231,13 @@ impl MockProvider {
 
     /// Requests the provider received, in order.
     #[must_use]
-    pub fn requests(&self) -> Vec<harness_api::CompletionRequest> {
+    pub fn requests(&self) -> Vec<harness_core::api::CompletionRequest> {
         self.scripts_lock_requests().clone()
     }
 
     fn scripts_lock_requests(
         &self,
-    ) -> std::sync::MutexGuard<'_, Vec<harness_api::CompletionRequest>> {
+    ) -> std::sync::MutexGuard<'_, Vec<harness_core::api::CompletionRequest>> {
         self.requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -277,7 +279,7 @@ impl Provider for MockProvider {
 
     async fn stream(
         &self,
-        request: harness_api::CompletionRequest,
+        request: harness_core::api::CompletionRequest,
         cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
         self.scripts_lock_requests().push(request.clone());
@@ -331,7 +333,10 @@ enum MockState {
     Done,
 }
 
-fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -> Vec<MockEvent> {
+fn build_events(
+    script: &TurnScript,
+    request: &harness_core::api::CompletionRequest,
+) -> Vec<MockEvent> {
     let mut message = AssistantMessage::pending(
         request.model.api_format.clone(),
         request.model.id.provider.clone(),
@@ -349,7 +354,7 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
             .push(Content::Thinking(ThinkingContent::default()));
         out.push(MockEvent::Provider(ProviderEvent::BlockStart {
             index,
-            kind: harness_api::BlockKind::Thinking,
+            kind: harness_core::api::BlockKind::Thinking,
             partial: Arc::new(message.clone()),
         }));
         let mut accumulated = String::new();
@@ -359,14 +364,14 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
                 Content::Thinking(ThinkingContent::new(accumulated.clone()));
             out.push(MockEvent::Provider(ProviderEvent::BlockDelta {
                 index,
-                kind: harness_api::BlockKind::Thinking,
+                kind: harness_core::api::BlockKind::Thinking,
                 delta: chunk.clone(),
                 partial: Arc::new(message.clone()),
             }));
         }
         out.push(MockEvent::Provider(ProviderEvent::BlockEnd {
             index,
-            kind: harness_api::BlockKind::Thinking,
+            kind: harness_core::api::BlockKind::Thinking,
             content: accumulated,
             partial: Arc::new(message.clone()),
         }));
@@ -377,7 +382,7 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
         message.content.push(Content::text(""));
         out.push(MockEvent::Provider(ProviderEvent::BlockStart {
             index,
-            kind: harness_api::BlockKind::Text,
+            kind: harness_core::api::BlockKind::Text,
             partial: Arc::new(message.clone()),
         }));
         let mut accumulated = String::new();
@@ -386,14 +391,14 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
             message.content[index as usize] = Content::text(accumulated.clone());
             out.push(MockEvent::Provider(ProviderEvent::BlockDelta {
                 index,
-                kind: harness_api::BlockKind::Text,
+                kind: harness_core::api::BlockKind::Text,
                 delta: chunk.clone(),
                 partial: Arc::new(message.clone()),
             }));
         }
         out.push(MockEvent::Provider(ProviderEvent::BlockEnd {
             index,
-            kind: harness_api::BlockKind::Text,
+            kind: harness_core::api::BlockKind::Text,
             content: accumulated,
             partial: Arc::new(message.clone()),
         }));
@@ -404,7 +409,7 @@ fn build_events(script: &TurnScript, request: &harness_api::CompletionRequest) -
         message.content.push(Content::ToolCall(call.clone()));
         out.push(MockEvent::Provider(ProviderEvent::BlockStart {
             index,
-            kind: harness_api::BlockKind::ToolCall,
+            kind: harness_core::api::BlockKind::ToolCall,
             partial: Arc::new(message.clone()),
         }));
         out.push(MockEvent::Provider(ProviderEvent::ToolCallEnd {
@@ -445,7 +450,7 @@ impl MockProviderExtension {
 impl HarnessExtension for MockProviderExtension {
     fn manifest(&self) -> ExtensionManifest {
         ExtensionManifest::new("mock-provider", "Mock Provider", "0.1.0", "test provider")
-            .with_capability(harness_api::CapabilityKind::Provider)
+            .with_capability(harness_core::api::CapabilityKind::Provider)
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -524,7 +529,7 @@ impl TestTool {
 }
 
 #[async_trait]
-impl harness_api::Tool for TestTool {
+impl harness_core::api::Tool for TestTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             name: self.name.clone(),
@@ -737,9 +742,9 @@ pub fn assistants(messages: &[Message]) -> Vec<&AssistantMessage> {
 
 /// Waits until the snapshot reports the given predicate, with a timeout.
 pub async fn wait_until(
-    api: &dyn harness_api::FrontendApi,
+    api: &dyn harness_core::api::FrontendApi,
     timeout: Duration,
-    predicate: impl Fn(&harness_api::AgentSnapshot) -> bool,
+    predicate: impl Fn(&harness_core::api::AgentSnapshot) -> bool,
 ) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -757,7 +762,7 @@ pub async fn wait_until(
 
 // --------------------------------------------------------------- fixtures
 
-use harness_api::FrontendApi;
+use harness_core::api::FrontendApi;
 use harness_core::{AgentHandle, Harness, HarnessConfig};
 
 /// A built harness wired to a mock provider, with an event log attached.
@@ -780,7 +785,7 @@ impl TestHarness {
     }
 
     /// Starts a prompt and returns the run id.
-    pub async fn prompt(&self, text: &str) -> harness_api::RunId {
+    pub async fn prompt(&self, text: &str) -> harness_core::api::RunId {
         self.handle.prompt(text.to_string()).await.expect("prompt")
     }
 

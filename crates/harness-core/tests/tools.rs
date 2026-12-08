@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, AgentEvent, AgentHooks,
     BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult, Content, HarnessEvent,
     Message, RunEndReason, Tool, ToolExecutionMode,
@@ -441,8 +441,8 @@ async fn tools_receive_their_call_id_and_arguments() {
 
     #[async_trait]
     impl Tool for Recorder {
-        fn descriptor(&self) -> harness_api::ToolDescriptor {
-            harness_api::ToolDescriptor {
+        fn descriptor(&self) -> harness_core::api::ToolDescriptor {
+            harness_core::api::ToolDescriptor {
                 name: "recorder".into(),
                 label: "Recorder".into(),
                 description: "records".into(),
@@ -451,12 +451,15 @@ async fn tools_receive_their_call_id_and_arguments() {
             }
         }
 
-        async fn execute(&self, ctx: harness_api::ToolCallContext) -> harness_api::ToolResult {
+        async fn execute(
+            &self,
+            ctx: harness_core::api::ToolCallContext,
+        ) -> harness_core::api::ToolResult {
             self.seen
                 .lock()
                 .unwrap()
                 .push((ctx.tool_call_id.clone(), ctx.args.clone()));
-            harness_api::ToolResult::text("recorded")
+            harness_core::api::ToolResult::text("recorded")
         }
     }
 

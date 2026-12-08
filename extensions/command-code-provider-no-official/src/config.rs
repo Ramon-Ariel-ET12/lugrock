@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use harness_api::ExtensionError;
+use harness_sdk::ExtensionError;
 
 /// Default provider API host.
 pub const DEFAULT_API_BASE: &str = "https://api.commandcode.ai";

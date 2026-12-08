@@ -35,8 +35,9 @@ Nothing below can widen a decision:
 
 | Component | Where | Role |
 |---|---|---|
-| `PolicyGate` | `crates/harness-core/src/policy.rs` | the gateway, the ask flow, the session workspace |
-| `ToolPolicy`, `PolicyDecision`, `ExecutionContext`, `SandboxSpec` | `crates/harness-api/src/policy.rs` | the contract |
+| `PolicyGate` | `crates/harness-core/src/policies/gate.rs` | the gateway and the ask flow |
+| `SessionWorkspace` | `crates/harness-core/src/sessions/workspace.rs` | the private per-session scratch directory |
+| `ToolPolicy`, `PolicyDecision`, `ExecutionContext`, `SandboxSpec` | `crates/harness-core/src/api/policy.rs` | the contract |
 | `Guardrails` | `extensions/guardrails/src/policy.rs` | modes, rules, analysis, sensitive floor, sandbox |
 | analyzer | `extensions/guardrails/src/bash.rs` | parses the command and reports effects |
 | `/guardrails` | `extensions/guardrails/src/command.rs` | status, mode switching, `explain` |
@@ -320,7 +321,8 @@ ways to read a variable.
 
 ## Session and temporary isolation
 
-The core owns it (`SessionWorkspace` in `crates/harness-core/src/policy.rs`):
+The engine owns it (`SessionWorkspace` in
+`crates/harness-core/src/sessions/workspace.rs`):
 
 ```text
 /tmp/own-harness-<uid>/                  mode 0700
@@ -330,6 +332,9 @@ The core owns it (`SessionWorkspace` in `crates/harness-core/src/policy.rs`):
 ```
 
 * A session id is one safe path segment; anything else is refused.
+* The runtime keeps one workspace per session in a process-local map; creating or
+  resuming a session installs that workspace and rebuilds the policy gateway, so
+  no call or temporary file crosses sessions.
 * Every directory is created `0700`, an existing symlink in its place is refused,
   and the canonical path must stay inside the base.
 * Opening the same id while the owner is alive gives the second process its own

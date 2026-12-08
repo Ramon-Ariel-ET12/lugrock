@@ -258,7 +258,7 @@ impl InstructionSections {
     }
 }
 
-impl harness_api::PromptSectionProvider for InstructionSections {
+impl harness_sdk::PromptSectionProvider for InstructionSections {
     fn set_root(&self, root: &std::path::Path) {
         *self
             .working_dir

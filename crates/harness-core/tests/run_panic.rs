@@ -7,8 +7,8 @@
 
 mod support;
 
-use harness_api::AgentStatus;
 use harness_core::HarnessConfig;
+use harness_core::api::AgentStatus;
 use support::{TurnScript, start};
 
 #[tokio::test]
@@ -38,7 +38,7 @@ async fn a_panicking_run_releases_the_runtime() {
     assert!(
         messages.iter().any(|message| matches!(
             message,
-            harness_api::Message::Assistant(assistant)
+            harness_core::api::Message::Assistant(assistant)
                 if assistant.text_content().contains("recovered")
         )),
         "the session is usable after the panic"

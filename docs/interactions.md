@@ -6,11 +6,11 @@ The runtime owns the request lifecycle and validates every answer; a frontend
 only renders the request and returns an answer. The Ratatui interface is the first
 implementation, not the definition.
 
-- contract and validation: `crates/harness-api/src/interaction.rs`
-- pending requests, routing, cancellation: `crates/harness-core/src/interaction.rs`
+- contract and validation: `crates/harness-core/src/api/interaction.rs`
+- pending requests, routing, cancellation: `crates/harness-core/src/runtime/interaction.rs`
 - the reusable terminal component: `extensions/agent-tui/src/interaction.rs`
 - the command that consumes it: `app/own-harness/src/interactions.rs` (`/model`)
-- a policy that asks: `crates/harness-core/src/policy.rs` (the guardrails `ask`)
+- a policy that asks: `crates/harness-core/src/policies/gate.rs` (the guardrails `ask`)
 
 ## The shape of the exchange
 

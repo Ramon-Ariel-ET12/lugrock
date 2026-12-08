@@ -13,7 +13,7 @@ use command_code_provider_no_official::catalog::Route;
 use command_code_provider_no_official::config::Config;
 use command_code_provider_no_official::provider::CommandCodeProvider;
 use futures::StreamExt;
-use harness_api::{
+use harness_sdk::{
     ApiFormat, AssistantMessage, CapabilityKind, CompletionRequest, Content, CostClass,
     ExtensionContext, ExtensionRegistrar, HarnessExtension, Message, Modality, ModelId, Provider,
     ProviderError, ProviderEvent, StopReason, Support, SystemMessage, ThinkingLevel,
@@ -98,7 +98,7 @@ async fn provider_allowing_paid(server: &MockServer) -> CommandCodeProvider {
 
 fn request(model: &str, api: ApiFormat) -> CompletionRequest {
     CompletionRequest {
-        model: harness_api::ModelInfo {
+        model: harness_sdk::ModelInfo {
             id: ModelId::new("command-code", model),
             display_name: model.to_string(),
             api_format: api,
@@ -109,7 +109,7 @@ fn request(model: &str, api: ApiFormat) -> CompletionRequest {
             pricing: None,
             cost_class: CostClass::VerifiedFree,
             base_url: None,
-            ..harness_api::ModelInfo::default()
+            ..harness_sdk::ModelInfo::default()
         },
         messages: vec![
             Message::System(SystemMessage::text("be terse", 0)),
@@ -135,36 +135,36 @@ impl ExtensionRegistrar for TestRegistrar {
     fn register_provider(
         &self,
         provider: Arc<dyn Provider>,
-    ) -> Result<(), harness_api::ExtensionError> {
+    ) -> Result<(), harness_sdk::ExtensionError> {
         self.providers.lock().unwrap().push(provider);
         Ok(())
     }
 
     fn register_frontend(
         &self,
-        _frontend: Arc<dyn harness_api::Frontend>,
-    ) -> Result<(), harness_api::ExtensionError> {
+        _frontend: Arc<dyn harness_sdk::Frontend>,
+    ) -> Result<(), harness_sdk::ExtensionError> {
         *self.frontends.lock().unwrap() += 1;
         Ok(())
     }
 
     fn register_capability(
         &self,
-        _capability: harness_api::Capability,
-    ) -> Result<(), harness_api::ExtensionError> {
+        _capability: harness_sdk::Capability,
+    ) -> Result<(), harness_sdk::ExtensionError> {
         Ok(())
     }
 }
 
 /// Extracts a setup error from `Provider::stream`, which returns a non-Debug stream.
-fn stream_error(result: Result<harness_api::ProviderStream, ProviderError>) -> ProviderError {
+fn stream_error(result: Result<harness_sdk::ProviderStream, ProviderError>) -> ProviderError {
     match result {
         Ok(_) => panic!("expected a setup error, got a stream"),
         Err(error) => error,
     }
 }
 
-async fn collect(stream: harness_api::ProviderStream) -> Vec<ProviderEvent> {
+async fn collect(stream: harness_sdk::ProviderStream) -> Vec<ProviderEvent> {
     stream.collect().await
 }
 
@@ -187,20 +187,27 @@ async fn catalog_discovery_selects_the_free_model() {
     let provider = provider(&server).await;
     let models = provider.catalog();
     assert_eq!(models.len(), 4, "the routeless model is dropped");
-    let names = models
+    let mut names = models
         .iter()
         .map(|model| model.id.model.as_str())
         .collect::<Vec<_>>();
+    names.sort_unstable();
     assert_eq!(
         names,
         vec![
-            "recursive/flint-v1.0:free",
-            "stealth/glyph-cluster:free",
             "claude-test",
-            "gpt-test"
+            "gpt-test",
+            "recursive/flint-v1.0:free",
+            "stealth/glyph-cluster:free"
         ]
     );
-    let flint = &models[0];
+    let find = |id: &str| {
+        models
+            .iter()
+            .find(|model| model.id.model == id)
+            .expect("a catalog entry")
+    };
+    let flint = find("recursive/flint-v1.0:free");
     assert_eq!(flint.context_window, 262_144);
     assert_eq!(flint.cost_class, CostClass::VerifiedFree);
     assert_eq!(flint.api_format, ApiFormat::OpenAiChatCompletions);
@@ -210,14 +217,14 @@ async fn catalog_discovery_selects_the_free_model() {
         "the preferred free model wins over an earlier free one"
     );
 
-    let claude = &models[2];
+    let claude = find("claude-test");
     assert_eq!(claude.api_format, ApiFormat::AnthropicMessages);
     assert_eq!(
         claude.cost_class,
         CostClass::Unknown,
         "unpriced is not free"
     );
-    let gpt = &models[3];
+    let gpt = find("gpt-test");
     assert_eq!(gpt.api_format, ApiFormat::OpenAiResponses);
 }
 
@@ -270,7 +277,7 @@ async fn chat_completions_streams_text_reasoning_and_usage() {
     assert!(events.iter().any(|event| matches!(
         event,
         ProviderEvent::BlockDelta {
-            kind: harness_api::BlockKind::Text,
+            kind: harness_sdk::BlockKind::Text,
             ..
         }
     )));
@@ -731,8 +738,8 @@ async fn adopting_a_credential_after_a_keyless_catalog_keeps_the_stream_working(
     let provider = CommandCodeProvider::load(config)
         .await
         .expect("the public catalog loads without a key");
-    provider.set_credential(harness_api::Credential::new(
-        harness_api::ProviderId::new("command-code"),
+    provider.set_credential(harness_sdk::Credential::new(
+        harness_sdk::ProviderId::new("command-code"),
         "api-key",
         "adopted-key",
     ));
@@ -783,7 +790,7 @@ async fn extension_initialization_registers_the_provider() {
     let extension = CommandCodeExtension::with_config(Config::new("key", server.uri()));
     let context = ExtensionContext::new(
         "command-code-provider-no-official",
-        harness_api::ExtensionConfig::default(),
+        harness_sdk::ExtensionConfig::default(),
         CancellationToken::new(),
         registrar.clone(),
     );
@@ -800,7 +807,7 @@ async fn extension_initialization_registers_the_provider() {
         );
         assert_eq!(
             providers[0].credits_capability(),
-            harness_api::CreditsCapability::Unavailable
+            harness_sdk::CreditsCapability::Unavailable
         );
         providers[0].clone()
     };
@@ -860,7 +867,7 @@ async fn tool_results_and_images_are_encoded_for_chat() {
     assistant.content.push(Content::text("calling"));
     assistant
         .content
-        .push(Content::ToolCall(harness_api::ToolCall::new(
+        .push(Content::ToolCall(harness_sdk::ToolCall::new(
             "call_1",
             "get_time",
             json!({"tz": "UTC"}),

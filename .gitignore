@@ -2,8 +2,8 @@ target/
 *.log
 .env
 .env.*
-crates/harness-extensions/tests/fixtures/*/Cargo.lock
-crates/harness-extensions/tests/fixtures/*/target/
+crates/harness-core/tests/fixtures/*/Cargo.lock
+crates/harness-core/tests/fixtures/*/target/
 
 # makepkg
 /src/

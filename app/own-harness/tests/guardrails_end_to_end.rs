@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use guardrails::{GuardrailsExtension, GuardrailsSettings, SearchPaths};
-use harness_api::{
+use harness_core::{Harness, HarnessBuilder, HarnessConfig};
+use harness_sdk::{
     ApiFormat, AssistantMessage, CancellationReason, Content, Frontend, FrontendApi, FrontendError,
     FrontendManifest, HarnessError, HarnessEvent, InteractionAnswer, InteractionEvent,
     InteractionEventKind, InteractionKind, InteractionResponse, Message, ModelId, ModelInfo,
     ModelPricing, Provider, ProviderError, ProviderEvent, ProviderMetadata, ProviderStream,
     StopReason, TextContent, ToolCall, Usage,
 };
-use harness_core::{Harness, HarnessBuilder, HarnessConfig};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +65,7 @@ impl Provider for MockProvider {
 
     async fn stream(
         &self,
-        request: harness_api::CompletionRequest,
+        request: harness_sdk::CompletionRequest,
         _cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
         let script = self
@@ -100,8 +100,8 @@ impl Provider for MockProvider {
         Ok(Box::pin(futures::stream::once(async move { event })))
     }
 
-    fn credits_capability(&self) -> harness_api::CreditsCapability {
-        harness_api::CreditsCapability::Unavailable
+    fn credits_capability(&self) -> harness_sdk::CreditsCapability {
+        harness_sdk::CreditsCapability::Unavailable
     }
 }
 
@@ -110,16 +110,16 @@ struct ProviderExtension {
 }
 
 #[async_trait]
-impl harness_api::HarnessExtension for ProviderExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new("mock", "Mock", "0.1.0", "scripted provider")
-            .with_capability(harness_api::CapabilityKind::Provider)
+impl harness_sdk::HarnessExtension for ProviderExtension {
+    fn manifest(&self) -> harness_sdk::ExtensionManifest {
+        harness_sdk::ExtensionManifest::new("mock", "Mock", "0.1.0", "scripted provider")
+            .with_capability(harness_sdk::CapabilityKind::Provider)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_sdk::ExtensionContext,
+    ) -> Result<(), harness_sdk::ExtensionError> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -172,9 +172,9 @@ impl Frontend for PermissionFrontend {
             match self.reply {
                 Reply::AllowOnce | Reply::AllowSession => {
                     let option = if matches!(self.reply, Reply::AllowSession) {
-                        harness_api::ALLOW_SESSION
+                        harness_sdk::ALLOW_SESSION
                     } else {
-                        harness_api::ALLOW_ONCE
+                        harness_sdk::ALLOW_ONCE
                     };
                     let _ = api
                         .respond_interaction(InteractionResponse::new(
@@ -187,7 +187,7 @@ impl Frontend for PermissionFrontend {
                     let _ = api
                         .respond_interaction(InteractionResponse::new(
                             pending.id.clone(),
-                            InteractionAnswer::selected(harness_api::REJECT),
+                            InteractionAnswer::selected(harness_sdk::REJECT),
                         ))
                         .await;
                 }
@@ -211,16 +211,16 @@ struct FrontendExtension {
 }
 
 #[async_trait]
-impl harness_api::HarnessExtension for FrontendExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new("permission", "Permission", "0.1.0", "frontend")
-            .with_capability(harness_api::CapabilityKind::Frontend)
+impl harness_sdk::HarnessExtension for FrontendExtension {
+    fn manifest(&self) -> harness_sdk::ExtensionManifest {
+        harness_sdk::ExtensionManifest::new("permission", "Permission", "0.1.0", "frontend")
+            .with_capability(harness_sdk::CapabilityKind::Frontend)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_sdk::ExtensionContext,
+    ) -> Result<(), harness_sdk::ExtensionError> {
         let frontend: Arc<dyn Frontend> = Arc::new(PermissionFrontend {
             reply: self.reply,
             requests: self.requests.clone(),
@@ -296,7 +296,7 @@ async fn rig(
         supports_reasoning: false,
         supported_modalities: Vec::new(),
         pricing: Some(ModelPricing::per_mtok_usd(0.0, 0.0, 0.0, 0.0)),
-        cost_class: harness_api::CostClass::VerifiedFree,
+        cost_class: harness_sdk::CostClass::VerifiedFree,
         base_url: None,
         ..ModelInfo::default()
     };
@@ -316,9 +316,9 @@ async fn rig(
         working_dir: Some(stage.workspace.clone()),
         session_id: sessions.map(str::to_string),
         require_tool_policy: true,
-        hooks: harness_api::AgentHooks {
+        hooks: harness_sdk::AgentHooks {
             after_tool_call: Some(guardrails.redaction_hook()),
-            ..harness_api::AgentHooks::default()
+            ..harness_sdk::AgentHooks::default()
         },
         ..HarnessConfig::default()
     };
@@ -362,7 +362,7 @@ impl Rig {
                 .expect("the subscription is open");
             if matches!(
                 envelope.event,
-                HarnessEvent::Agent(harness_api::AgentEvent::AgentEnd { .. })
+                HarnessEvent::Agent(harness_sdk::AgentEvent::AgentEnd { .. })
             ) {
                 break;
             }
@@ -650,8 +650,8 @@ async fn two_sessions_with_the_same_id_never_share_temp_files() {
     let second = rig("iso-b", None, None, Some("shared-session"), Vec::new())
         .await
         .expect("harness");
-    let a = first.harness.workspace_path().to_path_buf();
-    let b = second.harness.workspace_path().to_path_buf();
+    let a = first.harness.workspace_path();
+    let b = second.harness.workspace_path();
     assert_ne!(a, b, "two live sessions never share a scratch directory");
     std::fs::write(a.join("only-a"), "x").expect("write");
     assert!(!b.join("only-a").exists());

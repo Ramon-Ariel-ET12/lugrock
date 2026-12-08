@@ -14,7 +14,7 @@
 use command_code_provider_no_official::config::Config;
 use command_code_provider_no_official::provider::CommandCodeProvider;
 use futures::StreamExt;
-use harness_api::{
+use harness_sdk::{
     ApiFormat, CompletionRequest, CostClass, Message, Provider, ProviderEvent, ThinkingLevel,
 };
 use tokio_util::sync::CancellationToken;
@@ -69,7 +69,7 @@ async fn live_catalog_is_routable_and_a_free_model_streams() {
     };
     let stream = match provider.stream(request, CancellationToken::new()).await {
         Ok(stream) => stream,
-        Err(harness_api::ProviderError::RateLimited { .. }) => {
+        Err(harness_sdk::ProviderError::RateLimited { .. }) => {
             eprintln!("skipping the stream: the free quota is exhausted");
             return;
         }

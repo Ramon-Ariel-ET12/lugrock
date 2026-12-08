@@ -1,15 +1,15 @@
 # Writing an extension
 
-An extension is a crate that depends on `harness-api` (and its own libraries) and
-is registered by the composition layer. It never depends on `harness-core` and
-the core never imports it.
+An extension is a crate that depends on `harness-sdk` (and its own libraries) and
+is registered by the composition layer. It never depends on `harness-core`, and
+the engine never imports it.
 
 ## 1. Implement the contract
 
 ```rust
 use std::sync::Arc;
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest,
     HarnessExtension,
 };
@@ -50,7 +50,9 @@ context.cancel            cancelled when the harness shuts down
 context.register_provider(Arc<dyn Provider>)
 context.register_frontend(Arc<dyn Frontend>)
 context.register_tool(Arc<dyn Tool>)
+context.register_command(Arc<dyn Command>)
 context.register_policy(Arc<dyn ToolPolicy>)   // the security gateway
+context.register_skill_provider(Arc<dyn SkillProvider>)
 context.register_modes(Arc<dyn ModeSwitcher>)  // plan/auto/… an interface can show
 context.register_capability(Capability)        // forward-compatible slot
 ```
@@ -143,22 +145,24 @@ pasted token are one code path in the core and one shape in an interface.
   interface shows it, and `/login` is the fix. Initializing without a credential
   must therefore **succeed** — an extension that fails to initialize has nothing
   left for `/login` to reach.
-* Where the credential lives is the composition layer's business (`CredentialStore`
-  in `harness-api`); a provider must not read or write the store's file. The
-  Command Code extension additionally reads the vendor CLI's
+* Where the credential lives is the composition layer's business
+  (`harness_sdk::CredentialStore`); a provider must not read or write the store's
+  file. The Command Code extension additionally reads the vendor CLI's
   `~/.commandcode/auth.json`, which is a vendor fact, not a store.
 
-The Command Code extension is a full worked example, including three wire
-formats and SSE decoding (`extensions/command-code-provider-no-official/src`).
+The Command Code extension is a full worked example: it reuses the engine's three
+wire adapters through the SDK and keeps only its vendor facts
+(`extensions/command-code-provider-no-official/src`).
 
 ### What you do not have to write
 
 Two shared layers keep a provider to its own facts.
 
-**`harness-api`** — pure pieces over the contract types:
+**The contract** — pure pieces over the contract types, re-exported at the SDK
+root:
 
 ```rust
-use harness_api::{PartialResponse, NOT_TERMINATED, merged_sections, parse_tool_arguments};
+use harness_sdk::{PartialResponse, NOT_TERMINATED, merged_sections, parse_tool_arguments};
 
 let (mut partial, start) = PartialResponse::start(message);   // ProviderEvent::Start
 partial.thinking("…");      // opens/accumulates a block, returns BlockStart/BlockDelta
@@ -171,22 +175,26 @@ partial.finish_unterminated();                                // Error with NOT_
 let sections = merged_sections(&request.messages);             // section rule, applied once
 ```
 
-**`provider-protocols`** — the transport:
+**`harness_sdk::provider::transport`** — the transport — and
+**`harness_sdk::provider::protocols`** — the three adapters:
 
 ```rust
-use provider_protocols::{open_sse_with, SseEvent, field_str, ChatUsage, classify_with};
+use harness_sdk::provider::protocols::{ChatUsage, chat, messages, responses};
+use harness_sdk::provider::transport::{SseEvent, classify_with, field_str, open_sse_with};
 
+let body = chat::body(&request, true);                          // encode
 let events = open_sse_with(|| client.post(url).json(&body), &cancel, my_classifier).await?;
 // retry/backoff/Retry-After, cancellation during connect, and the status table
 // are already applied; `my_classifier` only refines a status the vendor owns.
+let stream = chat::stream(events, assistant_message);           // decode
 ```
 
-**The stream driver.** A protocol decoder does not write the frame loop. It
+**The stream driver.** A new protocol adapter does not write the frame loop. It
 implements `wire::Format` — one method for a wire event, one for the finish
 sequence — and `wire::drive` runs the rest:
 
 ```rust
-use provider_protocols::wire::{Format, Pump, drive};
+use harness_sdk::provider::protocols::wire::{Format, Pump, drive};
 
 struct MyDecoder { usage: Usage, stop: Option<StopReason> }
 
@@ -219,16 +227,18 @@ table second, so a gateway-specific refusal code is stated where it belongs.
 Usage comes from `ChatUsage`/`ResponsesUsage`/`AnthropicUsage`, each with a
 `normalize`/`merge_into` that keeps an unreported field `None` rather than zero.
 
-The Command Code crate is the worked example: its `protocol/` modules are only
-request bodies, stream vocabularies and the gateway's quirks; the frame loop, the
-transport, the error table and the usage mapping come from the shared crate.
+The Command Code crate is the worked example: `catalog.rs` parses the vendor's
+catalog and picks a route, `config.rs` reads the key and the endpoints,
+`provider.rs` holds the vendor facts and dispatches to the engine's adapters, and
+`lib.rs`/`main.rs` register or serve it. The frame loop, the transport, the error
+table, the usage mapping and the three protocol vocabularies are not in the crate.
 
 ### Adding a provider: what is left to write
 
 For a vendor that serves OpenAI Chat Completions, OpenAI Responses or Anthropic
-Messages, the shared layer already provides the transport (`open_sse_with`), the
-retry policy, the error table, the usage mapping and the stream frame
-(`wire::drive`). A provider therefore writes:
+Messages, the engine already provides the transport (`open_sse_with`), the retry
+policy, the error table, the usage mapping, the stream frame (`wire::drive`) and
+the adapter for that wire format. A provider therefore writes:
 
 1. **Configuration** — the key's source, the base URLs, any header.
 2. **Catalog discovery** — the models endpoint, parsed into `ModelInfo`. Capability
@@ -243,12 +253,11 @@ retry policy, the error table, the usage mapping and the stream frame
    where it belongs and reaches the shared layer through a closure, so it cannot
    widen the retry policy.
 
-The three protocol modules in `extensions/command-code-provider-no-official/src/protocol/`
-are between 400 and 550 lines each including their tests, and roughly 60 % of what
-they contain is the protocol's own vocabulary — the part a profile cannot
-generalise without inventing vendor facts. `tests/equivalence.rs` is the test that
-keeps them aligned: one logical response in all three wire shapes, decoded to the
-same message.
+The three adapters live in `crates/harness-core/src/providers/protocols/`
+(`chat.rs`, `responses.rs`, `messages.rs`); each owns its request body and event
+vocabulary, while `wire.rs` owns the frame loop all three share.
+`crates/harness-core/tests/protocol_equivalence.rs` keeps them aligned: one
+logical response in all three wire shapes, decoded to the same message.
 
 ### Model catalogs
 
@@ -580,7 +589,7 @@ never renders anything; a missing answer is a refusal.
 
 ```rust
 use async_trait::async_trait;
-use harness_api::{ExecutionContext, PolicyDecision, ToolPolicy, ToolRequest};
+use harness_sdk::{ExecutionContext, PolicyDecision, ToolPolicy, ToolRequest};
 
 #[derive(Debug)]
 struct NoWrites;
@@ -634,8 +643,10 @@ turns what the package announces into an ordinary `Arc<dyn Provider>`.
 
 The system root is under `/usr/lib` because it holds executables: the runtime
 invokes each package by its explicit path, and nothing there is in `$PATH`. The
-SDK a package compiles against is data and stays under `/usr/share/own-harness/sdk`.
-The package installs both; neither is created or written by an ordinary run.
+SDK a package compiles against is data and stays under
+`/usr/share/own-harness/sdk/`, as `harness-core/` and `harness-sdk/` (sources and
+manifests). The package installs both; neither is created or written by an
+ordinary run.
 
 The two roots are read independently. There are **no links between them**: a
 package upgrade or removal never touches a user's extension, and one user's
@@ -651,7 +662,7 @@ id = "command-code"                 # must equal the directory name
 name = "Command Code"
 version = "0.1.0"
 description = "Command Code models through the provider API"
-api_version = "1"                   # harness_api::API_VERSION
+api_version = "1"                   # harness_sdk::API_VERSION
 capabilities = ["provider"]
 
 [build]
@@ -662,7 +673,23 @@ permissions = ["network", "credentials", "interactions"]
 The id must equal the directory name because the directory decides precedence;
 `api_version` must equal the runtime's, and a mismatch is a diagnostic that names
 both versions rather than a half-started extension. `entry` and `binary` are
-mutually exclusive, and neither may point outside the package.
+mutually exclusive, and neither may point outside the package. The engine and the
+SDK are versioned together; the wire version (`harness_sdk::API_VERSION`) is
+separate from both and is the only compatibility number a package declares.
+
+A source package's `Cargo.toml` depends on the SDK it was written against:
+
+```toml
+[dependencies]
+harness-sdk = { path = "sdk/harness-sdk" }
+```
+
+`sdk/harness-sdk`'s own manifest points at `../harness-core`, which is installed
+beside it. The host symlinks the installed `sdk/` directory into the build tree
+(`link_sdk` in `extensions/loading/build.rs`), so the same `path` works for a
+root-owned system package and a user one, and a package never names the engine.
+Only the two installed crate directories exist; the earlier single-crate SDK
+paths are gone.
 
 ### Compiling, and trusting
 
@@ -710,9 +737,9 @@ ext  → host  {"t":"event","id":1,"event":{"type":"block_delta",…}}
 ext  → host  {"t":"reply","id":1,"reply":{"reply":"unit"}}
 ```
 
-* **Versioned.** The hello carries `harness_api::API_VERSION`; a mismatch is a
-  refusal that names both versions. New operations within a version are
-  additive.
+* **Versioned.** The hello carries `harness_sdk::API_VERSION` (re-exported from
+  the engine's contract); a mismatch is a refusal that names both versions. New
+  operations within a version are additive.
 * **Streaming** is a sequence of `event` frames and one closing frame.
   Cancellation is a frame, and EOF means cancelled.
 * **Both directions.** A sign-in flow runs inside the extension but the questions
@@ -736,12 +763,12 @@ package without a manifest on the next discovery.
 ```rust
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let identity = harness_extension_protocol::ExtensionIdentity {
+    let identity = harness_sdk::extension::ExtensionIdentity {
         id: "my-provider".into(), name: "My provider".into(),
         version: "0.1.0".into(), description: String::new(),
     };
-    let provider: Arc<dyn harness_api::Provider> = Arc::new(MyProvider::new());
-    runtime.block_on(harness_extension_protocol::serve(identity, provider)).unwrap();
+    let provider: Arc<dyn harness_sdk::Provider> = Arc::new(MyProvider::new());
+    runtime.block_on(harness_sdk::extension::serve(identity, provider)).unwrap();
 }
 ```
 

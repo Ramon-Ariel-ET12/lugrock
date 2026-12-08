@@ -16,14 +16,14 @@
 //!   cursor position. It is the only function that knows ratatui exists.
 //!
 //! Validation is not reimplemented here: `InteractionRequest::validate_answer`
-//! from `harness-api` decides whether an answer is valid, both before this
+//! from `harness-sdk` decides whether an answer is valid, both before this
 //! component submits and again in the runtime, so a frontend bug cannot bypass
 //! the rules. The popup refuses exactly what the core would refuse.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use harness_api::{
+use harness_sdk::{
     ConfirmSpec, FormField, FormFieldKind, InteractionAnswer, InteractionBody, InteractionId,
     InteractionOption, InteractionRequest, InteractionSeverity, NotesSpec, OptionId,
     PendingInteraction, SelectFilter, SelectSection, SelectSpec,
@@ -1629,7 +1629,7 @@ fn text_field_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{
+    use harness_sdk::{
         FormSpec, InteractionOrigin, InteractionRequest, OptionId, SelectSection, TextSpec,
     };
 
@@ -2052,8 +2052,8 @@ mod tests {
             origin(),
             "configure",
             FormSpec::new(vec![
-                harness_api::FormField::text("branch", "Branch").with_default("main"),
-                harness_api::FormField::select(
+                harness_sdk::FormField::text("branch", "Branch").with_default("main"),
+                harness_sdk::FormField::select(
                     "mode",
                     "Mode",
                     vec![
@@ -2083,7 +2083,7 @@ mod tests {
         let request = InteractionRequest::form(
             origin(),
             "configure",
-            FormSpec::new(vec![harness_api::FormField::text("branch", "Branch")]),
+            FormSpec::new(vec![harness_sdk::FormField::text("branch", "Branch")]),
         );
         let mut open = present(request);
         assert!(matches!(

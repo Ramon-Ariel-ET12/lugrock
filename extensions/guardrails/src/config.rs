@@ -64,7 +64,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use harness_api::frontmatter;
+use harness_sdk::frontmatter;
 use serde_json::Value;
 
 use crate::modes::{ModeError, ModeSet};

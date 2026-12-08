@@ -11,9 +11,7 @@ name = "command-code"
 path = "src/main.rs"
 
 [dependencies]
-harness-api.workspace = true
-harness-extension-protocol.workspace = true
-provider-protocols.workspace = true
+harness-sdk.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 reqwest.workspace = true

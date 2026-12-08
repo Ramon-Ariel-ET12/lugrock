@@ -12,14 +12,13 @@ mod instructions;
 mod interactions;
 mod marketplace;
 mod session_cli;
-mod settings;
 mod skills;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use harness_api::{FrontendApi, ModelId, ThinkingLevel};
 use harness_core::{Harness, HarnessBuilder, HarnessConfig};
+use harness_sdk::{FrontendApi, ModelId, ThinkingLevel};
 
 /// Terminal agent harness: composes the provider, TUI and guardrails extensions.
 #[derive(Debug, Parser)]
@@ -236,7 +235,7 @@ async fn main() -> Result<()> {
     let extensions = if args.no_extensions {
         None
     } else {
-        let mut roots = harness_extensions::Roots::resolve(config_dir.clone());
+        let mut roots = harness_core::Roots::resolve(config_dir.clone());
         if let Some(cache) = &args.cache_dir {
             roots.cache.clone_from(cache);
         }
@@ -245,7 +244,7 @@ async fn main() -> Result<()> {
     };
     if let Some(runtime) = &extensions {
         for diagnostic in runtime.diagnostics() {
-            if diagnostic.severity >= harness_extensions::Severity::Warning {
+            if diagnostic.severity >= harness_core::Severity::Warning {
                 eprintln!("extensions: {diagnostic}");
             }
         }
@@ -373,8 +372,8 @@ async fn main() -> Result<()> {
         None => None,
     };
     let scope = match args.skills_scope.as_str() {
-        "project" => harness_api::InstallScope::Project(working_dir.clone()),
-        "global" => harness_api::InstallScope::Global,
+        "project" => harness_sdk::InstallScope::Project(working_dir.clone()),
+        "global" => harness_sdk::InstallScope::Global,
         other => bail!("unknown skills scope `{other}` (use `project` or `global`)"),
     };
     if !args.no_skills {
@@ -389,12 +388,13 @@ async fn main() -> Result<()> {
     }
 
     config.working_dir = Some(working_dir.clone());
+    config.config_dir = Some(config_dir.clone());
     config.session_id.clone_from(&args.session_id);
-    config.compaction = harness_api::CompactionConfig {
+    config.compaction = harness_sdk::CompactionConfig {
         enabled: !args.no_compaction,
         threshold_percent: args.compaction_threshold,
         keep_recent_percent: args.compaction_keep,
-        ..harness_api::CompactionConfig::default()
+        ..harness_sdk::CompactionConfig::default()
     }
     .sanitized();
     config.session_dir = if args.no_session_store {
@@ -421,16 +421,17 @@ async fn main() -> Result<()> {
     let frontend = if args.no_tui {
         None
     } else {
-        let settings = settings::Settings::load(&config_dir).unwrap_or_else(|error| {
-            eprintln!("settings: {error}; using the defaults");
-            settings::Settings::default()
-        });
+        let settings =
+            harness_core::config::SettingsStore::open(&config_dir).unwrap_or_else(|error| {
+                eprintln!("settings: {error}; using the defaults");
+                harness_core::config::SettingsStore::memory()
+            });
         let available = vec![frontend_id().to_string()];
         Some(
-            settings::resolve(
+            harness_core::config::resolve_frontend(
                 args.frontend.as_deref(),
                 args.frontend_name.as_deref(),
-                settings.frontend.as_deref(),
+                settings.settings().frontend.as_deref(),
                 &available,
             )
             .map_err(anyhow::Error::msg)?,
@@ -498,8 +499,8 @@ struct Interface {
 struct Composition {
     interface: Interface,
     guardrails: Arc<guardrails::GuardrailsExtension>,
-    credentials: Arc<dyn harness_api::CredentialStore>,
-    extensions: Option<Arc<harness_extensions::ExtensionRuntime>>,
+    credentials: Arc<dyn harness_sdk::CredentialStore>,
+    extensions: Option<Arc<harness_core::extensions::ExtensionRuntime>>,
     config_dir: PathBuf,
 }
 
@@ -536,7 +537,7 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
     // package installed gets the bundled provider — the same code, linked in
     // this time — through the same host, so a bare `cargo run` behaves as
     // before. `--no-extensions` registers the bundled provider directly.
-    let fallback: Option<Arc<dyn harness_api::HarnessExtension>> =
+    let fallback: Option<Arc<dyn harness_sdk::HarnessExtension>> =
         match command_code_provider_no_official::CommandCodeExtension::from_env() {
             Ok(extension) => Some(extension),
             Err(error) => {
@@ -549,13 +550,13 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
             }
         };
     let provider_host = extensions.as_ref().map(|runtime| {
-        Arc::new(harness_extensions::ProviderHost::new(
+        Arc::new(harness_core::ProviderHost::new(
             runtime.clone(),
             config_dir.to_path_buf(),
             fallback.clone(),
         ))
     });
-    let provider_extension: Option<Arc<dyn harness_api::HarnessExtension>> = match &provider_host {
+    let provider_extension: Option<Arc<dyn harness_sdk::HarnessExtension>> = match &provider_host {
         Some(host) => Some(host.clone()),
         None => fallback,
     };
@@ -610,7 +611,7 @@ async fn compose(mut config: HarnessConfig, composition: Composition) -> Result<
     let failed = harness
         .extensions()
         .into_iter()
-        .filter(|state| state.stage == harness_api::ExtensionStage::Failed)
+        .filter(|state| state.stage == harness_sdk::ExtensionStage::Failed)
         .collect::<Vec<_>>();
     for extension in &failed {
         eprintln!(
@@ -673,9 +674,9 @@ async fn list_models(harness: &Harness) -> Result<()> {
             model.display_name,
             model.context_window,
             match model.cost_class {
-                harness_api::CostClass::VerifiedFree => "free",
-                harness_api::CostClass::Priced => "priced",
-                harness_api::CostClass::Unknown => "unknown",
+                harness_sdk::CostClass::VerifiedFree => "free",
+                harness_sdk::CostClass::Priced => "priced",
+                harness_sdk::CostClass::Unknown => "unknown",
             },
             model.api_format
         );
@@ -718,11 +719,11 @@ async fn run_headless(harness: &Harness, prompt: &str) -> Result<()> {
 
     let mut answer = String::new();
     while let Some(envelope) = subscription.recv().await {
-        let harness_api::HarnessEvent::Agent(event) = &envelope.event else {
+        let harness_sdk::HarnessEvent::Agent(event) = &envelope.event else {
             continue;
         };
         match event {
-            harness_api::AgentEvent::MessageEnd { message } => {
+            harness_sdk::AgentEvent::MessageEnd { message } => {
                 if let Some(assistant) = message.as_assistant() {
                     answer.push_str(&assistant.text_content());
                     if let Some(error) = &assistant.error_message {
@@ -730,7 +731,7 @@ async fn run_headless(harness: &Harness, prompt: &str) -> Result<()> {
                     }
                 }
             }
-            harness_api::AgentEvent::AgentEnd { .. } => break,
+            harness_sdk::AgentEvent::AgentEnd { .. } => break,
             _ => {}
         }
     }
@@ -770,10 +771,10 @@ async fn run_headless(harness: &Harness, prompt: &str) -> Result<()> {
 /// Registers skill discovery and the marketplace with the harness configuration.
 fn configure_skills(
     config: &mut HarnessConfig,
-    roots: Vec<harness_api::SkillRoot>,
+    roots: Vec<harness_sdk::SkillRoot>,
     working_dir: &std::path::Path,
     config_dir: &std::path::Path,
-    scope: &harness_api::InstallScope,
+    scope: &harness_sdk::InstallScope,
 ) {
     tracing::info!(
         roots = ?roots.iter().map(|root| root.path.display().to_string()).collect::<Vec<_>>(),
@@ -788,7 +789,7 @@ fn configure_skills(
 }
 
 /// Prints every discovered skill and the directories that were searched.
-async fn list_skills(roots: &[harness_api::SkillRoot]) -> Result<()> {
+async fn list_skills(roots: &[harness_sdk::SkillRoot]) -> Result<()> {
     let bus = Arc::new(harness_core::EventBus::new(16));
     let runtime = harness_core::SkillRuntime::new(
         roots.to_vec(),

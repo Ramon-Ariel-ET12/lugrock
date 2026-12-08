@@ -658,7 +658,7 @@ fi
 # ----------------------------------------------------------- interactions
 
 # The shared interaction component, driven through the real interface: every
-# request below is a `harness-api` interaction, not a dialog of the TUI's own.
+# request below is a `harness-sdk` interaction, not a dialog of the TUI's own.
 note "Opening a single-choice interaction"
 type_text "/model"
 press_enter

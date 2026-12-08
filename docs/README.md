@@ -7,7 +7,7 @@ with the README's overview; come here for the reasoning behind a decision.
 
 | Document | Answers |
 |---|---|
-| [architecture.md](architecture.md) | What are the crates, what may each depend on, how does a request flow, and why is there no `harness-extension-api`? Where do the contract, the transport and the vendor facts live? |
+| [architecture.md](architecture.md) | What are the two crates, what may each depend on, how does a request flow, and why does the contract live in the engine? Where do the contract, the transport, the protocol adapters and the vendor facts live? |
 | [pi-mapping.md](pi-mapping.md) | How do Pi's states, events, loop, queues and hooks map onto this runtime? |
 | [compaction.md](compaction.md) | How does `/compact` work, when does it fire automatically, what does a checkpoint keep, and what does the summary cost? |
 | [interactions.md](interactions.md) | What is the frontend-agnostic request/answer contract, how does it time out or get cancelled, and how does the terminal component use it? |
@@ -16,7 +16,7 @@ with the README's overview; come here for the reasoning behind a decision.
 
 | Document | Answers |
 |---|---|
-| [extensions.md](extensions.md) | How do I write a provider, a tool, a frontend or a policy? What does the shared layer already give me, and what does the lifecycle guarantee? |
+| [extensions.md](extensions.md) | How do I write a provider, a tool, a command, a frontend or a policy against `harness-sdk`? What does the shared layer already give me, and what does the lifecycle guarantee? |
 | [skills.md](skills.md) | What does a skill package look like, how is it discovered and activated, and how does an installed skill become a tool call? |
 | [designs.md](designs.md) | How do I change what the interface draws, without forking it? |
 | [sessions.md](sessions.md) | Where do sessions live, how does the selector work, and what does resuming restore and refuse? |

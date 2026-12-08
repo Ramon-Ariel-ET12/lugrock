@@ -1,10 +1,10 @@
 # Testing
 
-957 tests, no API key required. Live validation is separate and explicit.
+971 tests, no API key required. Live validation is separate and explicit.
 
 Per-file counts are deliberately absent: they drift within a release and cost
-more to maintain than they inform. The totals per crate are measured with
-`cargo test -p <crate>` and are what `docs/report.md` quotes.
+more to maintain than they inform. Per-crate totals are measured with
+`cargo test -p <crate>`; `docs/report.md` records the last measured run.
 
 ## Where a new test goes
 
@@ -12,7 +12,7 @@ more to maintain than they inform. The totals per crate are measured with
 |---|---|
 | a pure rule (a message merge, a token estimate, a key mapping) | a `#[cfg(test)]` module in the same file |
 | the loop, the state, sessions, tools, skills, an extension's lifecycle | `crates/harness-core/tests/<area>.rs`, driving `HarnessBuilder` and the public API |
-| a protocol decoder or the transport | `crates/harness-core`'s sibling: `provider-protocols/tests/transport.rs` for HTTP and retry, the provider's `tests/` for a wire shape |
+| a protocol adapter or the transport | `crates/harness-core/tests/provider_transport.rs` for HTTP and retry, `crates/harness-core/tests/protocol_equivalence.rs` for a wire shape, or a `#[cfg(test)]` module beside the adapter in `crates/harness-core/src/providers/protocols/` |
 | the interface's rendering | `agent-tui/src/*.rs` `#[cfg(test)]`, with `render_ascii` so no Nerd Font is needed |
 | the security policy | `guardrails/src/*.rs` for the rules, `guardrails/tests/sandbox.rs` for the kernel boundary |
 | something visible in a real terminal | `scripts/e2e-*.sh`, asserting on dumped screens |
@@ -46,11 +46,12 @@ no `CMD_API_KEY` secret its rows report `blocked` rather than passing quietly.
 The scripts are the source of truth in both directions — no workflow re-implements
 a gate.
 
-`scripts/check.sh` also fails the build if `harness-core` gains a dependency on
-`reqwest`/`eventsource-stream`/`ratatui`/`crossterm`/an extension, if `guardrails`
-depends on `harness-core`, another extension or a UI/HTTP library, if `crates/`
-ever names an extension, if an extension references `harness_core`, or if
-`unsafe` appears anywhere.
+`scripts/check.sh` also fails the build if `harness-core` depends on a terminal
+library, an extension or `harness-sdk`; if `harness-sdk` depends on a terminal
+library or an extension; if an extension depends on `harness-core` or names it in
+source; if `crates/` ever names an extension; if an obsolete crate directory or
+manifest reappears; or if `unsafe` appears anywhere. `reqwest` is allowed in the
+engine: provider transport and the protocol adapters are its responsibility.
 
 ## Test matrix
 
@@ -92,41 +93,50 @@ reported as a rejection, plan mode refuses the workspace but allows inspection, 
 token in the output is redacted before the model sees it, two live sessions with
 the same id never share a temp file, and `/guardrails` is registered and answers.
 
-### `provider-protocols`
+### `harness-core` — provider transport and protocols
 
 | File | What it proves |
 |---|---|
-| `src/sse.rs` | the `[DONE]` sentinel is recognised and a payload parses as JSON, an invalid payload is a protocol error, and the retry backoff is bounded by the hint and the cap (a 60 s hint becomes the 5 s cap, a short hint is honoured) |
-| `src/error.rs` | the `OpenAI`, gateway and Anthropic error envelopes all parse, a non-JSON body falls back to a trimmed excerpt, a long multi-byte body is cut on a character boundary, the status table classifies 401/403/400/413/429/503, only transient statuses retry, and a vendor rule can override exactly one status |
-| `src/json.rs` | the field readers treat `null` and a missing key the same |
-| `src/request.rs` | a reasoning effort is sent only when the catalog advertises that level, an undeclared level is not sent, and `off` never produces one |
-| `src/usage.rs` | chat usage maps cache-read, reasoning and a provider-reported zero cache-write, responses usage leaves an unreported cache-write `None`, and Anthropic usage merges its two events |
-| `tests/transport.rs` | over a real wiremock gateway: a stream decodes, a 429 is retried with the hint and then succeeds, a 400 is never retried, the retry budget is bounded and surfaces the classified error, an exhausted rate limit keeps its `Retry-After` in ms, cancellation during connect returns `Cancelled`, a vendor classifier sees the failed response, a vendor classifier cannot change which statuses retry |
+| `src/providers/transport/sse.rs` | the `[DONE]` sentinel is recognised and a payload parses as JSON, an invalid payload is a protocol error, and the retry backoff is bounded by the hint and the cap (a 60 s hint becomes the 5 s cap, a short hint is honoured) |
+| `src/providers/transport/error.rs` | the `OpenAI`, gateway and Anthropic error envelopes all parse, a non-JSON body falls back to a trimmed excerpt, a long multi-byte body is cut on a character boundary, the status table classifies 401/403/400/413/429/503, only transient statuses retry, and a vendor rule can override exactly one status |
+| `src/providers/transport/json.rs` | the field readers treat `null` and a missing key the same |
+| `src/providers/transport/request.rs` | a reasoning effort is sent only when the catalog advertises that level, an undeclared level is not sent, and `off` never produces one |
+| `src/providers/protocols/usage.rs` | chat usage maps cache-read, reasoning and a provider-reported zero cache-write, responses usage leaves an unreported cache-write `None`, and Anthropic usage merges its two events |
+| `src/providers/protocols/{chat,responses,messages}.rs` | each adapter encodes its request body and decodes its stream vocabulary; the shared `wire::drive` owns the frame loop, the terminal event and `NOT_TERMINATED` |
+| `tests/provider_transport.rs` | over a real wiremock gateway: a stream decodes, a 429 is retried with the hint and then succeeds, a 400 is never retried, the retry budget is bounded and surfaces the classified error, an exhausted rate limit keeps its `Retry-After` in ms, cancellation during connect returns `Cancelled`, a vendor classifier sees the failed response, a vendor classifier cannot change which statuses retry |
+| `tests/protocol_equivalence.rs` | one logical response expressed in all three wire shapes decodes to the same message, so an adapter that drifts fails immediately |
 
-### `harness-extension-protocol`
-
-| File | What it proves |
-|---|---|
-| `src/frame.rs` | every frame round-trips through JSON unchanged; a request is tagged by operation (`refresh`, `default_model`); a provider error crosses the pipe intact; frames travel over a buffer in both directions and EOF is `None`; a line that is not a frame is reported with an excerpt; a frame over the cap is refused before it is parsed |
-| `src/serve.rs` | a rejection from the host ends the process with the host's reason; a closed pipe is reported as closed, not as a protocol error |
-
-### `harness-extensions`
+### `harness-core` — packages and the wire
 
 | File | What it proves |
 |---|---|
-| `src/manifest.rs` | a source and a prebuilt package parse; the id must match the directory and be a safe name; a different contract version names both versions; an extension that registers nothing is refused; exactly one of `entry`/`binary`, with an existing binary; a path may not escape the package; an unknown key is an error; capabilities and permissions deduplicate |
-| `src/discovery.rs` | both roots are read and a user package overrides a system one (with a diagnostic); a missing root is a note, not a failure; a broken package is reported while the rest load, a stray file is not a package and a hidden directory is skipped; an incompatible package is an error; discovery never writes to the system root; the layout follows the environment |
-| `src/fingerprint.rs` | identical trees hash identically; a changed byte, an added file or a different toolchain changes the hash; build output and version control are ignored; a symlink is hashed by its target text, a changed link target changes the hash, and a link to `/dev/zero` is never opened; a package too large to hash whole is refused rather than approved in part |
-| `src/trust.rs` | an approval survives a reload; a missing file means no approvals; a malformed file is an error rather than an empty store; forgetting removes exactly one approval; a save leaves no temporary file behind |
-| `src/runtime.rs` | the approval decides before the cache (forgetting an approval hides a build that is still on disk), and a listing re-reads both roots so a package added after startup appears |
-| `src/build.rs` | a user prebuilt package and a user source package are both refused until approved, and a system one is trusted by provenance; a changed package is reported as changed; a missing `cargo` is named; the package directory is copied, never written; a symlink that leaves the package is refused before `cargo` runs, and a relative link inside it is recreated |
-| `src/host.rs` | against a real extension binary: it starts and registers its provider; the catalog and the stream come from the process; a rejected credential is rejected across the pipe; a sign-in flow asks the interface through the host; a package built against another contract is refused with both versions; a package that exits before introducing itself, or that announces another id, is refused; shutdown stops the process and is idempotent; a shutdown/initialize pair (what `/reload` does) starts a fresh process that serves, and a failing rebuild restarts the previous binary; a process that dies mid-stream becomes a terminal error event |
-| `src/provider_host.rs` | a package discovered in a root is prepared, started and registered as one provider; with no package the linked-in fallback serves; a package installed after startup is hosted by the next initialize, and the fallback is not registered beside it |
-| `tests/build_cache.rs` | against a real `cargo`: a system package builds, runs and is reused from the cache without touching its source directory; a changed package gets a new build and keeps the old one; a broken package reports the compiler error and leaves no marker; a build that writes far more than a pipe buffer finishes instead of deadlocking; a package that compiles against the installed contract builds; a user package is rebuilt only after approval |
-| `tests/host.rs` | the host against the fixture package in `tests/fixtures/echo-provider`, which the test compiles and starts: a package that speaks the protocol is a provider, and one that lies about its version or its identity is refused |
-| `tests/provider_host.rs` | discovery, preparation, process start and registration together, with a real fixture package copied into a system root as a prebuilt binary |
+| `src/extensions/protocol/frame.rs` | every frame round-trips through JSON unchanged; a request is tagged by operation (`refresh`, `default_model`); a provider error crosses the pipe intact; frames travel over a buffer in both directions and EOF is `None`; a line that is not a frame is reported with an excerpt; a frame over the cap is refused before it is parsed |
+| `src/extensions/protocol/serve.rs` | a rejection from the host ends the process with the host's reason; a closed pipe is reported as closed, not as a protocol error |
+| `src/extensions/loading/manifest.rs` | a source and a prebuilt package parse; the id must match the directory and be a safe name; a different contract version names both versions; an extension that registers nothing is refused; exactly one of `entry`/`binary`, with an existing binary; a path may not escape the package; an unknown key is an error; capabilities and permissions deduplicate |
+| `src/extensions/discovery/mod.rs` | both roots are read and a user package overrides a system one (with a diagnostic); a missing root is a note, not a failure; a broken package is reported while the rest load, a stray file is not a package and a hidden directory is skipped; an incompatible package is an error; discovery never writes to the system root; the layout follows the environment |
+| `src/extensions/loading/fingerprint.rs` | identical trees hash identically; a changed byte, an added file or a different toolchain changes the hash; build output and version control are ignored; a symlink is hashed by its target text, a changed link target changes the hash, and a link to `/dev/zero` is never opened; a package too large to hash whole is refused rather than approved in part |
+| `src/extensions/loading/trust.rs` | an approval survives a reload; a missing file means no approvals; a malformed file is an error rather than an empty store; forgetting removes exactly one approval; a save leaves no temporary file behind |
+| `src/extensions/lifecycle/runtime.rs` | the approval decides before the cache (forgetting an approval hides a build that is still on disk), and a listing re-reads both roots so a package added after startup appears |
+| `src/extensions/loading/build.rs` | a user prebuilt package and a user source package are both refused until approved, and a system one is trusted by provenance; a changed package is reported as changed; a missing `cargo` is named; the package directory is copied, never written; a symlink that leaves the package is refused before `cargo` runs, and a relative link inside it is recreated; the installed SDK is linked into the build tree |
+| `tests/extensions_build_cache.rs` | against a real `cargo`: a system package builds, runs and is reused from the cache without touching its source directory; a changed package gets a new build and keeps the old one; a broken package reports the compiler error and leaves no marker; a build that writes far more than a pipe buffer finishes instead of deadlocking; a package that compiles against the installed SDK builds; a user package is rebuilt only after approval |
+| `tests/extensions_host.rs` | the host against the fixture package in `tests/fixtures/echo-provider`, which the test compiles and starts: it starts and registers its provider; the catalog and the stream come from the process; a rejected credential is rejected across the pipe; a sign-in flow asks the interface through the host; a package built against another contract is refused with both versions; a package that exits before introducing itself, or that announces another id, is refused; shutdown stops the process and is idempotent; a shutdown/initialize pair (what `/reload` does) starts a fresh process that serves, and a failing rebuild restarts the previous binary; a process that dies mid-stream becomes a terminal error event |
+| `tests/extensions_provider_host.rs` | discovery, preparation, process start and registration together, with a real fixture package copied into a system root as a prebuilt binary; with no package the linked-in fallback serves; a package installed after startup is hosted by the next initialize, and the fallback is not registered beside it |
 
-### `harness-api`
+The fixture `tests/fixtures/echo-provider` is not a workspace member: it declares
+its own `[workspace]`, depends on `harness-sdk` by path, and is built into
+`target/fixture-sdk` by the test that uses it, so the host tests run against a
+real process rather than a mock of one.
+
+### `harness-sdk`
+
+`tests/extension_surface.rs` proves the SDK is usable on its own: a provider, a
+tool, a command, a policy and a hook are implemented using only `harness_sdk::…`
+paths, and the provider encodes and decodes through the engine's adapters
+re-exported under `harness_sdk::provider::protocols` and
+`harness_sdk::provider::transport`. It is a compile-time contract as much as a
+behavioural test: no test file names the engine.
+
+### `harness-core` — the contract
 
 Unit tests for the pure contract pieces: usage accumulation and context maths,
 cost availability, model ids, content helpers, the command contract (arguments, aliases, help rows, outcomes, the name index)
@@ -140,7 +150,7 @@ an active claim exposes its pid), the skill contract — name
 validation (rejects uppercase, empty, leading/trailing separators, over-long),
 argument rendering (`$ARGUMENTS`, `$1`/`${2}`, `{{key}}`, quoted spaces, the
 append-when-no-placeholder rule, missing positional values), `/skill:` parsing,
-and source precedence. `src/interaction.rs` (13) covers the interaction
+and source precedence. `src/api/interaction.rs` covers the interaction
 contract: a single choice accepts exactly one enabled option, notes are refused
 when the request has none, a multi-selection honours its bounds and rejects
 duplicates, required notes are enforced, a disabled option cannot be answered, a
@@ -150,21 +160,24 @@ required and length, a form checks every field and refuses unknown keys and
 unreachable options, a confirmation reports both outcomes, a mandatory request
 refuses a cancellation, and outcomes distinguish answers from cancellations.
 
-### `harness-core`
+| File | What it proves |
+|---|---|
+| `src/api/stream.rs` | the block accumulator (`PartialResponse`): text opens a block and streams deltas, a changed kind closes the previous block, tool arguments accumulate and parse, invalid arguments are reported not dropped, `finish` carries usage and stop reason, an unterminated stream keeps what was streamed and uses `NOT_TERMINATED`, and arguments that are not an object are refused |
+| `src/api/message.rs` | the section rule every encoder applies: a later section of the same name wins, and an empty value removes it |
+| `src/api/frontmatter.rs` | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
+
+### `harness-core` — the runtime
 
 | File | What it proves |
 |---|---|
-| `src/event_bus.rs` | order, sequence numbers, replay, dropped-subscriber cleanup, bounded journal |
-| `src/queue.rs` | `all` vs `one-at-a-time`, peek does not consume |
-| `src/context_dump.rs` | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero; with a checkpoint it dumps the projected request (summary instead of the covered prefix) |
-| `src/compaction.rs` | a system message alone has nothing to compact and one exchange does; the tail is kept by ratio with a minimum and a cut never separates a tool call from its result; a second compaction builds on the first and carries the previous summary; the request has no tools and a bounded output; a huge tool output is clipped; short and fenced summaries are handled; an over-long summary is cut; a model without a window still gets a ratio |
-| `src/session.rs` | a missing session is `None` and a broken one is an error; a round trip keeps transcript, checkpoint, title and workspace; listing reads metadata only, newest first, and skips a directory with no session; an unreadable metadata file is an error, not a hidden row; ids never escape the root; titles are clamped; a second save keeps creation time and leaves no temporary; the active claim round-trips and a dead pid is stale |
+| `src/events/bus.rs` | order, sequence numbers, replay, dropped-subscriber cleanup, bounded journal |
+| `src/runtime/queue.rs` | `all` vs `one-at-a-time`, peek does not consume |
+| `src/runtime/context_dump.rs` | the request dump names the prompt, its sections, the tools and the transcript; it is deterministic; an unreported cache counter is labelled instead of printed as zero; with a checkpoint it dumps the projected request (summary instead of the covered prefix) |
+| `src/runtime/compaction.rs` | a system message alone has nothing to compact and one exchange does; the tail is kept by ratio with a minimum and a cut never separates a tool call from its result; a second compaction builds on the first and carries the previous summary; the request has no tools and a bounded output; a huge tool output is clipped; short and fenced summaries are handled; an over-long summary is cut; a model without a window still gets a ratio |
+| `src/sessions/store.rs` | a missing session is `None` and a broken one is an error; a round trip keeps transcript, checkpoint, title and workspace; listing reads metadata only, newest first, and skips a directory with no session; an unreadable metadata file is an error, not a hidden row; ids never escape the root; titles are clamped; a second save keeps creation time and leaves no temporary; the active claim round-trips and a dead pid is stale |
 | `tests/compaction.rs` | `/compact` is registered and never sent as a prompt; manual compaction summarizes the prefix, keeps the transcript and passes the focus; the next request carries the summary; a failed summary leaves the context alone; the automatic threshold fires before the request; an overflow is compacted and retried exactly once (the user message is not duplicated); a second overflow is reported; auth failures never compact; tool results never orphan; a second compaction is incremental; compaction is refused while a run is live; a checkpoint is persisted and restored; a checkpoint that does not fit is dropped; the switch governs automatic use but not the user; the command reports what it reclaimed; a huge tool output is summarized as an outcome; reasons are labelled |
-| `src/state.rs` | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
-| `src/extension.rs` | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest |
-| `src/stream.rs` | the block accumulator (`PartialResponse`): text opens a block and streams deltas, a changed kind closes the previous block, tool arguments accumulate and parse, invalid arguments are reported not dropped, `finish` carries usage and stop reason, an unterminated stream keeps what was streamed and uses `NOT_TERMINATED`, and arguments that are not an object are refused |
-| `src/message.rs` | the section rule every encoder applies: a later section of the same name wins, and an empty value removes it |
-| `harness-api/src/frontmatter.rs` (6, now in the public contract so Guardrails uses the same reader) | scalars, quoted values, lists (`- item` and `[a, b]`), nested `metadata`, block and folded scalars, comments, BOM, missing/unclosed frontmatter, an unparsable line is an error |
+| `src/runtime/state.rs` | leading system message, the `tools` prompt section (names, first-line summaries, abbreviations, empty and over-long descriptions), status precedence, context percent |
+| `src/extensions/host.rs` | lifecycle event order, failure isolation, duplicate ids, reverse shutdown, duplicate frontend, invalid manifest (also covered end to end in `tests/extension_host.rs`) |
 | `src/skills/discovery.rs` | a package is indexed with its scripts/references/assets/other, a directory without `SKILL.md` is not an error, a broken package is reported and skipped, project beats user and the loser is recorded, the earlier root wins within one level, required vs optional roots, unknown metadata is preserved, and `Bash(npx --no-install playwright:*)`-style specs split whole and normalise to tool names |
 | `tests/interaction.rs` | the contract through the public API with plain (non-TUI) frontends: a request reaches a frontend and the answer reaches the requester; two independent frontends consume it and both are told when one answers; an invalid answer is refused and the request stays pending; a duplicate answer, an unknown id, a mandatory request's dismissal, a timeout, a run abort, shutdown and a frontend that exits are all rejected or resolved explicitly; several requests resolve independently and out of order; a malformed request never reaches a frontend; one session cannot resolve another session's request; a late frontend replays the pending request; the origin and session survive; required notes are enforced by the runtime; a policy-shaped hook denies a tool call through an interaction (the tool never runs) and allows the next one; and a tool asks the user mid-call and uses the answer |
 | `tests/state_init.rs` | zero-extension build, initial state, model selection through the registry, credits, tool-loadout announcement |
@@ -181,13 +194,15 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `tests/skills.rs` | discovery indexes metadata without loading bodies (the prompt names the skill but never contains its body), activation renders `$1`/`{{key}}` arguments and marks the skill active in the menu, the model loads and reads through the `skill` tool (progressive disclosure), `user-invocable: false` and `disable-model-invocation: true` are honoured per caller, resource reads refuse traversal/absolute/missing/binary paths, the active budget refuses a second skill and frees after deactivating, several skills can be active and re-activation is idempotent, a rescan adds new packages and drops vanished ones (also from the menu), the `allowed-tools` guard blocks an undeclared tool while enabled, activation emits `SkillEvent::Activated`, an extension contributes an inline skill that survives a reload, a project skill overrides a user skill of the same name, a harness without skills registers no tool and no section, no marketplace means a precise error, and an install through the marketplace rescans so the skill is usable without a restart |
 | `tests/sessions.rs` | through the public API: sessions list newest-activity first with their canonical workspace and derived title, two directories that share a basename stay distinct, a live holder is `in_use` and cannot be resumed, resuming restores the transcript and keeps the original id, the next tool call runs in the resumed workspace and the new turns go back to the same file, a session whose workspace is gone is refused without moving the running one, an unknown id and a harness without a store report precisely, resuming during a run is `AlreadyRunning`, the running session is claimed and released, a recorded model is restored when still offered, the leading system message stays the current one, the previous session is released and the new one claimed, and the prompt-section provider is retargeted at the new workspace; `/clear` starts a new session (empty transcript, zeroed usage, settings kept) while the previous one stays stored with its transcript and title, and is refused with `AlreadyRunning` under a live run; resuming from another directory keeps the session's recorded workspace (a settings restore during the switch must not rewrite it with the starting directory) |
 | `tests/instructions.rs` | a composition-supplied prompt section reaches the leading system message and the request once, survives a reload through the transcript, sits beside the tool guidance, and an empty map leaves the prompt alone (the runtime's own `tools` and `workspace` sections aside) |
-| `src/policy.rs` | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, a required policy refuses a call, and the session workspace: private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
+| `src/policies/gate.rs` | the strictest decision wins whatever the order, an ask without an interface fails closed, an allow carries the sandbox to the tool, an empty gate allows only when the policy is optional, and a required policy refuses a call |
+| `src/sessions/workspace.rs` | private `0700` directories, per-session isolation, a concurrent peer never sharing a directory, reuse after a dead owner with its files kept, symlinks refused, unsafe ids refused, and no live peer ever removed |
+| `src/config/settings.rs` | a missing `config.toml` is the defaults, a change is persisted and read back, a typo is an error rather than a default, the frontend order is flag then positional then file then the only registered frontend, and an unknown id names what exists |
 | `tests/policy_gateway.rs` | through the public API: an allow runs a tool once, a deny never executes and names its rule, an ask runs only after an approval, a session approval reaches the policy as such, a rejection and a dismissal are both refusals with different text, no interface fails closed, the sandbox spec reaches the tool, every call of a parallel batch is evaluated, an unknown tool is reported without consulting the policy, a required-but-missing policy refuses, and a run with no tool call never reaches the policy |
 | `tests/extension_host.rs` | failing extension isolation, rollback, duplicate provider, frontend run against the public API, provider without models, shutdown |
 | `tests/credentials.rs` | a login runs the provider's flow, stores the result and hands it to the live provider; a rejected credential is not stored; an unknown method and a provider with no methods are refused with a usable message; a failing flow keeps the provider's own error; a stored credential is adopted before the first request and again by a reload; `/logout` forgets it; a missing store, a missing frontend and an empty transcript are each reported rather than guessed at |
 | `tests/zero_extensions.rs` | the harness builds, runs, prompts (with a precise error) and shuts down with no extensions at all |
 
-### `own-harness` — composition (54)
+### `own-harness` — composition (48)
 
 | File | What it proves |
 |---|---|
@@ -197,7 +212,6 @@ refuses a cancellation, and outcomes distinguish answers from cancellations.
 | `src/instructions.rs` | the config directory comes from `HARNESS_CONFIG_DIR`/XDG/app name, global then outermost-to-nearest ordering, missing and empty files contribute nothing, one path is read once, a large file is truncated on a character boundary, the section names each file and states the precedence, and the total is bounded |
 | `src/credentials.rs` | a written credential round-trips through the file, deleting leaves the file readable and empty, the file is `0600` inside a `0700` directory, a corrupt file reads as empty and can be replaced, and `Debug` never prints a secret |
 | `src/interactions.rs` | `/model`, `/mode`, `/login` and `/logout` are registered in that order, every descriptor explains itself, and `/login` names no vendor and no environment variable; `/extensions` joins them when the application has a discovery |
-| `src/settings.rs` | a missing `config.toml` is the defaults, a set frontend is read, a typo is an error rather than a default, the resolution order is flag then positional then file then the only registered frontend, an unknown id names what exists, and two different names in one invocation are refused |
 
 ### `command-code-provider-no-official`
 

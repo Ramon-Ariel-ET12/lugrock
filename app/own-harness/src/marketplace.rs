@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     InstallReport, InstallScope, MarketplaceError, MarketplaceSkill, RemoveReport, SkillMarketplace,
 };
 use tokio::process::Command;

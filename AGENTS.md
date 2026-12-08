@@ -1,17 +1,39 @@
 # own-harness
 
 Rust agent harness. Providers, user interfaces and tools are **extensions**; the
-runtime is provider-agnostic and knows no extension by name.
+engine is provider-agnostic and knows no extension by name.
 
-- `crates/harness-api` — public contract: state, events, messages, `Provider`,
-  `Frontend`, `Tool`, the extension traits. No I/O, no runtime.
-- `crates/harness-core` — the runtime: loop, state, event bus, queues, tool
-  execution, extension host, skills (discovery, activation, the `skill` tool).
-- `crates/provider-protocols` — the shared provider layer: SSE decoding and the
-  stream driver a protocol decoder plugs into, retry/backoff, the HTTP status
-  table, the three usage shapes, null-tolerant JSON reads, reasoning effort. It
-  may speak HTTP and may never depend on the core, a UI or an extension.
-- `extensions/command-code-provider-no-official` — provider.
+Two primary architectural crates, and no others:
+
+- `crates/harness-core` — the engine and the shared implementation:
+  - `api/` — the contract vocabulary (messages, events, provider/tool/command/
+    policy/hook/extension traits, models, usage, catalog, auth, interactions,
+    skills, sessions, compaction, settings).
+  - `runtime/` — agent loop, harness facade, state, queues, interaction hub,
+    context dump.
+  - `providers/` — provider registry, catalog cache, credential routing, the
+    HTTP/SSE transport, and the reusable wire protocol adapters (Chat
+    Completions, Responses, Anthropic Messages) with their usage shapes and the
+    shared stream driver.
+  - `tools/`, `policies/`, `hooks/`, `events/`, `skills/`, `storage/` — the
+    mandatory tool gateway, policy merge/ask flow, pipeline hooks, event bus,
+    skill runtime and filesystem primitives.
+  - `sessions/` — the session store, its naming tool, and the private per-session
+    scratch workspace with its ownership lock.
+  - `commands/` — native slash commands, including `/session` (aliases
+    `resume`, `sessions`, `switch`) and `/settings`.
+  - `config/` — `HarnessConfig`, the persisted settings store and frontend
+    resolution.
+  - `extensions/` — in-process lifecycle, package discovery, manifest
+    validation, trust/build cache, the process wire and `serve`, and the
+    provider host that reloads packages.
+- `crates/harness-sdk` — the extension development kit. Depends on the engine and
+  re-exports the contract plus extension-facing modules: `provider` (including
+  `protocols` and `transport`), `tool`, `command`, `policy`, `hook`, `config`,
+  `context`, `logging`, `extension` (including the process `serve`).
+- `extensions/command-code-provider-no-official` — provider: vendor facts,
+  catalog schema, auth, cost safety; it reuses the engine's protocol adapters via
+  the SDK.
 - `extensions/guardrails` — the mandatory tool-call policy and the `bash` tool
   it governs: modes, rules, Bash analysis, the sensitive floor, output
   redaction and the Landlock launcher. The component that decides whether a
@@ -19,6 +41,10 @@ runtime is provider-agnostic and knows no extension by name.
 - `extensions/agent-tui` — terminal frontend, designs, palette.
 - `app/own-harness` — composition binary (the only crate that knows the
   extensions).
+
+Dependency direction: `harness-sdk` → `harness-core`; extensions → `harness-sdk`;
+`own-harness` → engine + extensions. The engine never depends on the SDK or on an
+extension.
 
 ## Skills
 
@@ -31,12 +57,19 @@ install, inspect, then `/skills remove`.
 
 ## Rules
 
-- The core must not depend on `reqwest`, `eventsource-stream`, `ratatui` or
-  `crossterm`, and must never name an extension. Extensions must never reference
-  `harness_core`. `./scripts/check.sh` fails the build if that changes.
+- Exactly two primary crates: `harness-core` and `harness-sdk`. Do not split a
+  responsibility into another crate; use internal modules. `harness-core` must
+  not depend on `harness-sdk` (that would be a cycle). Extensions must never
+  name or depend on `harness-core`; they use `harness_sdk`.
+- The engine must not depend on `ratatui` or `crossterm`, and must never name an
+  extension. It may speak HTTP: provider transport and protocol adapters are its
+  responsibility. `./scripts/check.sh` enforces these boundaries.
 - New capabilities go through the extension contract (`register_provider`,
-  `register_frontend`, `register_tool`, `register_capability`), never by editing
-  the loop.
+  `register_frontend`, `register_tool`, `register_policy`, `register_command`,
+  `register_capability`), never by editing the loop.
+- A command alias is a name on the same `CommandDescriptor`, never a second
+  command object: `index_commands` and the registry map every alias to the one
+  implementation. `/session` and `/resume` are one command.
 - Unavailable is not zero: cost, credits and cache-write usage are `Option`s.
 - A credential is not a startup requirement: a provider without one must still
   **initialize** and report itself through `readiness()`. Refusing to build leaves
@@ -44,13 +77,18 @@ install, inspect, then `/skills remove`.
   provider: it lists the registered ones, asks for their `auth_methods()`, and the
   provider runs the flow. A secret never reaches the transcript and is never
   printed (`Credential` has a redacted `Debug`).
-- A protocol decoder implements `provider-protocols::wire::Format` and calls
-  `wire::drive`; it does not write the frame loop. A new protocol adds its
-  vocabulary and its request body, and `tests/equivalence.rs` asserts it decodes
-  an equivalent response.
+- A protocol decoder implements `harness_core::providers::protocols::wire::Format`
+  and calls `wire::drive`; it does not write the frame loop. A new protocol adds
+  its vocabulary and its request body, and
+  `crates/harness-core/tests/protocol_equivalence.rs` asserts the three adapters
+  decode an equivalent response.
 - Vendor policy stays in the vendor crate: a gateway-specific status, a `:free`
-  suffix, a body limit, a ZDR header. The shared crate holds only what every
-  provider needs.
+  suffix, a body limit, a ZDR header. The engine's shared layers hold only what
+  every provider needs.
+- A session owns its conversation, compaction checkpoint, metadata and its own
+  private scratch directory. Switching sessions installs that workspace into the
+  execution context and rebuilds the policy gateway; no temporary data or tool
+  context crosses sessions.
 - A workspace configuration may only tighten: `redact: false`, `sandbox.mode: off`,
   `sandbox.network: allow`, `sandbox.launcher`, `sensitive.allow` and built-in
   modes are user-only. The check goes through `Source::may_weaken`.

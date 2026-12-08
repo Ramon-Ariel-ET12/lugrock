@@ -1,11 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/harness-api",
     "crates/harness-core",
-    "crates/provider-protocols",
-    "crates/harness-extensions",
-    "crates/harness-extension-protocol",
+    "crates/harness-sdk",
     "extensions/command-code-provider-no-official",
     "extensions/guardrails",
     "extensions/agent-tui",
@@ -19,11 +16,8 @@ license = "MIT"
 rust-version = "1.88"
 
 [workspace.dependencies]
-harness-api = { path = "crates/harness-api" }
 harness-core = { path = "crates/harness-core" }
-harness-extensions = { path = "crates/harness-extensions" }
-harness-extension-protocol = { path = "crates/harness-extension-protocol" }
-provider-protocols = { path = "crates/provider-protocols" }
+harness-sdk = { path = "crates/harness-sdk" }
 command-code-provider-no-official = { path = "extensions/command-code-provider-no-official" }
 agent-tui = { path = "extensions/agent-tui" }
 guardrails = { path = "extensions/guardrails" }

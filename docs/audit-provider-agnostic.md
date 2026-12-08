@@ -2,12 +2,23 @@
 
 > **Status note (read first).** This is a dated, point-in-time audit: it describes
 > the tree as it was, and its findings are kept as written. Several of them have
-> since been implemented — the shared `provider-protocols` crate, `PartialResponse`
+> since been implemented — the shared provider protocol layer, `PartialResponse`
 > and `merged_sections` in the contract, the gate holes, the session-id and panic
 > fixes, the credential boundary, and the TUI cache — and the others are
 > deliberately gated on a second provider. [`report.md`](report.md) records what
 > was done; this document records what was found, so read it as history rather
 > than as a description of the current tree.
+>
+> The tree has since been consolidated into exactly two primary crates:
+> `harness-core` (the engine, including the contract, the provider transport, the
+> reusable adapters and the extension host) and `harness-sdk` (the
+> extension-facing facade). The shared protocol layer and the three adapters
+> (Chat Completions, Responses, Anthropic Messages) now live in
+> `crates/harness-core/src/providers/protocols`, with the transport in
+> `crates/harness-core/src/providers/transport`. Every reference below to
+> `harness-api`, `provider-protocols`, `harness-extensions` or
+> `harness-extension-protocol` describes the tree **as it was at the time of the
+> audit**; those crates no longer exist.
 
 Read-only audit. No source file was modified; this document is the only artifact.
 Every claim is grounded in the working tree; inferences are labelled

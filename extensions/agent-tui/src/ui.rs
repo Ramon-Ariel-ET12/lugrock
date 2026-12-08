@@ -5,7 +5,7 @@
 //! literal: a theme can restyle the interface by defining roles, including
 //! `tool.<name>` for individual tools.
 
-use harness_api::{
+use harness_sdk::{
     AgentStatus, AssistantMessage, Content, ContextUsage, CostClass, Message, ModelInfo, ToolCall,
     ToolResultMessage,
 };
@@ -805,7 +805,7 @@ fn identity_line(app: &AppState) -> String {
 }
 
 /// The counters, compact and only when something ran: `↑ 12.3k · ↓ 4.5k · total 17k`.
-fn usage_summary(snapshot: &harness_api::AgentSnapshot) -> String {
+fn usage_summary(snapshot: &harness_sdk::AgentSnapshot) -> String {
     let usage = &snapshot.usage;
     let cache = usage.cache_read.saturating_add(usage.cache_write);
     if usage.input == 0 && usage.output == 0 && cache == 0 && usage.total_tokens == 0 {
@@ -849,7 +849,7 @@ fn metrics_summary(app: &AppState) -> String {
 
 /// A verified-free price is a success, a priced one is plain text; an unknown
 /// price is not a warning here, because nothing claims a number it does not have.
-fn metrics_role(snapshot: &harness_api::AgentSnapshot) -> Role {
+fn metrics_role(snapshot: &harness_sdk::AgentSnapshot) -> Role {
     match snapshot
         .model
         .as_ref()
@@ -880,8 +880,8 @@ pub fn footer_text(app: &AppState) -> Vec<String> {
 }
 
 /// ` · thinking high`, or nothing when no reasoning is requested.
-fn thinking_suffix(level: harness_api::ThinkingLevel) -> String {
-    if level == harness_api::ThinkingLevel::Off {
+fn thinking_suffix(level: harness_sdk::ThinkingLevel) -> String {
+    if level == harness_sdk::ThinkingLevel::Off {
         String::new()
     } else {
         format!(" · thinking {}", level.as_str())
@@ -1484,7 +1484,7 @@ mod tests {
         assert_eq!(footer_height(&rows, 60), 3);
     }
 
-    fn footer_app(snapshot: harness_api::AgentSnapshot) -> AppState {
+    fn footer_app(snapshot: harness_sdk::AgentSnapshot) -> AppState {
         let mut app = AppState::with_root(snapshot, std::path::PathBuf::from("/tmp"));
         app.icons = IconPack::Ascii;
         app
@@ -1492,7 +1492,7 @@ mod tests {
 
     fn model(display_name: &str) -> ModelInfo {
         ModelInfo {
-            id: harness_api::ModelId::new("command-code", "stealth/glyph-cluster:free"),
+            id: harness_sdk::ModelId::new("command-code", "stealth/glyph-cluster:free"),
             display_name: display_name.into(),
             cost_class: CostClass::VerifiedFree,
             ..ModelInfo::default()
@@ -1501,9 +1501,9 @@ mod tests {
 
     #[test]
     fn the_identity_line_reads_model_then_provider_then_effort() {
-        let mut snapshot = harness_api::AgentSnapshot::empty();
+        let mut snapshot = harness_sdk::AgentSnapshot::empty();
         snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
-        snapshot.thinking_level = harness_api::ThinkingLevel::Medium;
+        snapshot.thinking_level = harness_sdk::ThinkingLevel::Medium;
         let app = footer_app(snapshot);
         let first = footer_text(&app).remove(0);
         assert!(
@@ -1511,7 +1511,7 @@ mod tests {
             "labels are gone and the three facts share one line: {first:?}"
         );
 
-        let mut off = harness_api::AgentSnapshot::empty();
+        let mut off = harness_sdk::AgentSnapshot::empty();
         off.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         let app = footer_app(off);
         let first = footer_text(&app).remove(0);
@@ -1523,7 +1523,7 @@ mod tests {
 
     #[test]
     fn the_prompt_rule_is_captioned_when_the_input_is_not_boxed() {
-        let mut snapshot = harness_api::AgentSnapshot::empty();
+        let mut snapshot = harness_sdk::AgentSnapshot::empty();
         snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
         let app = footer_app(snapshot);
         let look = Look::new(&app);
@@ -1543,7 +1543,7 @@ mod tests {
 
     #[test]
     fn an_unknown_metric_takes_no_row_and_no_words() {
-        let snapshot = harness_api::AgentSnapshot::empty();
+        let snapshot = harness_sdk::AgentSnapshot::empty();
         let app = footer_app(snapshot);
         let text = footer_text(&app).join("\n");
         assert!(
@@ -1558,16 +1558,16 @@ mod tests {
 
     #[test]
     fn counters_are_compact_and_land_beside_the_metrics() {
-        let mut snapshot = harness_api::AgentSnapshot::empty();
+        let mut snapshot = harness_sdk::AgentSnapshot::empty();
         snapshot.model = Some(std::sync::Arc::new(model("Glyph Cluster")));
-        snapshot.usage = harness_api::UsageTotals {
+        snapshot.usage = harness_sdk::UsageTotals {
             input: 12_345,
             output: 4_500,
             cache_read: 3_000,
             cache_write: 0,
             total_tokens: 19_845,
             cost: None,
-            ..harness_api::UsageTotals::default()
+            ..harness_sdk::UsageTotals::default()
         };
         snapshot.context = ContextUsage {
             tokens: Some(12_345),

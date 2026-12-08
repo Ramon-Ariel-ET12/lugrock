@@ -1,7 +1,7 @@
 //! Agent Skills: discovery, activation, resources and the model-facing tool.
 //!
 //! The contract (names, metadata, descriptors, argument rendering, errors) lives
-//! in `harness-api`. This module owns the filesystem work and the runtime state:
+//! in the API module. This module owns the filesystem work and the runtime state:
 //!
 //! - [`discovery`] reads packages without loading their bodies,
 //! - [`registry::SkillRuntime`] holds the index, the activation state and the
@@ -21,7 +21,7 @@ pub mod tool;
 /// The frontmatter reader lives in the public contract so an extension that
 /// reads Markdown metadata (a policy's mode files, for instance) uses the same
 /// parser instead of a second YAML subset.
-pub use harness_api::frontmatter;
+pub use crate::api::frontmatter;
 
 pub use discovery::{Discovery, discover, metadata_from_fields};
 pub use guard::{ChainedBeforeToolCall, SkillToolGuard};

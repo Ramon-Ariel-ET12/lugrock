@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
-    AgentStatus, ApiFormat, AssistantMessage, CompletionRequest, CostClass, CreditsCapability,
-    ExtensionContext, ExtensionError, ExtensionEventKind, ExtensionManifest, ExtensionStage,
-    FrontendApi, HarnessError, HarnessEvent, HarnessExtension, Message, Modality, ModelId,
-    ModelInfo, Provider, ProviderError, ProviderEvent, ProviderMetadata, ProviderStream,
+use harness_core::api::{
+    AgentStatus, ApiFormat, AssistantMessage, CommandApi, CompletionRequest, CostClass,
+    CreditsCapability, ExtensionContext, ExtensionError, ExtensionEventKind, ExtensionManifest,
+    ExtensionStage, FrontendApi, HarnessError, HarnessEvent, HarnessExtension, Message, Modality,
+    ModelId, ModelInfo, Provider, ProviderError, ProviderEvent, ProviderMetadata, ProviderStream,
     ThinkingLevel,
 };
 use harness_core::{Harness, HarnessConfig};
@@ -106,9 +106,9 @@ impl Provider for ReloadProvider {
             request.model.id.model.clone(),
             ThinkingLevel::Off,
         );
-        message.content.push(harness_api::Content::text("ok"));
-        message.stop_reason = harness_api::StopReason::Stop;
-        message.usage = harness_api::Usage::new(1, 1, 2);
+        message.content.push(harness_core::api::Content::text("ok"));
+        message.stop_reason = harness_core::api::StopReason::Stop;
+        message.usage = harness_core::api::Usage::new(1, 1, 2);
         let events = vec![
             ProviderEvent::Start {
                 partial: Arc::new(message.clone()),
@@ -275,7 +275,7 @@ async fn reload_keeps_the_transcript_and_the_harness_usable() {
             .iter()
             .filter_map(Message::as_assistant)
             .next_back()
-            .map(harness_api::AssistantMessage::text_content),
+            .map(harness_core::api::AssistantMessage::text_content),
         Some("second answer".to_string())
     );
 }

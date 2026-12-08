@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use std::fmt::Write as _;
 
-use harness_api::{
-    CompactionConfig, CompactionReason, Content, FrontendApi, HarnessError, Message, ProviderError,
-    SUMMARY_OPEN, UserMessage,
+use harness_core::api::{
+    CommandApi, CompactionConfig, CompactionReason, Content, FrontendApi, HarnessError, Message,
+    ProviderError, SUMMARY_OPEN, UserMessage,
 };
 use support::{MockProvider, TestTool, TurnScript, call, simple_call, start};
 
@@ -50,7 +50,7 @@ async fn start_tiny(
     let harness = start(scripts, configure).await;
     harness
         .handle
-        .set_model(harness_api::ModelId::new("mock", "tiny"))
+        .set_model(harness_core::api::ModelId::new("mock", "tiny"))
         .await
         .expect("the tiny model exists");
     harness
@@ -83,7 +83,7 @@ fn user_messages(harness: &support::TestHarness) -> Vec<Message> {
         .collect()
 }
 
-fn message_texts(request: &harness_api::CompletionRequest) -> String {
+fn message_texts(request: &harness_core::api::CompletionRequest) -> String {
     let mut out = String::new();
     for message in &request.messages {
         match message {
@@ -542,7 +542,7 @@ async fn compacting_while_a_run_is_active_is_refused() {
     harness.prompt("a long running question").await;
     // Give the run a moment to start streaming.
     for _ in 0..50 {
-        if harness.harness.snapshot().status == harness_api::AgentStatus::Streaming {
+        if harness.harness.snapshot().status == harness_core::api::AgentStatus::Streaming {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -562,7 +562,7 @@ async fn a_checkpoint_is_persisted_and_restored() {
     let dir = std::env::temp_dir().join(format!(
         "harness-compaction-test-{}-{}",
         std::process::id(),
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     let scripts = vec![
         TurnScript::text(&["answer"]),
@@ -616,7 +616,7 @@ async fn a_compaction_after_a_new_session_writes_the_new_session() {
     let dir = std::env::temp_dir().join(format!(
         "harness-compaction-switch-{}-{}",
         std::process::id(),
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     let scripts = vec![
         TurnScript::text(&["first answer"]),
@@ -695,7 +695,7 @@ async fn a_checkpoint_from_a_shorter_transcript_is_dropped_on_restore() {
     let dir = std::env::temp_dir().join(format!(
         "harness-compaction-stale-{}-{}",
         std::process::id(),
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     let harness = start_tiny(vec![TurnScript::text(&["answer"])], {
         let dir = dir.clone();
@@ -711,7 +711,7 @@ async fn a_checkpoint_from_a_shorter_transcript_is_dropped_on_restore() {
         .load("stale")
         .expect("loads")
         .expect("exists");
-    file.compaction = Some(harness_api::CompactionCheckpoint {
+    file.compaction = Some(harness_core::api::CompactionCheckpoint {
         generation: 1,
         summary: "a summary of messages that are not there".into(),
         covered_messages: 99,

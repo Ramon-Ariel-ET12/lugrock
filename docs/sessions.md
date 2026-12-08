@@ -66,15 +66,37 @@ the process goes away; a claim whose pid is gone is stale and is taken over.
 Two live processes never write the same session, and the selector shows such a
 session as *in use* instead of letting a second window resume it.
 
+### The scratch directory
+
+The persisted files are not the only per-session state. Each id owns a `0700`
+scratch directory under `/tmp/own-harness-<uid>/`, and the runtime keeps a
+per-process map from session id to workspace:
+
+- creating a new session or resuming one **installs** that workspace into the
+  execution context and **rebuilds the policy gateway**, so tool calls,
+  compaction reads and temporary files never cross sessions;
+- a concurrent live process with the same id gets a distinct
+  `<id>~<pid>-<nonce>` peer directory rather than sharing one;
+- re-opening a session whose previous owner is gone reclaims `<id>` with its
+  files; the directory is removed when the runtime drops it, and it is not part
+  of the persisted session, so a later process starts that session empty.
+
 ## Opening the selector
 
-**`Ctrl+S`** opens it, and so does **`/resume`** — the same picker, reached from
-the prompt line. `/resume <id>` (or any unambiguous prefix) skips the list and
-goes straight to that session; a prefix that matches several is refused instead
-of guessing. Escape with an empty search closes it. It is a frontend-local
-picker: the runtime lists sessions and moves the execution context, the
-interface renders the shared interaction component. While it is open it occupies
-the footer (the bottom of the screen), so the prompt line is not drawn under it.
+**`Ctrl+S`** opens it, and so does **`/resume`** with no argument at the prompt.
+`/resume` is an alias of the runtime command **`/session`** (which also carries
+`sessions` and `switch`); `/session` with no argument describes the current
+session instead of opening the picker. `/session <id>` (or any unambiguous
+prefix, or `/resume <id>`) skips the list and goes straight to that session; a
+prefix that matches several is refused instead of guessing. The other
+subcommands are `list`, `new`, `info` and `rename`, and they work without an
+interface: a headless run lists instead of opening the picker. `Ctrl+S` is a
+keybinding the interface owns, not a second command registration; both paths
+call the same `resume_session` operation. Escape with an empty search closes it.
+It is a frontend-local picker: the runtime lists
+sessions and moves the execution context, the interface renders the shared
+interaction component. While it is open it occupies the footer (the bottom of
+the screen), so the prompt line is not drawn under it.
 
 ```text
 ────────────────────────────────────────────────────────────────────
@@ -115,8 +137,8 @@ still gets it:
   previous session are dropped, and the transcript falls back to the landing
   panel. The new session has no name yet — the model names it on its first
   reply;
-* `/resume` (or `Ctrl+S`) still lists the session that was left, and resuming it
-  brings its transcript and its own history back.
+* `/session list` (or `/resume`, or `Ctrl+S`) still shows the session that was
+  left, and resuming it brings its transcript and its own history back.
 
 It is refused while a run is active (`AlreadyRunning`): a session is never reset
 under a turn that is still writing to it.
@@ -199,9 +221,12 @@ text and session id, case-insensitively. `Backspace` edits the query, the first
 6. moves the execution context — and therefore the tools' working directory,
    the policy's workspace and the `workspace` prompt section — to the session's
    own directory;
-7. re-runs the prompt-section provider with the new root, so `AGENTS.md`
+7. installs that session's **own scratch directory** and rebuilds the policy
+   gateway, so a tool call or temporary file from the session just left is not
+   visible in the resumed one;
+8. re-runs the prompt-section provider with the new root, so `AGENTS.md`
    discovery follows the session;
-8. claims the session, and releases the one it left.
+9. claims the session, and releases the one it left.
 
 The interface follows: its root (used for `@path` references and the displayed
 directory) becomes the resumed workspace, the transcript is re-rendered, and a
@@ -227,10 +252,12 @@ workspace no longer exists is disabled with that reason.
 - The list shows the newest 200 sessions; there is no pagination.
 - A session's title is its first user message and is never edited; the name is
   the field to change, and `/rename` changes it.
-- The session's scratch directory (the `0700` temporary workspace tools are told
-  about) belongs to the *process*, not the session: resuming another workspace
-  keeps the scratch directory the process started with. Scratch files are not
-  part of a session.
+- Each session has its own `0700` scratch directory (the temporary workspace
+  tools are told about), keyed by session id and kept in a per-process map.
+  Switching to another session installs *its* directory and rebuilds the policy
+  gateway; switching back during the same run reuses it. The directory is
+  removed when the runtime drops it, and scratch files are not part of the
+  persisted session, so a later process starts that session with an empty one.
 - Skill packages are discovered from the workspace the process started in;
   resuming another workspace does not rescan them (the skill menu and `skill`
   tool keep the startup set until `/reload`).

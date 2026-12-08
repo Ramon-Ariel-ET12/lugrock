@@ -10,7 +10,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     AgentEvent, AuthMethod, AuthMethodKind, CommandApi, CompletionRequest, Credential,
     CredentialStore, Frontend, FrontendApi, FrontendError, FrontendManifest, HarnessError,
     HarnessEvent, HarnessExtension, InteractionAnswer, InteractionEvent, InteractionEventKind,
@@ -53,15 +53,15 @@ struct AuthProviderExtension {
 
 #[async_trait]
 impl HarnessExtension for AuthProviderExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new("auth-provider", "Auth Provider", "0.1.0", "test")
-            .with_capability(harness_api::CapabilityKind::Provider)
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new("auth-provider", "Auth Provider", "0.1.0", "test")
+            .with_capability(harness_core::api::CapabilityKind::Provider)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -70,7 +70,7 @@ impl HarnessExtension for AuthProviderExtension {
 impl Provider for AuthProvider {
     fn metadata(&self) -> ProviderMetadata {
         ProviderMetadata {
-            id: harness_api::ProviderId::new("auth"),
+            id: harness_core::api::ProviderId::new("auth"),
             display_name: "Auth Provider".to_string(),
             version: "0.1.0".to_string(),
         }
@@ -116,7 +116,7 @@ impl Provider for AuthProvider {
                             return Err(HarnessError::Message("cancelled".to_string()));
                         };
                         Ok(Credential::new(
-                            harness_api::ProviderId::new("auth"),
+                            harness_core::api::ProviderId::new("auth"),
                             "paste",
                             value.clone(),
                         ))
@@ -164,7 +164,7 @@ struct MemoryStore {
 
 #[async_trait]
 impl CredentialStore for MemoryStore {
-    async fn read(&self, provider: &harness_api::ProviderId) -> Option<Credential> {
+    async fn read(&self, provider: &harness_core::api::ProviderId) -> Option<Credential> {
         self.entries
             .lock()
             .expect("entries")
@@ -180,7 +180,7 @@ impl CredentialStore for MemoryStore {
         Ok(())
     }
 
-    async fn delete(&self, provider: &harness_api::ProviderId) -> Result<(), String> {
+    async fn delete(&self, provider: &harness_core::api::ProviderId) -> Result<(), String> {
         self.entries
             .lock()
             .expect("entries")
@@ -243,15 +243,15 @@ struct ScriptedFrontendExtension {
 
 #[async_trait]
 impl HarnessExtension for ScriptedFrontendExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new("scripted", "scripted", "0.1.0", "test frontend")
-            .with_capability(harness_api::CapabilityKind::Frontend)
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new("scripted", "scripted", "0.1.0", "test frontend")
+            .with_capability(harness_core::api::CapabilityKind::Frontend)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         context.register_frontend(self.frontend.clone())
     }
 }
@@ -296,8 +296,8 @@ async fn build(
     (harness, seen)
 }
 
-fn provider_id() -> harness_api::ProviderId {
-    harness_api::ProviderId::new("auth")
+fn provider_id() -> harness_core::api::ProviderId {
+    harness_core::api::ProviderId::new("auth")
 }
 
 // ------------------------------------------------------------------- tests

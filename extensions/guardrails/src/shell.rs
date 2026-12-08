@@ -4,7 +4,7 @@
 //! whether a command may run is the component that runs it. The runtime still
 //! enforces the decision first (the gateway runs before this tool), and the
 //! kernel boundary the policy computed arrives here as
-//! [`harness_api::ToolCallContext::sandbox`].
+//! [`harness_sdk::ToolCallContext::sandbox`].
 //!
 //! Design decisions that a user of the tool should know:
 //!
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     SandboxSpec, Tool, ToolCallContext, ToolDescriptor, ToolExecutionMode, ToolResult,
 };
 use serde_json::{Value, json};
@@ -536,7 +536,7 @@ impl Tool for BashTool {
                 let text = render(&outcome, self.config.max_output_bytes);
                 let is_error = outcome.exit_code != Some(0);
                 ToolResult {
-                    content: vec![harness_api::Content::text(text)],
+                    content: vec![harness_sdk::Content::text(text)],
                     details: Some(json!({
                         "command": args.command,
                         "cwd": args.cwd.as_ref().map(|path| path.display().to_string()),
@@ -570,7 +570,7 @@ impl Tool for BashTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::ToolUpdateSink;
+    use harness_sdk::ToolUpdateSink;
     use tokio_util::sync::CancellationToken;
 
     fn tool() -> BashTool {

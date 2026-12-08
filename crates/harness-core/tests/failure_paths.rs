@@ -10,19 +10,19 @@ mod support;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harness_api::{
+use harness_core::HarnessConfig;
+use harness_core::api::{
     AgentStatus, BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult, Content,
     FrontendApi, HarnessEvent, Message, RunEndReason,
 };
-use harness_core::HarnessConfig;
-use harness_core::session::SessionStore;
+use harness_core::sessions::store::SessionStore;
 use support::{TurnScript, start};
 
 fn temp_root(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "harness-failure-{label}-{}-{}",
         std::process::id(),
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     std::fs::create_dir_all(&path).expect("temp root");
     path
@@ -60,7 +60,7 @@ async fn a_failed_session_write_does_not_fail_the_run() {
             .filter_map(HarnessEvent::as_agent)
             .any(|event| matches!(
                 event,
-                harness_api::AgentEvent::AgentEnd {
+                harness_core::api::AgentEvent::AgentEnd {
                     reason: RunEndReason::Completed,
                     ..
                 }
@@ -92,7 +92,9 @@ async fn a_corrupt_transcript_is_refused_without_switching() {
     // A valid session first, so the store has a row to select.
     let mut file = store.create("broken", root.clone()).expect("create");
     file.messages
-        .push(Message::User(harness_api::UserMessage::text("hello", 0)));
+        .push(Message::User(harness_core::api::UserMessage::text(
+            "hello", 0,
+        )));
     store.save(&file).expect("save");
     std::fs::write(store.dir("broken").join("session.json"), "{ not json")
         .expect("corrupt the transcript");
@@ -163,7 +165,7 @@ async fn a_panicking_hook_does_not_kill_the_run() {
             TurnScript::text(&["recovered"]),
         ],
         {
-            let tool: Arc<dyn harness_api::Tool> = tool.clone();
+            let tool: Arc<dyn harness_core::api::Tool> = tool.clone();
             move |config: &mut HarnessConfig| {
                 config.tools.push(tool.clone());
                 config.hooks.before_tool_call = Some(Arc::new(PanickingHook));
@@ -222,36 +224,36 @@ struct PanickingPolicy;
 struct PanickingPolicyExtension;
 
 #[async_trait::async_trait]
-impl harness_api::HarnessExtension for PanickingPolicyExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new(
+impl harness_core::api::HarnessExtension for PanickingPolicyExtension {
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new(
             "panicking-policy",
             "Panicking policy",
             "0.1.0",
             "policy",
         )
-        .with_capability(harness_api::CapabilityKind::Policy)
+        .with_capability(harness_core::api::CapabilityKind::Policy)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         context.register_policy(Arc::new(PanickingPolicy))
     }
 }
 
 #[async_trait::async_trait]
-impl harness_api::ToolPolicy for PanickingPolicy {
+impl harness_core::api::ToolPolicy for PanickingPolicy {
     fn id(&self) -> &'static str {
         "panicking"
     }
 
     async fn evaluate(
         &self,
-        _request: &harness_api::ToolRequest,
-        _context: &harness_api::ExecutionContext,
-    ) -> harness_api::PolicyDecision {
+        _request: &harness_core::api::ToolRequest,
+        _context: &harness_core::api::ExecutionContext,
+    ) -> harness_core::api::PolicyDecision {
         panic!("the policy panicked on purpose");
     }
 }
@@ -268,7 +270,7 @@ async fn a_panicking_policy_denies_the_call() {
     let mut config = HarnessConfig::default();
     config.tools.push(tool.clone());
     config.compaction.enabled = false;
-    let provider_extension: Arc<dyn harness_api::HarnessExtension> =
+    let provider_extension: Arc<dyn harness_core::api::HarnessExtension> =
         support::MockProviderExtension::new(provider.clone());
     let harness = harness_core::Harness::builder(config)
         .extension(provider_extension)

@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use harness_api::{SkillRoot, SkillSource};
+use harness_sdk::{SkillRoot, SkillSource};
 
 /// Shared agent directory, used by Codex, Cursor, `OpenCode` and others.
 pub const AGENTS_SKILLS: &str = ".agents/skills";

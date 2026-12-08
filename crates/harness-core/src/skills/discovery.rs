@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harness_api::{
+use crate::api::{
     InlineSkill, SKILL_FILE, SkillDescriptor, SkillError, SkillMetadata, SkillName, SkillProvider,
     SkillResources, SkillRoot, SkillSource,
 };

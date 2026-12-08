@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use harness_api::{
+use crate::api::{
     SkillActivation, SkillResource, Tool, ToolCallContext, ToolDescriptor, ToolExecutionMode,
     ToolResult,
 };
+use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::registry::{SkillCaller, SkillRuntime};
@@ -114,7 +114,7 @@ impl Tool for SkillTool {
                     .await
                 {
                     Ok(activation) => ToolResult {
-                        content: vec![harness_api::Content::text(render_activation(&activation))],
+                        content: vec![crate::api::Content::text(render_activation(&activation))],
                         details: Some(json!({
                             "skill": activation.skill.name.as_str(),
                             "source": activation.skill.source.label(),
@@ -139,7 +139,7 @@ impl Tool for SkillTool {
                 };
                 match self.runtime.read_resource(name, path) {
                     Ok(resource) => ToolResult {
-                        content: vec![harness_api::Content::text(render_resource(name, &resource))],
+                        content: vec![crate::api::Content::text(render_resource(name, &resource))],
                         details: Some(json!({
                             "skill": name,
                             "path": resource.path,

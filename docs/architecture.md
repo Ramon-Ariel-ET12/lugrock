@@ -2,52 +2,70 @@
 
 ## Crates and the dependency rule
 
+The workspace has exactly two primary crates. Everything else is an extension or
+the composition binary.
+
 | Crate | Role | May depend on |
 |---|---|---|
-| `harness-api` | The public contract: state, events, messages, usage, model metadata, the provider trait, the extension/frontend traits and the frontend-facing command surface. Also the pure pieces every provider shares (`PartialResponse`, `parse_tool_arguments`, `merged_sections`). No I/O, no runtime, no tasks. | tokio (channels only), tokio-util, futures-core, serde, serde_json, thiserror, async-trait |
-| `provider-protocols` | The shared protocol layer a provider reuses: SSE decoding, retry/backoff/`Retry-After`, HTTP status → `ProviderError`, the three wire usage shapes, null-tolerant JSON reads, advertised reasoning effort, and the stream driver `wire::drive` every decoder plugs into. A library, not a registry. | `harness-api`, reqwest, eventsource-stream, futures, serde, serde_json, tokio, tokio-util |
-| `harness-core` | The runtime: agent loop, state reduction, event bus, tool execution, queues, cancellation, provider registry, extension host, persisted sessions (store, listing, resume). | `harness-api`, tokio, futures, tracing, uuid, serde_json |
-| `harness-extension-protocol` | The wire between the runtime and an extension process: the frames (hello/welcome/register/ready/call/event/reply/error/cancel/shutdown), the request and reply vocabulary, the provider state the runtime reads synchronously, and the `serve` helpers an extension binary calls. One JSON object per line; no Rust layout or ABI crosses it. | `harness-api`, tokio, serde, serde_json, futures-util, tokio-util, thiserror |
-| `harness-extensions` | Extension packages: `manifest.toml` validation, discovery in two independent roots (the package's `/usr/lib/own-harness/extensions` and the user's config directory) with user-over-system precedence, a content fingerprint that includes the toolchain, the build cache under `<cache home>/own-harness/extensions`, the trust store, the process host that turns a package into an ordinary `Provider`, and the `ProviderHost` extension that discovers, starts and re-starts them on reload. | `harness-api`, `harness-extension-protocol`, tokio, serde, toml, sha2, tokio-util, thiserror |
-| `command-code-provider-no-official` | A provider extension: catalog discovery, model → route selection, the three wire formats' encoders and decoders, ZDR, the body limit, free-model cost safety and its preferred default model. | `harness-api`, `provider-protocols`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
-| `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-api`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
-| `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-api`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
-| `own-harness` | Composition layer: wires the harness and the extensions together, discovers packages, and opens the chosen frontend. | everything above, plus clap, anyhow, dotenvy, sha2-adjacent parsing, tracing-subscriber |
+| `harness-core` | The engine and the contract. `api/` is the vocabulary (messages, content, events, provider/tool/command/policy/hook/extension traits, models, usage, catalog, auth, interactions, skills, sessions, compaction, settings). `runtime/` is the loop, the `Harness` facade and `AgentHandle`, state, queues, the interaction hub, context dump and compaction. `providers/` is the registry, the per-provider catalog cache, credential adoption, the HTTP/SSE transport and the reusable Chat Completions, Responses and Anthropic Messages adapters (plus their usage shapes and `wire::drive`). `tools/`, `policies/`, `hooks/`, `events/`, `skills/`, `storage/` are the gateway, hooks, event bus, skill runtime and filesystem primitives. `sessions/` is the store, the naming tool and the private scratch workspace. `commands/` are the built-ins. `config/` is `HarnessConfig`, `SettingsStore` and frontend resolution. `extensions/` is the in-process host, package discovery, trust/build cache, process wire and reload. Speaks HTTP; names no extension and no UI. | tokio, futures, reqwest, eventsource-stream, serde, serde_json, toml, sha2, uuid, tracing, thiserror |
+| `harness-sdk` | The extension development kit. Re-exports the contract and curates the extension-facing modules: `provider` (the trait, its vocabulary, and the engine's `protocols`/`transport` re-exports), `tool`, `command`, `policy`, `hook`, `config`, `context`, `logging` and `extension` (the trait, manifest, lifecycle states and the process `serve`). Runtime state, the loop and the host stay unreachable. | `harness-core`, tokio, serde, serde_json, tracing, tracing-subscriber |
+| `command-code-provider-no-official` | A provider extension: vendor facts only — catalog discovery, model → route selection, auth, ZDR, the body limit, free-model cost safety and its preferred default model. The wire encoders and decoders come from the SDK's re-export of the engine's adapters. | `harness-sdk`, reqwest, serde, serde_json, futures, tokio, tokio-util, tracing |
+| `guardrails` | The security extension: a mandatory tool-call policy, Markdown modes, allow/ask/deny rules, a Bash analyzer, a sensitive floor, output redaction, the `bash` tool it governs (one shell command per call, bounded output, timeout and abort handling) and the Landlock launcher. | `harness-sdk`, brush-parser, landlock (Linux), tokio (process), serde_json, async-trait, tracing |
+| `agent-tui` | A frontend extension: ratatui rendering, crossterm input, status/metrics panel, designs (`design.rs`) and text layout (`layout.rs`). | `harness-sdk`, ratatui, crossterm, futures, tokio, tokio-util, async-trait, tracing |
+| `own-harness` | Composition layer: wires the engine and the extensions together, discovers packages, and opens the chosen frontend. | `harness-core`, `harness-sdk`, the extensions, clap, anyhow, dotenvy, tracing-subscriber |
 
-`harness-core` depends on no provider, no UI library and no extension. It also
-never names one: the only abstraction it knows is `dyn Provider`. That rule is
-enforced mechanically by `scripts/check.sh`:
+The dependency direction is one way:
 
 ```text
-harness-core                        no reqwest eventsource-stream ratatui crossterm
-                                    provider-protocols command-code-provider-no-official
-                                    agent-tui guardrails
-harness-api                         no harness-core reqwest ratatui crossterm
-                                    provider-protocols
-provider-protocols                  no harness-core ratatui crossterm
-                                    command-code-provider-no-official agent-tui guardrails
-harness-extension-protocol          no harness-core ratatui crossterm reqwest
-                                    command-code-provider-no-official agent-tui guardrails
-harness-extensions                  no harness-core ratatui crossterm reqwest
-                                    command-code-provider-no-official agent-tui guardrails
-agent-tui                           no harness-core reqwest command-code-provider-no-official
-command-code-provider-no-official   no harness-core ratatui crossterm agent-tui
-guardrails                          no harness-core reqwest ratatui crossterm
-                                    command-code-provider-no-official agent-tui
-no extension names in crates/       clean
-extensions never reference harness-core  clean
+harness-sdk  →  harness-core
+extensions   →  harness-sdk
+own-harness  →  harness-core + harness-sdk + the extensions
 ```
 
-**Where the extension system lives.** `harness-core` is untouched by it: the
-process host produces `Arc<dyn Provider>`, and the runtime registers it exactly
-like a linked-in one. `crates/` still names no extension — the protocol and the
-host speak about capabilities, never about Command Code, Guardrails or a TUI.
-The composition layer registers one `ProviderHost`; on every `initialize` it
-re-reads both roots, prepares and starts each provider package, and registers the
-providers. That is why `/reload` means the same thing for a package as for a
-linked-in extension, and why a second provider package needs no code change. A
-checkout with no package installed gets the bundled provider through the same
-host, so the linked-in path stays a fallback rather than a second architecture.
+`harness-core` depends on no extension and on no SDK, and never names one: the
+only abstraction it knows is `dyn Provider`. It may speak HTTP, because provider
+transport and the protocol adapters are its responsibility; it may not depend on
+a terminal library. `harness-sdk` is a facade over the engine, so the reverse
+edge would be a cycle. Extensions import only `harness_sdk::…` and never name
+`harness-core` in a source file or a manifest. That rule is enforced mechanically
+by `scripts/check.sh`:
+
+```text
+harness-core                        no ratatui crossterm command-code-provider-no-official
+                                    agent-tui guardrails harness-sdk
+harness-sdk                         no ratatui crossterm command-code-provider-no-official
+                                    agent-tui guardrails
+agent-tui                           no command-code-provider-no-official
+command-code-provider-no-official   no ratatui crossterm agent-tui
+guardrails                          no ratatui crossterm command-code-provider-no-official
+                                    agent-tui
+no extension names in crates/       clean
+extensions never reference harness-core  clean
+no obsolete crates                  clean
+no unsafe code                      clean
+```
+
+**Where the extension system lives.** The engine owns it. `extensions/host.rs`
+runs the in-process lifecycle and the `Registrar`; `extensions/protocol/` is the
+JSON-lines wire (frames, `serve`, and the host-side `ProcessExtension`);
+`extensions/loading/` validates manifests, fingerprints sources (including the
+toolchain), stores trust and builds into the user cache; `extensions/discovery/`
+reads the two roots; `extensions/lifecycle/` turns packages into ordinary
+providers and reloads them. The process host produces `Arc<dyn Provider>`, and
+the runtime registers it exactly like a linked-in one. Nothing in `crates/` names
+Command Code, Guardrails or a TUI — the protocol and the host speak about
+capabilities. The composition layer registers one `ProviderHost`; on every
+`initialize` it re-reads both roots, prepares and starts each provider package,
+and registers the providers. That is why `/reload` means the same thing for a
+package as for a linked-in extension, and why a second provider package needs no
+code change. A checkout with no package installed gets the bundled provider
+through the same host, so the linked-in path stays a fallback rather than a
+second architecture.
+
+`harness-sdk` is what an extension author sees: the contract at the crate root,
+and the engine's own protocol adapters and transport re-exported under
+`harness_sdk::provider`. The SDK is a curated facade, not a second copy — a
+message an extension builds is the type the loop stores.
 
 ### Where protocol code lives
 
@@ -55,8 +73,8 @@ Three layers, and each one has a rule:
 
 | Layer | Holds | Must not |
 |---|---|---|
-| `harness-api` | pure transformations over contract types: block assembly (`PartialResponse`), argument salvage, the system-section merge rule, one wording for an unterminated stream | gain I/O or `reqwest` |
-| `provider-protocols` | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort, and the stream driver (`wire::drive` plus the `Format` trait) | gain `harness-core`, an extension, a UI, or any vendor fact |
+| `harness-core/src/api` | pure transformations over the contract types: block assembly (`PartialResponse`), argument salvage, the system-section merge rule, one wording for an unterminated stream | gain I/O, `reqwest`, an extension, or a vendor fact |
+| `harness-core/src/providers` (`transport/`, `protocols/`) | the transport and the wire *shapes*: SSE, retry, error classification, usage mapping, JSON field reads, reasoning effort, the three protocol adapters, and the stream driver (`wire::drive` plus the `Format` trait) | gain an extension, a UI, or any vendor fact |
 | the provider extension | vendor facts only: endpoints, auth, catalog, route choice, cost policy, ZDR, body limit, quirks, its preferred default model | grow back a second copy of the layer above |
 
 Vendor policy never moves down. A provider that owns one status passes its own
@@ -64,47 +82,59 @@ classifier into `open_sse_with`, and one that needs its own wording for a 413
 spells it out in its own crate; the shared table keeps the generic mapping and the
 retry decision, so a vendor rule cannot make the transport retry what it must not.
 A second provider on an existing protocol therefore reuses the transport, the
-error table and the usage mapping, and writes only its encoders/decoders — which
-are the part a profile cannot generalise without inventing vendor facts.
+error table, the usage mapping and the adapter for that wire format, and writes
+only its vendor facts.
 
 The stream frame is shared. Every protocol decoder implements
-`provider_protocols::wire::Format`: `frame` says what one wire event means and
-`close` appends the tool calls still in progress. `wire::drive` owns the rest —
-opening the response, the event queue, the end marker, [`NOT_TERMINATED`] and the
-terminal event — so a third protocol writes its vocabulary and nothing else. What
-stays in each module is the protocol's own: its request body and its event shapes.
+`harness_core::providers::protocols::wire::Format` (re-exported as
+`harness_sdk::provider::protocols::wire::Format`): `frame` says what one wire
+event means and `close` appends the tool calls still in progress. `wire::drive`
+owns the rest — opening the response, the event queue, the end marker,
+[`NOT_TERMINATED`] and the terminal event — so a third protocol writes its
+vocabulary and nothing else. What stays in each adapter is the protocol's own: its
+request body and its event shapes.
 
-`crates/provider-protocols/tests/` (in the provider crate,
-`tests/equivalence.rs`) holds one logical response expressed in all three wire
-shapes and asserts they decode identically. That test is what keeps the shared
-driver honest: a protocol that drifts fails it immediately.
+`crates/harness-core/tests/protocol_equivalence.rs` holds one logical response
+expressed in all three wire shapes and asserts they decode identically. That test
+is what keeps the shared driver honest: a protocol that drifts fails it
+immediately.
 
 `ProviderError::Refused` carries a vendor policy refusal (zero-data-retention
 routing with no capable upstream, a region restriction, a content policy) as the
 vendor's own code plus the provider's wording. The contract says what happened;
 the provider says why.
 
-### Why there is no `harness-extension-api` crate
+### Why the contract lives in the engine
 
-The brief allows folding it in: the extension contract is part of the public
-contract, and a frontend must import `harness-api` anyway to see state and
-events. A separate crate would either re-export or duplicate it, and it would own
-no dependency rule of its own — the rule that matters ("extensions depend on the
-API, never on the core") is enforced by the tree assertions above instead.
+The extension contract is part of the engine's vocabulary: the loop, the provider
+transport, the protocol adapters and the extension host all speak it. Keeping it
+in `harness-core/src/api` means one set of types with no crate boundary that
+exists only to describe ownership. `harness-sdk` is the curated public face, not
+a second copy: it re-exports the contract and adds the services an extension
+needs. The rules that matter — "extensions depend on the SDK, never on the
+engine" and "the engine never depends on the SDK or an extension" — are enforced
+by the tree assertions above.
+
+The same reasoning folded the former wire and package crates into the engine:
+both describe how the engine hosts an extension, and both were used by nothing
+else. A new crate now needs a boundary that carries its own dependency rule; a
+new module does not.
 
 ## Runtime structure
 
 ```text
-Harness (facade)
+Harness (runtime/harness.rs)
 ├── AgentHandle                      implements FrontendApi; the only mutable surface
 └── Arc<Inner>
-    ├── Agent                        loop + state + queues + cancellation
+    ├── Agent                        loop + state + queues + cancellation (runtime/loop.rs)
     │   ├── Mutex<AgentState>        transcript (Arc<Vec<Message>>), usage, pending tools
-    │   ├── Arc<EventBus>            journal + ordered dispatch
-    │   ├── Arc<ProviderRegistry>    providers, their catalogs, model resolution
-    │   ├── Mutex<PendingQueue>      steering, follow-up
+    │   ├── Arc<EventBus>            journal + ordered dispatch (events/bus.rs)
+    │   ├── Arc<ProviderRegistry>    providers, their catalogs, model resolution (providers/registry.rs)
+    │   ├── Mutex<PendingQueue>      steering, follow-up (runtime/queue.rs)
+    │   ├── Arc<SessionWorkspace>    the session in force (sessions/workspace.rs)
     │   └── watch::Sender<bool>      idleness signal for wait_for_idle
-    └── Arc<ExtensionHost>           lifecycle + Registrar (the capability sink)
+    ├── Mutex<HashMap<id, workspace>> every session's scratch dir, kept for the process lifetime
+    └── Arc<ExtensionHost>           lifecycle + Registrar (the capability sink, extensions/host.rs)
 ```
 
 Data flow of one run:
@@ -143,8 +173,10 @@ Tools execute on one path, and that path consults a policy set before anything
 runs:
 
 ```text
-crates/harness-api/src/policy.rs   ToolPolicy, PolicyDecision, ExecutionContext, SandboxSpec
-crates/harness-core/src/policy.rs  PolicyGate (merge + ask flow), SessionWorkspace
+crates/harness-core/src/api/policy.rs         ToolPolicy, PolicyDecision, ExecutionContext, SandboxSpec
+crates/harness-core/src/policies/gate.rs      PolicyGate (merge + ask flow)
+crates/harness-core/src/sessions/workspace.rs SessionWorkspace (private scratch directory + lock)
+crates/harness-core/src/tools/execution.rs    the one execution path (`execute_tool_calls`)
 ```
 
 * A policy is an extension capability (`register_policy`), not a hook: hooks are
@@ -156,10 +188,23 @@ crates/harness-core/src/policy.rs  PolicyGate (merge + ask flow), SessionWorkspa
   a timeout, an abort or a frontend that cannot ask are all refusals, and the
   result says which: "the user rejected it" is not the same message as "no answer
   was given".
-* The core owns the session's temporary workspace (`SessionWorkspace`): a `0700`
+* The engine owns the session's temporary workspace (`SessionWorkspace`): a `0700`
   directory per session with an ownership lock, a peer directory for a concurrent
   session with the same id, and cleanup that never touches a live peer. Policies
   receive it as `ExecutionContext` and never inspect another session.
+
+### Session isolation
+
+A session is not just a transcript. Each id has its own scratch directory under
+`/tmp/own-harness-<uid>/`, and the runtime keeps a per-process map from id to
+workspace so switching back to a session reuses the directory it had. Creating a
+new session or resuming one **installs** that workspace into the execution
+context and **rebuilds the policy gateway**, so a tool call, a compaction read or
+a temporary file from one session is never visible to another. Resuming also
+retargets the prompt-section provider at the session's own working directory, so
+`AGENTS.md` discovery follows the session. The directory is removed when the
+runtime drops it; a concurrent live process with the same id gets a distinct
+`~<pid>-<nonce>` directory instead of sharing one.
 
 ## Interactions: asking the user without knowing the interface
 
@@ -168,11 +213,11 @@ frontend can render it and validates the answer. Nothing in that path is
 terminal-specific.
 
 ```text
-crates/harness-api/src/interaction.rs   InteractionRequest/Answer/Outcome, InteractionHost
-crates/harness-core/src/interaction.rs  InteractionHub: ids, pending, routing, validation, cancellation
+crates/harness-core/src/api/interaction.rs      InteractionRequest/Answer/Outcome, InteractionHost
+crates/harness-core/src/runtime/interaction.rs  InteractionHub: ids, pending, routing, validation, cancellation
 ```
 
-* **Contract in the API crate.** `InteractionRequest` (title, description, an
+* **Contract in `api/`.** `InteractionRequest` (title, description, an
   `InteractionBody` — `SelectOne`, `SelectMany`, `Confirm`, `Text`, `Form` —,
   severity, `allow_cancel`, `timeout_ms`) and `InteractionAnswer` are typed and
   serializable. Options have stable ids; answers carry ids, never labels.
@@ -227,6 +272,31 @@ reload_extensions()   modes()                 active_mode()        set_mode()
 
 There is deliberately no accessor for runtime internals, no way to mutate the
 transcript, and no handle to tasks or queues.
+
+## Commands
+
+Native commands are registered through the same `Command` contract an extension
+uses. The built-ins are `/compact`, `/settings`, `/session`, `/reload`, `/tools`,
+`/skills`, `/context`, `/clear` (alias `new`), `/rename` and `/quit` (aliases
+`q`, `exit`). `/session` carries the aliases `resume`, `sessions` and `switch` and
+the subcommands `list`, `new`, `info`, `rename` and `resume`. An alias is a second
+name on one `CommandDescriptor`, mapped by `index_commands` to the same
+implementation — never a second command object. `/clear` calls `new_session()`;
+`/session` with no argument describes the current session, `/session list` lists
+the store, `/session <id>` calls `resume_session()` and `/resume` with no
+argument opens the picker. The TUI's `Ctrl+S` is a keybinding for its own picker,
+not another command registration.
+
+## Configuration and settings
+
+`HarnessConfig` is the composition layer's input; the persisted file is
+`<config dir>/config.toml`. `config::SettingsStore` loads, validates and writes it
+atomically, and `config::resolve_frontend` applies the frontend choice in a fixed
+order (flag, positional, file, the only registered frontend). `/settings` is the
+runtime command over the same store; a missing file means defaults, while a
+malformed one is an error instead of a silent fallback. The composition binary
+uses these types directly, so it and the runtime cannot disagree about where a
+setting lives.
 
 ## Events: ordering, concurrency, backpressure, cleanup
 
@@ -308,7 +378,8 @@ the name the model called and never learns which extension supplied it.
 
 ### Instructions and the config directory
 
-The core does no file I/O, so `AGENTS.md` belongs to the composition layer. It
+The `AGENTS.md` scan belongs to the composition layer
+(`app/own-harness/src/instructions.rs`); the engine takes the result as data. It
 discovers the files (global first from the harness config directory
 `~/.config/own-harness`, then the working directory's ancestors, outermost to
 nearest), caps each at 32 KiB and the total at 96 KiB, and hands the result to
@@ -322,9 +393,9 @@ read at startup; edit and restart to change them).
 ### Skills
 
 Skills are a runtime subsystem, not a frontend feature and not an extension. The
-contract lives in `harness-api` (names, metadata, descriptors, argument
-rendering, errors, events, the marketplace trait), and `harness-core::skills`
-owns the filesystem and the state:
+contract lives in `harness-core/src/api/skills.rs` (names, metadata, descriptors,
+argument rendering, errors, events, the marketplace trait), and
+`harness-core::skills` owns the filesystem and the state:
 
 | Module | Responsibility |
 | --- | --- |
@@ -361,9 +432,9 @@ The marketplace is a seam, not an implementation: `SkillMarketplace` lives in th
 API, `HarnessConfig::marketplace` carries it, and the frontend drives it through
 `FrontendApi` (`search_skills`, `install_skill`, `update_skill`, `remove_skill`,
 `skill_info`). The skills.sh CLI is used from `app/own-harness/src/marketplace.rs`,
-which keeps `reqwest`, `tokio::process` and the CLI's output format out of both
-the core and the TUI. Install and remove re-scan the skill roots, so an
-installation is usable without a restart.
+which keeps the CLI process and its output format out of the runtime and the TUI.
+Install and remove re-scan the skill roots, so an installation is usable without
+a restart.
 
 
 The frontend layer is split from presentation on purpose. `agent-tui` owns state,
@@ -381,13 +452,18 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
 
 ## Design decisions
 
-1. **Providers own their protocol.** The core sees `CompletionRequest`,
-   `ProviderEvent` and `ModelInfo`. It never serializes a request, never parses
-   SSE, and has no endpoint knowledge.
+1. **The engine owns the reusable protocol layer; the provider owns its vendor
+   facts.** The engine provides the transport (SSE, retry, error table), the three
+   wire adapters (Chat Completions, Responses, Messages), their usage shapes and
+   the stream driver, and it sees `CompletionRequest`, `ProviderEvent` and
+   `ModelInfo`. A provider supplies endpoints, auth, catalog, route choice, cost
+   policy, ZDR, the body limit and its preferred default model. Vendor policy
+   never moves down: a provider passes its own classifier into `open_sse_with`
+   instead of the engine learning a gateway's status.
 2. **Partial messages are shared, not recomputed.** Provider events carry
    `Arc<AssistantMessage>` snapshots, mirroring Pi's `partial` field. Forwarding a
-   delta costs one refcount bump, and the core never accumulates provider
-   protocol details.
+   delta costs one refcount bump, and the engine never accumulates protocol
+   details beyond the shared adapters.
 3. **Model policy lives with the provider.** The provider decides its default
    model (Command Code picks a verified-free one); the composition layer only
    overrides it when the user asks. The TUI therefore works with any provider.
@@ -397,7 +473,7 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
 5. **Unavailable is not zero.** `cache_write`, `reasoning`, `cost` and credits are
    optional values end to end, so a provider that publishes no pricing can never
    be displayed as free or as `$0`.
-6. **The model catalog is core state, not provider state.** Providers publish
+6. **The model catalog is engine state, not provider state.** Providers publish
    `ModelInfo` descriptors; the registry caches them per provider with a
    timestamp, freshness and last error. `FrontendApi::model_catalog()` is a
    synchronous snapshot any interface renders, and `refresh_model_catalog()`
@@ -417,6 +493,6 @@ interface's input: a design chooses the shape, the pack chooses the glyph.
    `finish_turn`, `before_tool_call`, `after_tool_call` are implemented, because
    they are part of Pi's loop control flow. `convert_to_llm` is not applicable
    (our transcript is always LLM-shaped); context compaction, which Pi leaves to
-   a hook, is a runtime capability here (`src/compaction.rs`,
-   `src/session.rs`), because it has to run at the request boundary and commit a
-   checkpoint atomically rather than as a caller's convenience.
+   a hook, is a runtime capability here (`runtime/compaction.rs`,
+   `sessions/store.rs`), because it has to run at the request boundary and commit
+   a checkpoint atomically rather than as a caller's convenience.

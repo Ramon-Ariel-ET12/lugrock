@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     ExecutionContext, PolicyAsk, PolicyDecision, PolicyDeny, ToolPolicy, ToolRequest,
 };
 use serde_json::Value;
@@ -318,7 +318,7 @@ impl ToolPolicy for Guardrails {
         &self,
         request: &ToolRequest,
         context: &ExecutionContext,
-    ) -> Option<harness_api::SandboxSpec> {
+    ) -> Option<harness_sdk::SandboxSpec> {
         let state = self
             .state
             .read()
@@ -844,9 +844,9 @@ mod tests {
         let sandbox = Sandbox::new();
         let guardrails = Guardrails::load(settings(&sandbox.0));
         let root = sandbox.0.join("workspace");
-        let context = harness_api::ExecutionContext::new("t", &root, root.join("scratch"));
+        let context = harness_sdk::ExecutionContext::new("t", &root, root.join("scratch"));
         let target = root.join("target/proof.txt");
-        let request = harness_api::ToolRequest::new(
+        let request = harness_sdk::ToolRequest::new(
             "bash",
             serde_json::json!({
                 "command": format!("echo hi > {}; echo $((1+2))", target.display())

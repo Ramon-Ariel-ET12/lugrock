@@ -6,9 +6,9 @@ mod support;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
-    Command, CommandContext, CommandDescriptor, CommandOutcome, ExtensionContext, ExtensionError,
-    ExtensionManifest, FrontendApi, HarnessExtension,
+use harness_core::api::{
+    Command, CommandApi, CommandContext, CommandDescriptor, CommandOutcome, ExtensionContext,
+    ExtensionError, ExtensionManifest, FrontendApi, HarnessExtension,
 };
 use harness_core::{Harness, HarnessConfig};
 
@@ -58,7 +58,7 @@ async fn a_command_runs_with_the_narrow_command_surface() {
 async fn rename_reports_sets_and_clears_the_session_name() {
     let root = std::env::temp_dir().join(format!(
         "harness-rename-command-{}",
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     let root_for_config = root.clone();
     let provider = MockProvider::new(vec![TurnScript::text(&["ok"])]);
@@ -105,11 +105,9 @@ async fn rename_reports_sets_and_clears_the_session_name() {
         "{:?}",
         outcome.notices
     );
-    harness
-        .handle()
-        .rename_session("")
-        .await
-        .expect("clear the name");
+    let handle = harness.handle();
+    let api: &dyn FrontendApi = &handle;
+    api.rename_session("").await.expect("clear the name");
     assert_eq!(harness.handle().session_name(), None);
 
     harness.shutdown().await;
@@ -124,8 +122,27 @@ async fn the_harness_registers_its_commands_for_every_frontend() {
     assert_eq!(
         registered,
         vec![
-            "clear", "compact", "context", "quit", "reload", "rename", "skills", "tools"
+            "clear", "compact", "context", "quit", "reload", "rename", "session", "settings",
+            "skills", "tools"
         ]
+    );
+
+    // `/resume` is an alias on the one `/session` descriptor: one implementation,
+    // not a second registration.
+    let descriptors = harness.handle().commands();
+    let session = descriptors
+        .iter()
+        .find(|command| command.name == "session")
+        .expect("session");
+    assert!(session.aliases.iter().any(|alias| alias == "resume"));
+    assert_eq!(
+        descriptors
+            .iter()
+            .filter(|command| command.name == "session"
+                || command.aliases.contains(&"resume".to_string()))
+            .count(),
+        1,
+        "an alias must not produce a second command object"
     );
 
     let descriptors = harness.handle().commands();
@@ -169,7 +186,7 @@ async fn builtin_commands_answer_through_the_public_api() {
         .await
         .expect_err("unknown command");
     assert!(
-        matches!(error, harness_api::HarnessError::UnknownCommand(ref name) if name == "nope"),
+        matches!(error, harness_core::api::HarnessError::UnknownCommand(ref name) if name == "nope"),
         "{error:?}"
     );
 }
@@ -252,7 +269,7 @@ struct CommandExtension {
 impl HarnessExtension for CommandExtension {
     fn manifest(&self) -> ExtensionManifest {
         ExtensionManifest::new(self.id, self.id, "0.1.0", "test commands")
-            .with_capability(harness_api::CapabilityKind::Commands)
+            .with_capability(harness_core::api::CapabilityKind::Commands)
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -404,4 +421,99 @@ async fn a_panicking_command_becomes_an_error_outcome() {
             .is_some_and(|error| error.contains("panicked")),
         "{outcome:?}"
     );
+}
+
+#[tokio::test]
+async fn settings_are_persisted_and_applied_live() {
+    let root =
+        std::env::temp_dir().join(format!("harness-settings-command-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let provider = MockProvider::new(Vec::new());
+    let config = HarnessConfig {
+        config_dir: Some(root.clone()),
+        ..HarnessConfig::default()
+    };
+    let harness = Harness::builder(config)
+        .extension(MockProviderExtension::new(provider.clone()))
+        .build()
+        .await
+        .expect("harness builds");
+
+    let outcome = harness
+        .handle()
+        .run_command("settings", "thinking high")
+        .await
+        .expect("the command runs");
+    assert!(
+        outcome.error.is_none(),
+        "settings command failed: {outcome:?}"
+    );
+    assert!(
+        outcome
+            .notices
+            .iter()
+            .any(|notice| notice.contains("set `thinking` to high")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        harness.handle().snapshot().thinking_level,
+        harness_core::api::ThinkingLevel::High,
+        "the level takes effect in this run"
+    );
+    assert_eq!(
+        harness.handle().settings().thinking,
+        Some(harness_core::api::ThinkingLevel::High),
+        "and is visible through the command surface"
+    );
+
+    // A second store over the same directory reads the persisted value.
+    let reopened = harness_core::config::SettingsStore::open(&root).expect("reopen");
+    assert_eq!(
+        reopened.settings().thinking,
+        Some(harness_core::api::ThinkingLevel::High)
+    );
+
+    let error = harness
+        .handle()
+        .run_command("settings", "thinking sideways")
+        .await
+        .expect("the command runs");
+    assert!(error.error.is_some(), "an invalid value is refused");
+
+    harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn resume_is_an_alias_of_the_one_session_command() {
+    let (harness, _) = harness().await;
+    let descriptors = harness.handle().commands();
+    let session = descriptors
+        .iter()
+        .find(|command| command.name == "session")
+        .expect("session");
+    assert!(session.aliases.iter().any(|alias| alias == "resume"));
+
+    // `/session info` and `/resume <unknown>` both reach the same implementation;
+    // an unknown id is reported, not panicked over.
+    let info = harness
+        .handle()
+        .run_command("session", "info")
+        .await
+        .expect("session info");
+    assert!(info.error.is_none(), "{info:?}");
+    let missing = harness
+        .handle()
+        .run_command("resume", "does-not-exist")
+        .await
+        .expect("resume is dispatched");
+    assert!(
+        missing
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("does-not-exist")),
+        "{missing:?}"
+    );
+
+    harness.shutdown().await;
 }

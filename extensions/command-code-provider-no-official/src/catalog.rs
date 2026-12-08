@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use harness_api::{
+use harness_sdk::{
     ApiFormat, CostClass, Modality, ModelCapabilities, ModelId, ModelInfo, ModelPricing,
     ProviderId, Support,
 };
@@ -426,8 +426,8 @@ pub fn to_catalog_model(
 
 /// Provider metadata shared by every path.
 #[must_use]
-pub fn provider_metadata(version: &str) -> harness_api::ProviderMetadata {
-    harness_api::ProviderMetadata {
+pub fn provider_metadata(version: &str) -> harness_sdk::ProviderMetadata {
+    harness_sdk::ProviderMetadata {
         id: ProviderId::new(PROVIDER_ID),
         display_name: PROVIDER_NAME.to_string(),
         version: version.to_string(),

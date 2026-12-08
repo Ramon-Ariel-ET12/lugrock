@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
+use crate::api::{BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult};
 use async_trait::async_trait;
-use harness_api::{BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult};
 use tokio_util::sync::CancellationToken;
 
 use super::registry::SkillRuntime;

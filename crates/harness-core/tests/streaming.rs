@@ -4,8 +4,8 @@ mod support;
 
 use std::time::Duration;
 
-use harness_api::FrontendApi;
-use harness_api::{AgentEvent, AgentStatus, HarnessEvent, Usage};
+use harness_core::api::FrontendApi;
+use harness_core::api::{AgentEvent, AgentStatus, HarnessEvent, Usage};
 
 use support::{TurnScript, start, start_default, wait_until};
 
@@ -30,7 +30,7 @@ async fn streaming_message_tracks_partials_and_clears_at_the_end() {
     assert!(snapshot.streaming_message.is_none());
     let assistant = ready.assistant_messages().pop().expect("assistant message");
     assert_eq!(assistant.text_content(), "HARNESS_OK");
-    assert_eq!(assistant.stop_reason, harness_api::StopReason::Stop);
+    assert_eq!(assistant.stop_reason, harness_core::api::StopReason::Stop);
     for text in seen_lengths {
         assert!(
             "HARNESS_OK".starts_with(&text),
@@ -57,8 +57,8 @@ async fn reasoning_chunks_arrive_as_thinking_content() {
             matches!(
                 event,
                 AgentEvent::MessageUpdate {
-                    event: harness_api::ProviderEvent::BlockDelta {
-                        kind: harness_api::BlockKind::Thinking,
+                    event: harness_core::api::ProviderEvent::BlockDelta {
+                        kind: harness_core::api::BlockKind::Thinking,
                         ..
                     },
                     ..
@@ -127,7 +127,7 @@ async fn priced_model_produces_an_estimate() {
     .await;
     ready
         .handle
-        .set_model(harness_api::ModelId::new("mock", "priced"))
+        .set_model(harness_core::api::ModelId::new("mock", "priced"))
         .await
         .expect("priced model");
     ready.prompt("go").await;

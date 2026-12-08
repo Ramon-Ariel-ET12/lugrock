@@ -50,8 +50,8 @@ impl Candidate {
 #[must_use]
 pub fn command_candidates(
     typed: &str,
-    commands: &[harness_api::CommandDescriptor],
-    skills: &[harness_api::SkillState],
+    commands: &[harness_sdk::CommandDescriptor],
+    skills: &[harness_sdk::SkillState],
 ) -> Vec<Candidate> {
     let needle = typed.to_lowercase();
     // `Some(true)` for a prefix match, `Some(false)` for a substring match.
@@ -208,8 +208,8 @@ mod tests {
     }
 
     /// The built-in descriptors, as the runtime would hand them over.
-    fn commands() -> Vec<harness_api::CommandDescriptor> {
-        use harness_api::CommandDescriptor;
+    fn commands() -> Vec<harness_sdk::CommandDescriptor> {
+        use harness_sdk::CommandDescriptor;
         vec![
             CommandDescriptor::new(
                 "reload",
@@ -307,11 +307,11 @@ mod tests {
     }
 
     /// A skill state, for the menu assertions.
-    fn skill(name: &str, description: &str) -> harness_api::SkillState {
-        harness_api::SkillState {
-            name: harness_api::SkillName::new(name).expect("name"),
+    fn skill(name: &str, description: &str) -> harness_sdk::SkillState {
+        harness_sdk::SkillState {
+            name: harness_sdk::SkillName::new(name).expect("name"),
             description: description.to_string(),
-            source: harness_api::SkillSource::Project,
+            source: harness_sdk::SkillSource::Project,
             user_invocable: true,
             disable_model_invocation: false,
             allowed_tools: Vec::new(),
@@ -320,7 +320,7 @@ mod tests {
             compatibility: None,
             root: None,
             instructions_bytes: 10,
-            resources: harness_api::SkillResources::default(),
+            resources: harness_sdk::SkillResources::default(),
             diagnostics: Vec::new(),
             active: false,
             arguments: None,

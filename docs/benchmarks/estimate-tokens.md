@@ -11,7 +11,7 @@ Reproduce with the `measure_estimate` example, whose corpus is written out in th
 source so the numbers below can be re-derived:
 
 ```bash
-cargo run --release -p harness-api --example measure_estimate
+cargo run --release -p harness-core --example measure_estimate
 ```
 
 * Corpus: 2335 messages, 1 002 701 bytes of message JSON, mixed ASCII (400-char
@@ -37,7 +37,7 @@ bytes), plus a per-string allowance. The JSON definition counted exactly; the wa
 rounds up, so a transcript never under-counts — an under-count would defer
 compaction until the provider itself rejects the request.
 
-`crates/harness-api/src/compaction.rs::the_estimate_is_never_below_the_serialised_size`
+`crates/harness-core/src/api/compaction.rs::the_estimate_is_never_below_the_serialised_size`
 pins both bounds: the walk is never below the JSON definition, and never more
 than 25 % above it.
 

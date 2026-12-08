@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 
-use harness_api::{
+use harness_sdk::{
     FrontendApi, InteractionAnswer, InteractionId, InteractionOption, InteractionOrigin,
     InteractionRequest, OptionId, PendingInteraction, SelectFilter, SelectSpec, SessionSummary,
 };
@@ -124,7 +124,7 @@ pub fn build(
         id: InteractionId::new(PICKER_ID),
         request,
         session: current,
-        created_at: harness_api::now_millis(),
+        created_at: harness_sdk::now_millis(),
     }
 }
 
@@ -222,7 +222,7 @@ pub fn open(app: &mut AppState, api: &dyn FrontendApi) -> bool {
 
 /// A compact age, so a row fits on one line.
 fn relative_time(updated_at: i64) -> String {
-    let elapsed = harness_api::now_millis().saturating_sub(updated_at).max(0);
+    let elapsed = harness_sdk::now_millis().saturating_sub(updated_at).max(0);
     let minutes = elapsed / 60_000;
     if minutes < 1 {
         "just now".to_string()
@@ -248,7 +248,7 @@ fn truncate(text: &str, limit: usize) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use harness_api::{
+    use harness_sdk::{
         ActiveSession, AgentSnapshot, AgentStatus, ContextUsage, QueueSnapshot, SessionMeta,
         ThinkingLevel, UsageTotals,
     };
@@ -275,7 +275,7 @@ mod tests {
     }
 
     fn rows(request: &PendingInteraction) -> (&[InteractionOption], &[SelectFilter]) {
-        let harness_api::InteractionBody::SelectOne(spec) = &request.request.body else {
+        let harness_sdk::InteractionBody::SelectOne(spec) = &request.request.body else {
             panic!("select one");
         };
         (&spec.options, &spec.filters)
@@ -324,7 +324,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "tui-sessions-{label}-{}-{}",
             std::process::id(),
-            harness_api::now_millis()
+            harness_sdk::now_millis()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir.display().to_string()
@@ -408,7 +408,7 @@ mod tests {
         let state = state_at(&root);
         let sessions = vec![summary(meta("a", "a title", &root, 10), false)];
         let request = request_for(&state, &sessions, None);
-        let harness_api::InteractionBody::SelectOne(spec) = &request.request.body else {
+        let harness_sdk::InteractionBody::SelectOne(spec) = &request.request.body else {
             panic!("select one");
         };
         assert!(spec.searchable);

@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use harness_api::{ExecutionContext, SandboxSpec};
+use harness_sdk::{ExecutionContext, SandboxSpec};
 
 use crate::config::{SandboxMode, SandboxSettings};
 

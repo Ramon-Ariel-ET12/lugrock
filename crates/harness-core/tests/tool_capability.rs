@@ -5,7 +5,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest, ExtensionStage,
     HarnessExtension, Message, SystemMessage, Tool, ToolCallContext, ToolDescriptor, ToolResult,
 };
@@ -86,12 +86,12 @@ async fn harness_with(
     (harness, provider)
 }
 
-fn result_text(result: &harness_api::ToolResultMessage) -> String {
+fn result_text(result: &harness_core::api::ToolResultMessage) -> String {
     result
         .content
         .iter()
         .filter_map(|content| match content {
-            harness_api::Content::Text(text) => Some(text.text.clone()),
+            harness_core::api::Content::Text(text) => Some(text.text.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()

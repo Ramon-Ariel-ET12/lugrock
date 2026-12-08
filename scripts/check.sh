@@ -88,24 +88,27 @@ if wanted boundaries; then
         printf '  %-42s no %s\n' "$crate" "$*"
     }
 
-    assert_absent harness-core reqwest eventsource-stream ratatui crossterm provider-protocols command-code-provider-no-official agent-tui guardrails
-    # The runtime knows nothing about packages: the process host is an adapter
-    # that produces ordinary `Arc<dyn Provider>` values from the outside.
-    assert_absent harness-core harness-extensions harness-extension-protocol
-    assert_absent harness-api harness-core reqwest ratatui crossterm provider-protocols
-    assert_absent harness-api harness-extensions harness-extension-protocol
-    # The shared protocol layer is a library, not a second runtime: it may speak
-    # HTTP, and it may never learn about the core, an extension or a UI.
-    assert_absent provider-protocols harness-core ratatui crossterm command-code-provider-no-official agent-tui guardrails
-    # The wire and the host are generic: they speak about capabilities, and they
-    # never learn about the runtime, a UI or a concrete extension.
-    assert_absent harness-extension-protocol harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui guardrails
-    assert_absent harness-extensions harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui guardrails
-    assert_absent agent-tui harness-core reqwest command-code-provider-no-official
-    assert_absent command-code-provider-no-official harness-core ratatui crossterm agent-tui
-    # Guardrails is a policy: it must stay a pure extension. It may use the shell
-    # parser and the Landlock crate, never the runtime, and never another extension.
-    assert_absent guardrails harness-core reqwest ratatui crossterm command-code-provider-no-official agent-tui
+    # The engine owns the whole implementation: runtime, providers and their
+    # transport/protocol adapters, tools, sessions, commands, configuration,
+    # extension packages and the wire. It may speak HTTP because provider
+    # protocols are its responsibility; it must stay free of a user interface and
+    # of every extension.
+    assert_absent harness-core ratatui crossterm command-code-provider-no-official agent-tui guardrails
+    # The engine must not depend on the SDK: the SDK is a facade over the engine,
+    # and the reverse edge would be a cycle.
+    assert_absent harness-core harness-sdk
+    # The SDK is the extension-facing facade. It may depend on the engine (that is
+    # how a provider reuses the shared transport and adapters) and nothing else in
+    # this workspace.
+    assert_absent harness-sdk ratatui crossterm command-code-provider-no-official agent-tui guardrails
+    # Extensions build against the SDK only. They never name the engine in a
+    # manifest or a source file (checked below); the SDK itself links the engine,
+    # so `cargo tree` necessarily shows it here.
+    assert_absent agent-tui command-code-provider-no-official
+    assert_absent command-code-provider-no-official ratatui crossterm agent-tui
+    # (reqwest arrives transitively through the SDK's shared provider transport,
+    # which is the point: a policy does not reimplement it and does not use it.)
+    assert_absent guardrails ratatui crossterm command-code-provider-no-official agent-tui
 
     # Case-insensitive, and matching the identifier forms a Rust file would
     # contain (`command_code_provider_no_official`, `CommandCodeProvider`, …).
@@ -122,19 +125,21 @@ if wanted boundaries; then
     if grep -nE "^[[:space:]]*(harness-core[[:space:]]*[.=]|\[dependencies\.harness-core\]|\[dev-dependencies\.harness-core\]|\[build-dependencies\.harness-core\])" extensions/*/Cargo.toml >/dev/null 2>&1; then
         fail "extensions must not depend on harness-core"
     fi
-    printf '  %-42s clean\n' "extensions never reference harness-core"
+    printf '  %-42s clean\n' "extensions never depend on harness-core"
 
-    # A feature is a dependency edge too: `harness-api` must stay a contract, so it
-    # may not inherit a runtime, a process spawner or a signal handler through
-    # `tokio`'s feature unification.
-    api_features="$(cargo tree -p harness-api -e normal,features --prefix none 2>/dev/null \
-        | grep -E '^tokio feature' | sed 's/ (\*)//' | tr -d '"' | awk '{print $3}' | sort -u)"
-    for feature in rt rt-multi-thread process signal io-util macros time net; do
-        if grep -qx "$feature" <<<"$api_features"; then
-            fail "harness-api must not enable tokio's \`$feature\` feature"
+    # Obsolete crates must not creep back in as names or dependencies.
+    for stale in harness-api provider-protocols harness-extensions harness-extension-protocol; do
+        # Packaging artifacts (`src/`, `pkg/`, the extracted `own-harness/`) are
+        # ignored by git and are not part of the tree's architecture.
+        if grep -rIn --include="Cargo.toml" "^[[:space:]]*${stale}[[:space:]]*=" . \
+            --exclude-dir=target --exclude-dir=src --exclude-dir=pkg --exclude-dir=own-harness >/dev/null 2>&1; then
+            fail "obsolete crate \`${stale}\` is still declared"
+        fi
+        if [[ -d "crates/${stale}" ]]; then
+            fail "obsolete crate directory crates/${stale} still exists"
         fi
     done
-    printf '  %-42s only sync\n' "harness-api tokio features"
+    printf '  %-42s clean\n' "no obsolete crates"
 
     # Look for real constructs, not prose that mentions them.
     if grep -rInE "^[^/]*unsafe[ ({]" crates/ extensions/ app/ --include="*.rs" | grep -v "forbid(unsafe_code)" >/dev/null 2>&1; then

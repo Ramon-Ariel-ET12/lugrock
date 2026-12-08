@@ -15,7 +15,7 @@
 //! * an optional **redaction hook** for tool output, which the composition layer
 //!   installs through the ordinary `afterToolCall` hook.
 //!
-//! The extension depends only on `harness-api`: it never sees the runtime, never
+//! The extension depends only on `harness-sdk`: it never sees the runtime, never
 //! executes anything, and never inspects another session. The execution context
 //! (workspace root, session scratch directory) is supplied by the core on every
 //! evaluation.
@@ -59,7 +59,7 @@ pub mod shell;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_sdk::{
     AfterToolCallHook, CapabilityKind, ExtensionContext, ExtensionError, ExtensionManifest,
     HarnessExtension,
 };
@@ -142,12 +142,12 @@ impl std::fmt::Debug for SecurityModes {
     }
 }
 
-impl harness_api::ModeSwitcher for SecurityModes {
+impl harness_sdk::ModeSwitcher for SecurityModes {
     fn id(&self) -> &'static str {
         "guardrails"
     }
 
-    fn modes(&self) -> Vec<harness_api::ModeInfo> {
+    fn modes(&self) -> Vec<harness_sdk::ModeInfo> {
         self.guardrails
             .report()
             .modes
@@ -156,24 +156,24 @@ impl harness_api::ModeSwitcher for SecurityModes {
             .collect()
     }
 
-    fn active(&self) -> Option<harness_api::ModeInfo> {
+    fn active(&self) -> Option<harness_sdk::ModeInfo> {
         self.guardrails.report().mode.as_ref().map(mode_info)
     }
 
-    fn switch(&self, id: &str) -> Result<harness_api::ModeInfo, harness_api::HarnessError> {
+    fn switch(&self, id: &str) -> Result<harness_sdk::ModeInfo, harness_sdk::HarnessError> {
         self.guardrails
             .switch_mode(id)
-            .map_err(|error| harness_api::HarnessError::Message(format!("guardrails: {error}")))?;
+            .map_err(|error| harness_sdk::HarnessError::Message(format!("guardrails: {error}")))?;
         self.active().ok_or_else(|| {
-            harness_api::HarnessError::Message(format!(
+            harness_sdk::HarnessError::Message(format!(
                 "guardrails: `{id}` was applied but no mode is active"
             ))
         })
     }
 }
 
-fn mode_info(mode: &crate::modes::Mode) -> harness_api::ModeInfo {
-    harness_api::ModeInfo::new(mode.name.clone(), mode.title.clone())
+fn mode_info(mode: &crate::modes::Mode) -> harness_sdk::ModeInfo {
+    harness_sdk::ModeInfo::new(mode.name.clone(), mode.title.clone())
         .described(mode.description.clone())
 }
 
@@ -216,7 +216,7 @@ impl HarnessExtension for GuardrailsExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_api::{Capability, ExtensionConfig, ExtensionRegistrar, Tool, ToolPolicy};
+    use harness_sdk::{Capability, ExtensionConfig, ExtensionRegistrar, Tool, ToolPolicy};
     use std::sync::Mutex;
     use tokio_util::sync::CancellationToken;
 
@@ -224,21 +224,21 @@ mod tests {
     struct Recorder {
         policies: Mutex<Vec<Arc<dyn ToolPolicy>>>,
         tools: Mutex<Vec<Arc<dyn Tool>>>,
-        commands: Mutex<Vec<Arc<dyn harness_api::Command>>>,
-        modes: Mutex<Vec<Arc<dyn harness_api::ModeSwitcher>>>,
+        commands: Mutex<Vec<Arc<dyn harness_sdk::Command>>>,
+        modes: Mutex<Vec<Arc<dyn harness_sdk::ModeSwitcher>>>,
     }
 
     impl ExtensionRegistrar for Recorder {
         fn register_provider(
             &self,
-            _provider: Arc<dyn harness_api::Provider>,
+            _provider: Arc<dyn harness_sdk::Provider>,
         ) -> Result<(), ExtensionError> {
             panic!("guardrails registers no provider")
         }
 
         fn register_frontend(
             &self,
-            _frontend: Arc<dyn harness_api::Frontend>,
+            _frontend: Arc<dyn harness_sdk::Frontend>,
         ) -> Result<(), ExtensionError> {
             panic!("guardrails registers no frontend")
         }
@@ -255,7 +255,7 @@ mod tests {
 
         fn register_command(
             &self,
-            command: Arc<dyn harness_api::Command>,
+            command: Arc<dyn harness_sdk::Command>,
         ) -> Result<(), ExtensionError> {
             self.commands.lock().expect("lock").push(command);
             Ok(())
@@ -263,7 +263,7 @@ mod tests {
 
         fn register_modes(
             &self,
-            modes: Arc<dyn harness_api::ModeSwitcher>,
+            modes: Arc<dyn harness_sdk::ModeSwitcher>,
         ) -> Result<(), ExtensionError> {
             self.modes.lock().expect("lock").push(modes);
             Ok(())

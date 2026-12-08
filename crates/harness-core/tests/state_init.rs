@@ -2,8 +2,8 @@
 
 mod support;
 
-use harness_api::FrontendApi;
-use harness_api::{AgentStatus, Message};
+use harness_core::api::FrontendApi;
+use harness_core::api::{AgentStatus, Message};
 use harness_core::{Harness, HarnessConfig};
 
 use support::{MockProviderExtension, TestTool, TurnScript, simple_call, start};
@@ -33,7 +33,7 @@ async fn harness_builds_and_runs_with_zero_extensions() {
     assert!(harness.models().await.is_empty());
     assert!(matches!(
         harness.prompt("hello").await,
-        Err(harness_api::HarnessError::NoModel)
+        Err(harness_core::api::HarnessError::NoModel)
     ));
     // No frontend registered: running is a successful no-op.
     harness.run().await.expect("nothing to run");
@@ -45,7 +45,7 @@ async fn initial_state_seeds_prompt_tools_and_default_model() {
     let ready = start(vec![TurnScript::text(&["ok"])], |config| {
         config.system_prompt = "be terse".into();
         config.tools = vec![TestTool::text("echo", "hi")];
-        config.thinking_level = harness_api::ThinkingLevel::Low;
+        config.thinking_level = harness_core::api::ThinkingLevel::Low;
     })
     .await;
 
@@ -53,7 +53,10 @@ async fn initial_state_seeds_prompt_tools_and_default_model() {
     assert_eq!(snapshot.system_prompt, std::sync::Arc::from("be terse"));
     assert_eq!(snapshot.tools.len(), 1);
     assert_eq!(snapshot.tools[0].name, "echo");
-    assert_eq!(snapshot.thinking_level, harness_api::ThinkingLevel::Low);
+    assert_eq!(
+        snapshot.thinking_level,
+        harness_core::api::ThinkingLevel::Low
+    );
     assert_eq!(
         snapshot.model.as_ref().map(|model| model.id.to_string()),
         Some("mock/main".to_string()),
@@ -85,11 +88,11 @@ async fn model_selection_goes_through_the_registry() {
 
     let selected = ready
         .handle
-        .set_model(harness_api::ModelId::new("mock", "priced"))
+        .set_model(harness_core::api::ModelId::new("mock", "priced"))
         .await
         .expect("model exists");
     assert_eq!(selected.id.model, "priced");
-    assert_eq!(selected.cost_class, harness_api::CostClass::Priced);
+    assert_eq!(selected.cost_class, harness_core::api::CostClass::Priced);
     assert_eq!(
         ready
             .harness
@@ -102,11 +105,11 @@ async fn model_selection_goes_through_the_registry() {
 
     let missing = ready
         .handle
-        .set_model(harness_api::ModelId::new("mock", "nope"))
+        .set_model(harness_core::api::ModelId::new("mock", "nope"))
         .await;
     assert!(matches!(
         missing,
-        Err(harness_api::HarnessError::UnknownModel(_))
+        Err(harness_core::api::HarnessError::UnknownModel(_))
     ));
 }
 

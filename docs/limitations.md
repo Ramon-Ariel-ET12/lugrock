@@ -58,12 +58,13 @@ their own limits are in [sessions.md](sessions.md),
 
 ## Tools
 
-* **One tool: `bash`.** Deliberate. A shell covers reading, searching, editing,
-  building and testing, and models reach for it more reliably than for a set of
-  narrow tools. Nothing in the runtime is bash-specific: the tool is an extension
-  (`extensions/guardrails`, which owns it because it also governs it), and
-  `web_search`, `ask_user` or `write_plan` can be added as sibling extensions
-  without a core change.
+* **One extension tool: `bash`.** Deliberate. A shell covers reading, searching,
+  editing, building and testing, and models reach for it more reliably than for a
+  set of narrow tools. Nothing in the runtime is bash-specific: the tool is an
+  extension (`extensions/guardrails`, which owns it because it also governs it),
+  and `web_search`, `ask_user` or `write_plan` can be added as sibling extensions
+  without a core change. The runtime also registers its own `session_name` tool
+  when a session store exists.
 * **A permission gateway, not a container.** Every `bash` call is evaluated by
   Guardrails before it runs (modes, rules, Bash analysis, sensitive floor), and
   `ask` prompts before a risky call. On Linux a Landlock launcher confines writes
@@ -117,8 +118,8 @@ their own limits are in [sessions.md](sessions.md),
 * **No per-subdirectory instructions mid-session.** The chain is computed once for
   the working directory; a file in a directory the agent later visits is not
   pulled in automatically.
-* **The config directory holds only `AGENTS.md` for now**; the theme/palette
-  loader that will live beside it is not built yet.
+* **The config directory holds `AGENTS.md` and `config.toml`**; the theme/palette
+  loader that will live beside them is not built yet.
 
 ## Skills
 
@@ -286,7 +287,8 @@ their own limits are in [sessions.md](sessions.md),
   aborted message. The HTTP connection is dropped when the stream is dropped.
 * **One live transcript per harness, but sessions persist.** Each turn is
   written to `<sessions dir>/<id>/session.json`, and a frontend can list and
-  resume sessions (`Ctrl+S` or `/resume`). There are no branches and no rewind: resuming
+  resume sessions (`Ctrl+S`, or `/session` with `/resume` as its alias). There
+  are no branches and no rewind: resuming
   continues a session, it does not fork one. See [sessions.md](sessions.md).
 * **Tool results are not part of context accounting** in the way a compaction
   aware app would do it: context tokens come from the last assistant usage, per

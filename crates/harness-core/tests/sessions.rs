@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
-    AgentEvent, ApiFormat, AssistantMessage, Content, FrontendApi, HarnessError, HarnessEvent,
-    Message, ModelId, StopReason, TextContent, ThinkingLevel, Tool, ToolCall, ToolCallContext,
-    ToolDescriptor, ToolResult, UserMessage,
-};
 use harness_core::HarnessConfig;
-use harness_core::session::SessionStore;
+use harness_core::api::{
+    AgentEvent, ApiFormat, AssistantMessage, CommandApi, Content, FrontendApi, HarnessError,
+    HarnessEvent, Message, ModelId, StopReason, TextContent, ThinkingLevel, Tool, ToolCall,
+    ToolCallContext, ToolDescriptor, ToolResult, UserMessage,
+};
+use harness_core::sessions::store::SessionStore;
 use serde_json::json;
 use support::{TurnScript, start, start_default};
 
@@ -46,7 +46,7 @@ struct RecordingSections {
     root: std::sync::Mutex<PathBuf>,
 }
 
-impl harness_api::PromptSectionProvider for RecordingSections {
+impl harness_core::api::PromptSectionProvider for RecordingSections {
     fn sections(&self) -> std::collections::BTreeMap<String, String> {
         let root = self.root.lock().expect("lock").clone();
         std::collections::BTreeMap::from([(
@@ -64,7 +64,7 @@ fn temp_root(label: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "harness-sessions-{label}-{}-{}",
         std::process::id(),
-        harness_api::now_millis()
+        harness_core::api::now_millis()
     ));
     std::fs::create_dir_all(&path).expect("temp root");
     path
@@ -115,7 +115,7 @@ async fn sessions_are_listed_newest_activity_first_with_their_workspace() {
     let sessions = harness.handle.sessions();
     let ids: Vec<&str> = sessions
         .iter()
-        .map(harness_api::SessionSummary::id)
+        .map(harness_core::api::SessionSummary::id)
         .collect();
     assert_eq!(
         ids,
@@ -222,9 +222,9 @@ async fn a_held_session_is_listed_as_in_use_and_cannot_be_resumed() {
     store
         .set_active(
             "busy",
-            Some(harness_api::ActiveSession {
+            Some(harness_core::api::ActiveSession {
                 pid: child.id(),
-                started_at: harness_api::now_millis(),
+                started_at: harness_core::api::now_millis(),
             }),
         )
         .expect("mark active");
@@ -550,7 +550,7 @@ async fn clearing_is_refused_while_a_run_is_active() {
     support::wait_until(
         &harness.handle,
         std::time::Duration::from_secs(2),
-        |snapshot| snapshot.status == harness_api::AgentStatus::Streaming,
+        |snapshot| snapshot.status == harness_core::api::AgentStatus::Streaming,
     )
     .await;
 
@@ -980,4 +980,154 @@ fn the_event_stream_has_no_session_variant_yet() {
     // added, this test is the place to update.
     let event = HarnessEvent::Agent(AgentEvent::TurnStart { turn_index: 1 });
     assert!(event.as_agent().is_some());
+}
+
+// ------------------------------------------------------- isolation of state
+
+/// A harness rooted in a disposable directory, with a session store.
+async fn isolated_harness(root: &Path) -> support::TestHarness {
+    let root = root.to_path_buf();
+    std::fs::create_dir_all(root.join("tmp")).expect("temp root");
+    start(Vec::new(), move |config: &mut HarnessConfig| {
+        config.session_dir = Some(root.join("sessions"));
+        config.temp_root = Some(root.join("tmp"));
+        config.session_id = Some("first".into());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_session_owns_its_own_scratch_directory_and_context() {
+    let root = temp_root("isolation");
+    let harness = isolated_harness(&root).await;
+
+    let first = harness.harness.execution_context();
+    assert_eq!(first.session_id, "first");
+    std::fs::write(first.scratch_dir.join("state"), "first").expect("write");
+
+    let summary = harness.handle.new_session().await.expect("a new session");
+    let second = harness.harness.execution_context();
+
+    assert_eq!(second.session_id, summary.id());
+    assert_ne!(
+        first.scratch_dir, second.scratch_dir,
+        "sessions never share temporary data"
+    );
+    assert!(
+        !second.scratch_dir.join("state").exists(),
+        "a file written by the first session is not visible to the second"
+    );
+    assert_eq!(
+        harness.harness.workspace_path(),
+        second.scratch_dir,
+        "the public workspace path follows the session in force"
+    );
+
+    // The tool execution context is the same one the policy gateway was rebuilt
+    // with, so a tool call in the second session cannot reach the first's files.
+    assert_eq!(
+        harness.harness.policy_status().len(),
+        0,
+        "no policy is configured in this test"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn switching_back_to_a_session_reuses_its_scratch_directory() {
+    let root = temp_root("scratch-reuse");
+    let harness = isolated_harness(&root).await;
+    let first_id = harness.handle.session_id().expect("first id");
+    let first = harness.harness.execution_context().scratch_dir;
+    std::fs::write(first.join("kept"), "state").expect("write");
+    harness
+        .handle
+        .save_session()
+        .await
+        .expect("the first session is stored");
+
+    harness.handle.new_session().await.expect("second session");
+    let second = harness.harness.execution_context().scratch_dir;
+    assert_ne!(first, second);
+    std::fs::write(second.join("kept"), "other").expect("write");
+
+    harness
+        .handle
+        .resume_session(&first_id)
+        .await
+        .expect("resume the first");
+    assert_eq!(
+        harness.harness.execution_context().scratch_dir,
+        first,
+        "the resumed session gets its own directory back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(first.join("kept")).expect("read"),
+        "state",
+        "its temporary data was never replaced by the other session's"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn the_name_tool_follows_the_session_a_switch_entered() {
+    let root = temp_root("name-follows");
+    let store = SessionStore::new(&root);
+    let named = |id: &str, name: &str| ToolCall {
+        id: id.into(),
+        name: harness_core::SESSION_NAME_TOOL_NAME.to_string(),
+        arguments: json!({ "name": name }),
+        arguments_error: None,
+    };
+    let harness = start(
+        vec![
+            TurnScript::tools(vec![named("first-call", "first name")]),
+            TurnScript::text(&["named first"]),
+            TurnScript::tools(vec![named("second-call", "second name")]),
+            TurnScript::text(&["named second"]),
+        ],
+        {
+            let root = root.clone();
+            move |config: &mut HarnessConfig| {
+                config.session_dir = Some(root.clone());
+                config.session_id = Some("first".into());
+                config.compaction.enabled = false;
+            }
+        },
+    )
+    .await;
+
+    harness.prompt("first session").await;
+    harness.finish().await;
+    assert_eq!(
+        harness
+            .handle
+            .sessions()
+            .into_iter()
+            .find(|session| session.id() == "first")
+            .map(|session| session.label().to_string()),
+        Some("first name".to_string())
+    );
+
+    let second = harness.handle.new_session().await.expect("a new session");
+    harness.prompt("second session").await;
+    harness.finish().await;
+
+    assert_eq!(
+        store.meta(second.id()).expect("meta").expect("exists").name,
+        "second name",
+        "the tool names the session the runtime is on now"
+    );
+    assert_eq!(
+        store.meta("first").expect("meta").expect("exists").name,
+        "first name",
+        "the session left behind keeps the name it was given"
+    );
+
+    harness.harness.shutdown().await;
+    std::fs::remove_dir_all(&root).ok();
 }

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     ExtensionContext, ExtensionError, ExtensionManifest, ExtensionStage, Frontend, FrontendApi,
     FrontendError, FrontendManifest, HarnessError, HarnessExtension, ModelId,
 };
@@ -90,9 +90,9 @@ async fn a_failing_extension_does_not_break_the_harness() {
             .snapshot()
             .messages
             .iter()
-            .filter_map(harness_api::Message::as_assistant)
+            .filter_map(harness_core::api::Message::as_assistant)
             .next_back()
-            .map(harness_api::AssistantMessage::text_content),
+            .map(harness_core::api::AssistantMessage::text_content),
         Some("still works".to_string())
     );
 }
@@ -172,7 +172,7 @@ impl Frontend for RecordingFrontend {
         let run = api.prompt("from the frontend".to_string()).await?;
         api.wait_for_idle().await;
         assert!(!run.as_str().is_empty());
-        if api.snapshot().status != harness_api::AgentStatus::Idle {
+        if api.snapshot().status != harness_core::api::AgentStatus::Idle {
             return Err(FrontendError::Other("frontend saw a non-idle agent".into()));
         }
         api.abort();
@@ -188,7 +188,7 @@ struct FrontendExtension {
 impl HarnessExtension for FrontendExtension {
     fn manifest(&self) -> ExtensionManifest {
         ExtensionManifest::new("recording-frontend", "Recording", "0.1.0", "test frontend")
-            .with_capability(harness_api::CapabilityKind::Frontend)
+            .with_capability(harness_core::api::CapabilityKind::Frontend)
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -236,9 +236,9 @@ async fn a_provider_without_models_leaves_the_harness_alive() {
     struct EmptyProvider;
 
     #[async_trait]
-    impl harness_api::Provider for EmptyProvider {
-        fn metadata(&self) -> harness_api::ProviderMetadata {
-            harness_api::ProviderMetadata {
+    impl harness_core::api::Provider for EmptyProvider {
+        fn metadata(&self) -> harness_core::api::ProviderMetadata {
+            harness_core::api::ProviderMetadata {
                 id: "empty".into(),
                 display_name: "Empty".into(),
                 version: "0.1.0".into(),
@@ -248,16 +248,16 @@ async fn a_provider_without_models_leaves_the_harness_alive() {
         async fn discover_models(
             &self,
             _cancel: CancellationToken,
-        ) -> Result<Vec<harness_api::ModelInfo>, harness_api::ProviderError> {
+        ) -> Result<Vec<harness_core::api::ModelInfo>, harness_core::api::ProviderError> {
             Ok(Vec::new())
         }
 
         async fn stream(
             &self,
-            _request: harness_api::CompletionRequest,
+            _request: harness_core::api::CompletionRequest,
             _cancel: CancellationToken,
-        ) -> Result<harness_api::ProviderStream, harness_api::ProviderError> {
-            Err(harness_api::ProviderError::Other("no models".into()))
+        ) -> Result<harness_core::api::ProviderStream, harness_core::api::ProviderError> {
+            Err(harness_core::api::ProviderError::Other("no models".into()))
         }
     }
 

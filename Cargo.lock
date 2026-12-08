@@ -9,7 +9,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures",
- "harness-api",
+ "harness-sdk",
  "ratatui",
  "serde_json",
  "tokio",
@@ -413,9 +413,7 @@ dependencies = [
  "async-trait",
  "dotenvy",
  "futures",
- "harness-api",
- "harness-extension-protocol",
- "provider-protocols",
+ "harness-sdk",
  "reqwest",
  "serde",
  "serde_json",
@@ -900,7 +898,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "brush-parser",
- "harness-api",
+ "harness-sdk",
  "landlock",
  "rustix",
  "serde",
@@ -931,58 +929,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-api"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "harness-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "dotenvy",
+ "eventsource-stream",
  "futures",
- "harness-api",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "harness-extension-protocol"
-version = "0.1.0"
-dependencies = [
- "async-trait",
+ "futures-core",
  "futures-util",
- "harness-api",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "harness-extensions"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures-util",
- "harness-api",
- "harness-extension-protocol",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -992,6 +948,22 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "wiremock",
+]
+
+[[package]]
+name = "harness-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "harness-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1587,9 +1559,8 @@ dependencies = [
  "dotenvy",
  "futures",
  "guardrails",
- "harness-api",
  "harness-core",
- "harness-extensions",
+ "harness-sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1739,21 +1710,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "provider-protocols"
-version = "0.1.0"
-dependencies = [
- "eventsource-stream",
- "futures",
- "harness-api",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "wiremock",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 
 mod support;
 
-use harness_api::HarnessEvent;
+use harness_core::api::HarnessEvent;
 
 use support::{EventLog, TurnScript, start_default};
 

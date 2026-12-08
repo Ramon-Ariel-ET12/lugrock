@@ -59,7 +59,8 @@ matching code is smaller.
 
 ## Execution loop
 
-`runLoop` in `agent-loop.js` maps 1:1 onto `harness-core/src/loop.rs`:
+`runLoop` in `agent-loop.js` maps 1:1 onto
+`crates/harness-core/src/runtime/loop.rs`:
 
 | Pi | Rust |
 |---|---|
@@ -94,9 +95,9 @@ matching code is smaller.
 
 ## Queues
 
-`PendingMessageQueue` maps to `harness-core/src/queue.rs` unchanged: `all` peeks
-everything, `one-at-a-time` peeks the oldest, `drain` removes exactly what
-`peek` returned, `clear` empties. `continue()` keeps Pi's behaviour: an assistant
+`PendingMessageQueue` maps to `crates/harness-core/src/runtime/queue.rs`
+unchanged: `all` peeks everything, `one-at-a-time` peeks the oldest, `drain`
+removes exactly what `peek` returned, `clear` empties. `continue()` keeps Pi's behaviour: an assistant
 tail may consume one queued steering batch, then one queued follow-up batch, and
 is otherwise rejected.
 
@@ -110,7 +111,7 @@ is otherwise rejected.
 | `beforeToolCall(context)` | `BeforeToolCallHook::before_tool_call(&BeforeToolCallContext)` |
 | `afterToolCall(context)` | `AfterToolCallHook::after_tool_call(&AfterToolCallContext)` |
 | `convertToLlm` | not implemented: our transcript is always LLM-shaped |
-| `transformContext` | not implemented: context compaction is out of scope |
+| `transformContext` | not a hook: context compaction is a runtime capability at the request boundary (`docs/compaction.md`) |
 
 `RequestAdjustment` deliberately cannot replace the transcript, so a hook cannot
 desynchronise the runtime state from the next request (documented in
@@ -145,7 +146,7 @@ its application layer.
 |---|---|
 | `stream(model, context, options)` | `stream(CompletionRequest, CancellationToken) -> ProviderStream` |
 | `model` (id, name, api, provider, baseUrl, reasoning, input, cost, contextWindow, maxTokens) | `ModelInfo` (id, display_name, api_format, context_window, max_output_tokens, supports_reasoning, supported_modalities, pricing, cost_class, base_url) |
-| api-keyed adapter registry (`anthropic-messages`, `openai-completions`, …) | the provider owns its protocols; the harness only sees `ApiFormat` as metadata |
+| api-keyed adapter registry (`anthropic-messages`, `openai-completions`, …) | the engine owns the reusable adapters (`providers/protocols`) and the provider supplies its vendor facts; `ApiFormat` is metadata |
 | contract: never throw after `start`; encode failures in the stream | documented and enforced the same way |
 | `AbortSignal` | `tokio_util::sync::CancellationToken` |
 

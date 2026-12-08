@@ -10,7 +10,7 @@
 //! across lines, or encoded will pass. The documentation says so, and the
 //! sensitive-file floor is the primary control.
 
-use harness_api::{AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, Content};
+use harness_sdk::{AfterToolCallContext, AfterToolCallHook, AfterToolCallResult, Content};
 use tokio_util::sync::CancellationToken;
 
 /// Shapes redacted from output: the prefix and the run of token characters that
@@ -232,7 +232,7 @@ impl AfterToolCallHook for RedactionHook {
                 Content::Text(text) => {
                     let (redacted, count) = redact(&text.text);
                     total += count;
-                    blocks.push(Content::Text(harness_api::TextContent::new(redacted)));
+                    blocks.push(Content::Text(harness_sdk::TextContent::new(redacted)));
                 }
                 other => blocks.push(other.clone()),
             }
@@ -244,7 +244,7 @@ impl AfterToolCallHook for RedactionHook {
         if let Some(Content::Text(first)) = blocks.first_mut() {
             first.text.push_str(&notice);
         } else {
-            blocks.push(Content::Text(harness_api::TextContent::new(notice)));
+            blocks.push(Content::Text(harness_sdk::TextContent::new(notice)));
         }
         tracing::warn!(values = total, "tool output redacted");
         Some(AfterToolCallResult {

@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-harness-api.workspace = true
+harness-sdk.workspace = true
 async-trait.workspace = true
 crossterm.workspace = true
 futures.workspace = true

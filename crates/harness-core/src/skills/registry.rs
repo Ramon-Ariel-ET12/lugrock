@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use harness_api::{
+use crate::api::{
     DEFAULT_MAX_INSTRUCTIONS, InlineSkill, SKILL_FILE, SkillActivation, SkillActivationState,
     SkillArguments, SkillDescriptor, SkillError, SkillEvent, SkillEventKind, SkillName,
     SkillProvider, SkillResource, SkillResources, SkillRoot, SkillSource, SkillState,
@@ -18,7 +18,7 @@ use harness_api::{
 
 use super::discovery::{self, MAX_INSTRUCTIONS_BYTES};
 use super::frontmatter;
-use crate::event_bus::EventBus;
+use crate::events::bus::EventBus;
 
 /// Who is activating a skill; the two invocation flags are checked per caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +439,33 @@ impl SkillRuntime {
         Ok(state)
     }
 
+    /// Removes every activation, for a session boundary.
+    ///
+    /// Activation is session-scoped memory: the instructions were injected into
+    /// the conversation that is going away, and the `allowed-tools` narrowing it
+    /// may have installed must not restrict the next session's tools.
+    ///
+    /// Returns how many were active.
+    pub async fn deactivate_all(&self) -> usize {
+        let names = {
+            let mut index = self.lock_write();
+            let names = index.activations.keys().cloned().collect::<Vec<_>>();
+            index.activations.clear();
+            names
+        };
+        for name in &names {
+            self.emit(SkillEvent::new(name.as_str(), SkillEventKind::Deactivated))
+                .await;
+        }
+        if !names.is_empty() {
+            tracing::info!(
+                count = names.len(),
+                "skills deactivated at a session boundary"
+            );
+        }
+        names.len()
+    }
+
     /// Reads one resource file of a skill, refusing anything outside its root.
     pub fn read_resource(&self, name: &str, path: &str) -> Result<SkillResource, SkillError> {
         let name = SkillName::new(name)?;
@@ -594,7 +621,7 @@ impl SkillRuntime {
     }
 
     async fn emit(&self, event: SkillEvent) {
-        self.bus.emit(harness_api::HarnessEvent::Skill(event)).await;
+        self.bus.emit(crate::api::HarnessEvent::Skill(event)).await;
     }
 
     fn lock(&self) -> std::sync::RwLockReadGuard<'_, Index> {

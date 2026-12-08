@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{Command, CommandContext, CommandDescriptor, CommandOutcome};
+use harness_sdk::{Command, CommandContext, CommandDescriptor, CommandOutcome};
 
 use crate::policy::Guardrails;
 
@@ -49,7 +49,7 @@ impl Command for GuardrailsCommand {
 
 impl GuardrailsCommand {
     /// The subcommand dispatch, without a frontend, so it is testable on its own.
-    fn run(&self, args: &harness_api::CommandArgs) -> CommandOutcome {
+    fn run(&self, args: &harness_sdk::CommandArgs) -> CommandOutcome {
         let arguments = args.raw().trim().to_string();
         let first = args.first().unwrap_or("status").to_string();
         match first.as_str() {
@@ -225,8 +225,8 @@ mod tests {
         }))
     }
 
-    fn args(args: &str) -> harness_api::CommandArgs {
-        harness_api::CommandArgs::parse(args)
+    fn args(args: &str) -> harness_sdk::CommandArgs {
+        harness_sdk::CommandArgs::parse(args)
     }
 
     #[test]

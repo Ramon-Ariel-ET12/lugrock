@@ -9,6 +9,8 @@ use std::sync::Arc;
 use command_code_provider_no_official::{CommandCodeProvider, Config};
 
 fn main() {
+    // Logs go to stderr, which the host relays; stdout is the wire.
+    harness_sdk::logging::init();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -19,7 +21,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let identity = harness_extension_protocol::ExtensionIdentity {
+    let identity = harness_sdk::extension::ExtensionIdentity {
         id: "command-code".to_string(),
         name: "Command Code".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -27,7 +29,7 @@ fn main() {
     };
     let served = runtime.block_on(async move {
         let provider = load().await;
-        harness_extension_protocol::serve(identity, provider).await
+        harness_sdk::extension::serve(identity, provider).await
     });
     if let Err(error) = served {
         eprintln!("command-code: {error}");
@@ -40,7 +42,7 @@ fn main() {
 /// A missing or unusable configuration is a *sign-in* state here: the runtime
 /// needs a provider to reach so `/login` can fix it, and refusing to start would
 /// take that away.
-async fn load() -> Arc<dyn harness_api::Provider> {
+async fn load() -> Arc<dyn harness_sdk::Provider> {
     let config = Config::from_env().unwrap_or_else(|error| {
         eprintln!("command-code: {error}; starting without a key");
         // `from_env` validates the environment; when it refuses, the provider

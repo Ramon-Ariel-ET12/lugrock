@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     AccountCredits, ApiFormat, CapabilityKind, CatalogStatus, CompletionRequest, CostClass,
     CreditsCapability, ExtensionContext, ExtensionError, ExtensionManifest, FrontendApi,
     HarnessExtension, Modality, ModelCapability, ModelCatalogQuery, ModelId, ModelInfo,
@@ -315,7 +315,7 @@ async fn unknown_provider_and_provider_metadata_are_reported() {
         .refresh(Some("ghost"))
         .await
         .expect_err("unknown provider");
-    assert!(matches!(error, harness_api::HarnessError::NoProvider(id) if id == "ghost"));
+    assert!(matches!(error, harness_core::api::HarnessError::NoProvider(id) if id == "ghost"));
     assert_eq!(registry.metadata().len(), 1);
     assert_eq!(registry.metadata()[0].display_name, "ALPHA");
 }
@@ -357,7 +357,7 @@ async fn the_snapshot_serializes_for_any_frontend() {
         true
     );
 
-    let back: harness_api::ModelCatalog = serde_json::from_value(value).expect("round-trips");
+    let back: harness_core::api::ModelCatalog = serde_json::from_value(value).expect("round-trips");
     assert_eq!(back.len(), 1);
     assert_eq!(
         back.models()[0].provider_metadata,
@@ -424,7 +424,7 @@ async fn the_frontend_api_exposes_and_refreshes_the_catalog() {
         .expect_err("unknown provider");
     assert!(matches!(
         unknown,
-        harness_api::HarnessError::NoProvider(id) if id == "ghost"
+        harness_core::api::HarnessError::NoProvider(id) if id == "ghost"
     ));
 
     harness.shutdown().await;

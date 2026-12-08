@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_api::{
-    ExtensionContext, ExtensionError, ExtensionManifest, FrontendApi, HarnessExtension,
+use harness_core::api::{
+    CommandApi, ExtensionContext, ExtensionError, ExtensionManifest, FrontendApi, HarnessExtension,
     InlineSkill, InstallScope, MarketplaceError, MarketplaceSkill, Message, SkillError,
     SkillMetadata, SkillName, SkillProvider, SkillRoot, SkillSource, SkillState,
 };
@@ -83,16 +83,16 @@ async fn harness_with(config: HarnessConfig) -> (Harness, Arc<MockProvider>) {
 
 /// Every tool result in a transcript, in order.
 /// Concatenated text of a tool result message.
-fn result_text(result: &harness_api::ToolResultMessage) -> String {
+fn result_text(result: &harness_core::api::ToolResultMessage) -> String {
     result
         .content
         .iter()
-        .filter_map(harness_api::Content::as_text)
+        .filter_map(harness_core::api::Content::as_text)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn tool_results(messages: &[Message]) -> Vec<harness_api::ToolResultMessage> {
+fn tool_results(messages: &[Message]) -> Vec<harness_core::api::ToolResultMessage> {
     messages
         .iter()
         .filter_map(|message| match message {
@@ -291,7 +291,7 @@ async fn invocation_flags_are_honoured_per_caller() {
         .expect_err("not user-invocable");
     assert!(matches!(
         user_error,
-        harness_api::HarnessError::Skill(SkillError::NotUserInvocable { .. })
+        harness_core::api::HarnessError::Skill(SkillError::NotUserInvocable { .. })
     ));
     assert!(
         harness
@@ -349,7 +349,7 @@ async fn resources_resolve_inside_the_package_only() {
     assert!(
         matches!(
             &traversal,
-            harness_api::HarnessError::Skill(SkillError::ResourceDenied { .. })
+            harness_core::api::HarnessError::Skill(SkillError::ResourceDenied { .. })
         ),
         "{traversal:?}"
     );
@@ -358,21 +358,21 @@ async fn resources_resolve_inside_the_package_only() {
         .expect_err("absolute");
     assert!(matches!(
         absolute,
-        harness_api::HarnessError::Skill(SkillError::ResourceDenied { .. })
+        harness_core::api::HarnessError::Skill(SkillError::ResourceDenied { .. })
     ));
     let missing = api
         .read_skill_resource("pdf", "references/nope.md")
         .expect_err("missing");
     assert!(matches!(
         missing,
-        harness_api::HarnessError::Skill(SkillError::ResourceNotFound { .. })
+        harness_core::api::HarnessError::Skill(SkillError::ResourceNotFound { .. })
     ));
     let binary = api
         .read_skill_resource("pdf", "assets/blob.bin")
         .expect_err("binary");
     assert!(matches!(
         binary,
-        harness_api::HarnessError::Skill(SkillError::ResourceDenied { .. })
+        harness_core::api::HarnessError::Skill(SkillError::ResourceDenied { .. })
     ));
 }
 
@@ -398,7 +398,7 @@ async fn the_active_budget_bounds_what_skills_may_contribute() {
     assert!(
         matches!(
             &error,
-            harness_api::HarnessError::Skill(SkillError::Limit { .. })
+            harness_core::api::HarnessError::Skill(SkillError::Limit { .. })
         ),
         "{error:?}"
     );
@@ -436,7 +436,7 @@ async fn several_skills_can_be_active_at_once_and_re_activation_is_idempotent() 
     let again = api.activate_skill("one", "").await.expect("re-activate");
     assert!(again.already_active, "the same arguments do not re-inject");
     assert_eq!(api.skills().iter().filter(|skill| skill.active).count(), 2);
-    let once = harness_api::SkillArguments::parse("").render("first body");
+    let once = harness_core::api::SkillArguments::parse("").render("first body");
     assert_eq!(again.instructions, once);
 }
 
@@ -527,7 +527,7 @@ async fn skill_events_reach_subscribers() {
         }
     }
     assert!(
-        kinds.contains(&harness_api::SkillEventKind::Activated),
+        kinds.contains(&harness_core::api::SkillEventKind::Activated),
         "{kinds:?}"
     );
 }
@@ -552,7 +552,7 @@ struct InlineExtension;
 impl HarnessExtension for InlineExtension {
     fn manifest(&self) -> ExtensionManifest {
         ExtensionManifest::new("inline-skills", "Inline skills", "0.1.0", "test")
-            .with_capability(harness_api::CapabilityKind::Skills)
+            .with_capability(harness_core::api::CapabilityKind::Skills)
     }
 
     async fn initialize(&self, context: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -639,11 +639,11 @@ async fn without_skills_nothing_is_registered() {
 }
 
 /// Text of a direct tool result.
-fn result_text_of(result: &harness_api::ToolResult) -> String {
+fn result_text_of(result: &harness_core::api::ToolResult) -> String {
     result
         .content
         .iter()
-        .filter_map(harness_api::Content::as_text)
+        .filter_map(harness_core::api::Content::as_text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -663,21 +663,21 @@ struct SkillToolHandle<'a> {
 }
 
 impl SkillToolHandle<'_> {
-    async fn execute_skill(&self, args: serde_json::Value) -> harness_api::ToolResult {
+    async fn execute_skill(&self, args: serde_json::Value) -> harness_core::api::ToolResult {
         let runtime = self
             .harness
             .agent()
             .skill_runtime()
             .expect("the harness has a skill subsystem");
         let tool = harness_core::SkillTool::new(runtime);
-        assert_eq!(harness_api::Tool::descriptor(&tool).name, self.name);
-        harness_api::Tool::execute(
+        assert_eq!(harness_core::api::Tool::descriptor(&tool).name, self.name);
+        harness_core::api::Tool::execute(
             &tool,
-            harness_api::ToolCallContext {
+            harness_core::api::ToolCallContext {
                 tool_call_id: "direct".to_string(),
                 args,
                 cancel: tokio_util::sync::CancellationToken::new(),
-                on_update: harness_api::ToolUpdateSink::noop(),
+                on_update: harness_core::api::ToolUpdateSink::noop(),
                 interactions: None,
                 sandbox: None,
                 working_dir: std::path::PathBuf::from("/tmp"),
@@ -698,7 +698,7 @@ async fn the_marketplace_is_absent_unless_the_composition_layer_provides_one() {
         .expect_err("no marketplace");
     assert!(matches!(
         error,
-        harness_api::HarnessError::Marketplace(MarketplaceError::Unavailable(_))
+        harness_core::api::HarnessError::Marketplace(MarketplaceError::Unavailable(_))
     ));
 }
 
@@ -710,7 +710,7 @@ struct FakeMarketplace {
 }
 
 #[async_trait]
-impl harness_api::SkillMarketplace for FakeMarketplace {
+impl harness_core::api::SkillMarketplace for FakeMarketplace {
     fn id(&self) -> String {
         "skills.sh".to_string()
     }
@@ -735,14 +735,14 @@ impl harness_api::SkillMarketplace for FakeMarketplace {
         &self,
         name: &str,
         _scope: &InstallScope,
-    ) -> Result<harness_api::InstallReport, MarketplaceError> {
+    ) -> Result<harness_core::api::InstallReport, MarketplaceError> {
         std::fs::create_dir_all(&self.install).expect("dir");
         std::fs::write(
             self.install.join("SKILL.md"),
             format!("---\nname: {name}\ndescription: installed\n---\ninstalled body"),
         )
         .expect("write");
-        Ok(harness_api::InstallReport {
+        Ok(harness_core::api::InstallReport {
             skill: name.to_string(),
             path: self.install.clone(),
             source: Some("owner/repo".to_string()),
@@ -756,7 +756,7 @@ impl harness_api::SkillMarketplace for FakeMarketplace {
         &self,
         name: &str,
         scope: &InstallScope,
-    ) -> Result<harness_api::InstallReport, MarketplaceError> {
+    ) -> Result<harness_core::api::InstallReport, MarketplaceError> {
         self.install(name, scope).await
     }
 
@@ -764,9 +764,9 @@ impl harness_api::SkillMarketplace for FakeMarketplace {
         &self,
         name: &str,
         _scope: &InstallScope,
-    ) -> Result<harness_api::RemoveReport, MarketplaceError> {
+    ) -> Result<harness_core::api::RemoveReport, MarketplaceError> {
         std::fs::remove_dir_all(&self.install).expect("remove");
-        Ok(harness_api::RemoveReport {
+        Ok(harness_core::api::RemoveReport {
             skill: name.to_string(),
             paths: vec![self.install.clone()],
             output: String::new(),
@@ -805,4 +805,29 @@ async fn installing_through_the_marketplace_rescans_and_activates_at_once() {
         .expect("remove");
     assert!(api.skills().is_empty(), "removal drops it from the index");
     assert!(!Path::new(&temp.skills().join(skill)).exists());
+}
+
+#[tokio::test]
+async fn activations_do_not_cross_a_session_boundary() {
+    let temp = Temp::new("session-boundary");
+    temp.skill("pdf", "Read the PDF.", "");
+    let (harness, _) = harness_with(config(&temp)).await;
+
+    harness
+        .handle()
+        .activate_skill("pdf", "report.pdf")
+        .await
+        .expect("the skill activates");
+    assert!(
+        harness.handle().skills().iter().any(|skill| skill.active),
+        "the skill is active in the first session"
+    );
+
+    harness.handle().new_session().await.expect("a new session");
+    assert!(
+        !harness.handle().skills().iter().any(|skill| skill.active),
+        "activation is session-scoped memory and does not leak into the next session"
+    );
+
+    harness.shutdown().await;
 }

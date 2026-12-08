@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_api::{
+use harness_core::api::{
     CancellationReason, Frontend, FrontendApi, FrontendError, FrontendManifest, HarnessEvent,
     HarnessExtension, InteractionAnswer, InteractionEvent, InteractionEventKind, InteractionKind,
     InteractionRequest, InteractionResponse, Message, PolicyAsk, PolicyDecision, SandboxSpec, Tool,
@@ -91,7 +91,7 @@ impl ToolPolicy for TestPolicy {
     async fn evaluate(
         &self,
         _request: &ToolRequest,
-        _context: &harness_api::ExecutionContext,
+        _context: &harness_core::api::ExecutionContext,
     ) -> PolicyDecision {
         self.evaluations.fetch_add(1, Ordering::SeqCst);
         self.decision.lock().expect("lock").clone()
@@ -100,7 +100,7 @@ impl ToolPolicy for TestPolicy {
     fn sandbox(
         &self,
         _request: &ToolRequest,
-        _context: &harness_api::ExecutionContext,
+        _context: &harness_core::api::ExecutionContext,
     ) -> Option<SandboxSpec> {
         self.sandbox.lock().expect("lock").clone()
     }
@@ -116,15 +116,15 @@ struct PolicyExtension {
 
 #[async_trait]
 impl HarnessExtension for PolicyExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new("test-policy", "Test policy", "0.1.0", "policy")
-            .with_capability(harness_api::CapabilityKind::Policy)
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new("test-policy", "Test policy", "0.1.0", "policy")
+            .with_capability(harness_core::api::CapabilityKind::Policy)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         context.register_policy(self.policy.clone())
     }
 }
@@ -180,9 +180,9 @@ impl Frontend for PermissionFrontend {
             match &self.reply {
                 Reply::AllowOnce | Reply::AllowSession => {
                     let option = if matches!(self.reply, Reply::AllowSession) {
-                        harness_api::ALLOW_SESSION
+                        harness_core::api::ALLOW_SESSION
                     } else {
-                        harness_api::ALLOW_ONCE
+                        harness_core::api::ALLOW_ONCE
                     };
                     let _ = api
                         .respond_interaction(InteractionResponse::new(
@@ -195,7 +195,7 @@ impl Frontend for PermissionFrontend {
                     let _ = api
                         .respond_interaction(InteractionResponse::new(
                             pending.id.clone(),
-                            InteractionAnswer::selected(harness_api::REJECT),
+                            InteractionAnswer::selected(harness_core::api::REJECT),
                         ))
                         .await;
                 }
@@ -219,20 +219,20 @@ struct FrontendExtension {
 
 #[async_trait]
 impl HarnessExtension for FrontendExtension {
-    fn manifest(&self) -> harness_api::ExtensionManifest {
-        harness_api::ExtensionManifest::new(
+    fn manifest(&self) -> harness_core::api::ExtensionManifest {
+        harness_core::api::ExtensionManifest::new(
             "permission-test",
             "Permission test",
             "0.1.0",
             "frontend",
         )
-        .with_capability(harness_api::CapabilityKind::Frontend)
+        .with_capability(harness_core::api::CapabilityKind::Frontend)
     }
 
     async fn initialize(
         &self,
-        context: &harness_api::ExtensionContext,
-    ) -> Result<(), harness_api::ExtensionError> {
+        context: &harness_core::api::ExtensionContext,
+    ) -> Result<(), harness_core::api::ExtensionError> {
         let frontend: Arc<dyn Frontend> = self.frontend.clone();
         context.register_frontend(frontend)
     }
@@ -297,7 +297,7 @@ fn tool_results(messages: &[Message]) -> Vec<(String, bool)> {
                 result
                     .content
                     .iter()
-                    .filter_map(harness_api::Content::as_text)
+                    .filter_map(harness_core::api::Content::as_text)
                     .map(str::to_string)
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -319,7 +319,7 @@ impl Scenario {
         {
             if matches!(
                 envelope.event,
-                HarnessEvent::Agent(harness_api::AgentEvent::AgentEnd { .. })
+                HarnessEvent::Agent(harness_core::api::AgentEvent::AgentEnd { .. })
             ) {
                 end = true;
                 break;
@@ -388,11 +388,11 @@ async fn an_ask_runs_only_after_the_user_allows_it() {
             .map(|option| option.id.as_str().to_string())
             .collect::<Vec<_>>();
         assert!(
-            options.contains(&harness_api::ALLOW_ONCE.to_string()),
+            options.contains(&harness_core::api::ALLOW_ONCE.to_string()),
             "{options:?}"
         );
         assert!(
-            options.contains(&harness_api::REJECT.to_string()),
+            options.contains(&harness_core::api::REJECT.to_string()),
             "{options:?}"
         );
     }
@@ -572,7 +572,7 @@ async fn an_unknown_tool_is_denied_by_the_policy_before_the_missing_tool_error()
         results[0]
             .content
             .iter()
-            .filter_map(harness_api::Content::as_text)
+            .filter_map(harness_core::api::Content::as_text)
             .any(|text| text.contains("not found")),
         "the executor reports the missing tool without asking the policy"
     );

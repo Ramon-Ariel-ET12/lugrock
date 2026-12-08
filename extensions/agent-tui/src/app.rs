@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use harness_api::{AgentSnapshot, AgentStatus, RunId};
+use harness_sdk::{AgentSnapshot, AgentStatus, RunId};
 
 use crate::completion;
 use crate::design::{self, Design};
@@ -266,7 +266,7 @@ pub enum Outcome {
 /// the loop keeps its own `Arc` here to hand one to the spawned task. It is
 /// plumbing, not state the interface renders.
 #[derive(Clone)]
-pub struct ApiHandle(pub Arc<dyn harness_api::FrontendApi>);
+pub struct ApiHandle(pub Arc<dyn harness_sdk::FrontendApi>);
 
 impl std::fmt::Debug for ApiHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -274,8 +274,8 @@ impl std::fmt::Debug for ApiHandle {
     }
 }
 
-impl From<Arc<dyn harness_api::FrontendApi>> for ApiHandle {
-    fn from(api: Arc<dyn harness_api::FrontendApi>) -> Self {
+impl From<Arc<dyn harness_sdk::FrontendApi>> for ApiHandle {
+    fn from(api: Arc<dyn harness_sdk::FrontendApi>) -> Self {
         Self(api)
     }
 }
@@ -285,7 +285,7 @@ impl From<Arc<dyn harness_api::FrontendApi>> for ApiHandle {
 /// A command may block on a user interaction, so it never runs on the loop that
 /// renders that interaction: the loop hands it to a task and applies the report
 /// when it arrives. The fields are exactly what a frontend does with a
-/// [`harness_api::CommandOutcome`], so both paths share one applier.
+/// [`harness_sdk::CommandOutcome`], so both paths share one applier.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandReport {
     /// Lines to append to the transcript.
@@ -298,8 +298,8 @@ pub struct CommandReport {
     pub quit: bool,
 }
 
-impl From<harness_api::CommandOutcome> for CommandReport {
-    fn from(outcome: harness_api::CommandOutcome) -> Self {
+impl From<harness_sdk::CommandOutcome> for CommandReport {
+    fn from(outcome: harness_sdk::CommandOutcome) -> Self {
         Self {
             notices: outcome.notices,
             error: outcome.error,
@@ -417,7 +417,7 @@ pub struct AppState {
     /// Instruction files loaded into the prompt, shown in the landing panel.
     pub instructions: Vec<String>,
     /// Commands the runtime offers, for `/help` and completion.
-    pub commands: Vec<harness_api::CommandDescriptor>,
+    pub commands: Vec<harness_sdk::CommandDescriptor>,
     /// Why no provider serves a model, when one is registered but unusable.
     ///
     /// The landing panel and the status row say this instead of "no provider":
@@ -444,7 +444,7 @@ pub struct AppState {
     /// Kept beside the snapshot because it is read through the mode contract, not
     /// derived from agent state: the surface that renders it and the key that
     /// cycles it both stay extension-agnostic.
-    pub mode: Option<harness_api::ModeInfo>,
+    pub mode: Option<harness_sdk::ModeInfo>,
     /// Channel a spawned command reports on. `None` runs commands inline, which
     /// is what a unit test that drives keys directly wants.
     pub command_sink: Option<tokio::sync::mpsc::UnboundedSender<CommandReport>>,
@@ -596,7 +596,7 @@ impl AppState {
             return;
         }
         for message in messages.iter().skip(self.history_seen) {
-            let harness_api::Message::User(user) = message else {
+            let harness_sdk::Message::User(user) = message else {
                 continue;
             };
             let composed = user
@@ -1061,20 +1061,8 @@ impl AppState {
     }
 
     /// Replaces the command list shown by `/help` and the completion menu.
-    pub fn refresh_commands(&mut self, commands: Vec<harness_api::CommandDescriptor>) {
+    pub fn refresh_commands(&mut self, commands: Vec<harness_sdk::CommandDescriptor>) {
         self.commands = commands;
-        // The interface's own commands are descriptors too, so completion and
-        // `/help` treat them like any other. A runtime command with the same
-        // name wins: the frontend never shadows a registered capability.
-        for local in crate::command::local_commands() {
-            let shadowed = self
-                .commands
-                .iter()
-                .any(|command| command.name == local.name || command.aliases.contains(&local.name));
-            if !shadowed {
-                self.commands.push(local);
-            }
-        }
     }
 
     /// Recomputes the completion list for the token under the cursor.
@@ -1268,7 +1256,7 @@ impl AppState {
         self.snapshot
             .extensions
             .iter()
-            .find(|state| state.stage == harness_api::ExtensionStage::Failed)
+            .find(|state| state.stage == harness_sdk::ExtensionStage::Failed)
             .map(|state| (state.name.clone(), state.error.clone().unwrap_or_default()))
     }
 }
@@ -1281,9 +1269,9 @@ mod tests {
         AppState::new(AgentSnapshot::empty())
     }
 
-    fn user(text: &str) -> harness_api::Message {
-        harness_api::Message::User(harness_api::UserMessage {
-            content: vec![harness_api::Content::text(text)],
+    fn user(text: &str) -> harness_sdk::Message {
+        harness_sdk::Message::User(harness_sdk::UserMessage {
+            content: vec![harness_sdk::Content::text(text)],
             timestamp: 0,
         })
     }
@@ -1455,7 +1443,7 @@ mod tests {
     #[test]
     fn escape_closing_a_menu_does_not_arm_the_picker() {
         let mut app = idle_app();
-        app.commands = vec![harness_api::CommandDescriptor::new("help", "help")];
+        app.commands = vec![harness_sdk::CommandDescriptor::new("help", "help")];
         app.input.set("/he");
         app.refresh_completion();
         assert!(app.completion.is_some(), "a menu is open");
@@ -1706,11 +1694,11 @@ mod tests {
     #[test]
     fn extension_failures_are_reported() {
         let mut snapshot = AgentSnapshot::empty();
-        snapshot.extensions = vec![harness_api::ExtensionState {
+        snapshot.extensions = vec![harness_sdk::ExtensionState {
             id: "broken".into(),
             name: "Broken".into(),
             version: "0.1.0".into(),
-            stage: harness_api::ExtensionStage::Failed,
+            stage: harness_sdk::ExtensionStage::Failed,
             error: Some("no api key".into()),
         }];
         let app = AppState::new(snapshot);
